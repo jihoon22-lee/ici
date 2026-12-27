@@ -3,6 +3,7 @@ mod draw;
 mod inspect;
 mod native;
 mod output;
+mod pin;
 mod session;
 mod smoke;
 mod task;
@@ -82,14 +83,14 @@ enum Source {
 }
 struct App {
     hwnd: HWND,
-    pin: HWND,
+    pins: Vec<pin::Pin>,
     entry: HWND,
     entry_font: HFONT,
     tray: tray::Tray,
     s: Session,
     previous: HWND,
     paint_buffer: RefCell<Option<draw::Surface>>,
-    pinned: Option<Image>,
+
     frame: Option<task::Task<(Image, Monitor)>>,
     text: Option<task::Task<ici::ocr::Reading>>,
     delay: Option<Instant>,
@@ -112,13 +113,13 @@ impl App {
         unsafe {
             GetClientRect(hwnd, &mut r);
         }
-        let mut pin_buffer = None;
-        let mut cache = self.paint_buffer.borrow_mut();
-        let slot = if hwnd == self.pin {
-            &mut pin_buffer
-        } else {
-            &mut *cache
-        };
+        if hwnd != self.hwnd {
+            if let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) {
+                pin.paint(dc, r.right, r.bottom);
+            }
+            return;
+        }
+        let mut slot = self.paint_buffer.borrow_mut();
         if slot
             .as_ref()
             .is_none_or(|old| old.w != r.right || old.h != r.bottom)
@@ -126,61 +127,8 @@ impl App {
             *slot = draw::Surface::new(r.right, r.bottom);
         }
         let Some(buf) = slot.as_ref() else { return };
-        if hwnd == self.pin {
-            if let Some(img) = &self.pinned {
-                buf.blit(img, Area::new(0, 0, r.right, r.bottom));
-                buf.frame(Area::new(1, 1, r.right - 2, r.bottom - 2), draw::MINT, 1);
-            }
-        } else {
-            self.s.paint(buf)
-        }
+        self.s.paint(buf);
         buf.present(dc)
-    }
-    fn resize_pin(&self, delta: i32) {
-        unsafe {
-            let mut r = RECT::default();
-            GetWindowRect(self.pin, &mut r);
-            let k = if delta > 0 { 1.12 } else { 1. / 1.12 };
-            let w = ((r.right - r.left) as f64 * k).round() as i32;
-            let h = ((r.bottom - r.top) as f64 * k).round() as i32;
-            if w.min(h) > 10 && w < self.s.screen.w.max(3840) && h < self.s.screen.h.max(2160) {
-                SetWindowPos(
-                    self.pin,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    w,
-                    h,
-                    SWP_NOMOVE | SWP_NOACTIVATE,
-                );
-                invalidate(self.pin)
-            }
-        }
-    }
-    fn pin_event(&mut self, msg: u32, wp: usize) -> bool {
-        match msg {
-            WM_CLOSE | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
-                unsafe {
-                    ShowWindow(self.pin, SW_HIDE);
-                }
-                self.pinned = None;
-            }
-            WM_KEYDOWN if wp == VK_ESCAPE as usize => {
-                self.pin_event(WM_CLOSE, 0);
-            }
-            WM_LBUTTONDOWN => unsafe {
-                let p = cursor();
-                PostMessageW(
-                    self.pin,
-                    WM_NCLBUTTONDOWN,
-                    HTCAPTION as usize,
-                    ((p.x & 65535) | (p.y << 16)) as isize,
-                );
-            },
-            WM_MOUSEWHEEL => self.resize_pin((wp >> 16) as i16 as i32),
-            _ => return false,
-        }
-        true
     }
     fn handle(&mut self, msg: u32, wp: usize, lp: isize) -> Result<bool, String> {
         let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
@@ -189,7 +137,10 @@ impl App {
             tray::EVENT => {
                 let action = match lp as u32 {
                     WM_LBUTTONUP => tray::CALL,
-                    WM_RBUTTONUP => self.tray.menu(self.s.pending(), self.waiting()),
+                    WM_RBUTTONUP => {
+                        self.tray
+                            .menu(self.s.pending(), self.waiting(), self.pins.len())
+                    }
                     _ => return Ok(true),
                 };
                 match action {
@@ -201,6 +152,7 @@ impl App {
                     tray::DELAY => self.delayed()?,
                     tray::STOP => self.stop_capture(),
                     tray::HELP => self.help(),
+                    tray::CLEAR_PINS => self.pins.clear(),
                     i if i >= tray::KEY => {
                         if !self.tray.set_key((i - tray::KEY) as usize) {
                             return Err("이미 사용 중인 단축키입니다.".into());
@@ -490,8 +442,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         let Some(app) = state.as_mut() else {
             return Ok(false);
         };
-        if hwnd == app.pin {
-            return Ok(app.pin_event(msg, wp));
+        if hwnd != app.hwnd {
+            return app.pin_event(hwnd, msg, wp);
         }
         app.handle(msg, wp, lp)
     });
@@ -573,7 +525,6 @@ fn launch(demo: bool) -> Result<(), String> {
             )
         };
         let hwnd = window("ici. Just point.");
-        let pin = window("ici. 고정");
         let entry = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             wide("EDIT").as_ptr(),
@@ -590,7 +541,7 @@ fn launch(demo: bool) -> Result<(), String> {
             module,
             null(),
         );
-        if hwnd.is_null() || pin.is_null() || entry.is_null() {
+        if hwnd.is_null() || entry.is_null() {
             return Err("창 생성 오류".into());
         }
         let mut tray = tray::Tray::new(hwnd);
@@ -606,14 +557,13 @@ fn launch(demo: bool) -> Result<(), String> {
         }
         let mut app = App {
             hwnd,
-            pin,
+            pins: vec![],
             entry,
             entry_font: null_mut(),
             tray,
             s: Session::default(),
             previous: null_mut(),
             paint_buffer: RefCell::new(None),
-            pinned: None,
             frame: None,
             text: None,
             delay: None,
@@ -656,7 +606,6 @@ fn launch(demo: bool) -> Result<(), String> {
             DeleteObject(app.entry_font);
         }
         drop(app);
-        DestroyWindow(pin);
         DestroyWindow(hwnd);
         CloseHandle(lock);
     }

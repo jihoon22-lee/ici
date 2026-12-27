@@ -413,30 +413,7 @@ impl App {
                     self.finish();
                 }
             }
-            Pin => {
-                let img = self.s.output()?.into_owned();
-                let r = self.s.screen;
-                let dst = Area::new(0, 0, r.w * 2 / 3, r.h * 2 / 3).fit(img.w, img.h, 1.);
-                self.pinned = Some(img);
-                self.finish();
-                unsafe {
-                    SetWindowPos(
-                        self.pin,
-                        HWND_TOPMOST,
-                        r.x + 30,
-                        r.y + 48,
-                        dst.w,
-                        dst.h,
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                    );
-                    invalidate(self.pin)
-                }
-                self.tray.update(
-                    false,
-                    false,
-                    "드래그 이동   ·   휠 확대/축소   ·   오른쪽 클릭 닫기",
-                );
-            }
+            Pin => self.add_pin()?,
             Color => {
                 let Some(rgb) = self.swatch else {
                     self.s.hint = "이미지 위에서 C 키를 눌러 색상을 복사하세요.".into();

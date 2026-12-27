@@ -14,6 +14,7 @@ pub const SAMPLE: u32 = 105;
 pub const DELAY: u32 = 106;
 pub const STOP: u32 = 107;
 pub const HELP: u32 = 108;
+pub const CLEAR_PINS: u32 = 109;
 pub const KEY: u32 = 110;
 const KEYS: [(&str, u32, u32); 3] = [
     ("Ctrl + Alt + I", MOD_CONTROL | MOD_ALT, b'I' as u32),
@@ -134,7 +135,7 @@ impl Tray {
         }
         unsafe { Shell_NotifyIconW(if first { NIM_ADD } else { NIM_MODIFY }, &self.data) != 0 }
     }
-    pub fn menu(&self, pending: bool, waiting: bool) -> u32 {
+    pub fn menu(&self, pending: bool, waiting: bool, pins: usize) -> u32 {
         unsafe {
             let h = CreatePopupMenu();
             let append = |id: u32, s: &str, flags: u32| {
@@ -159,6 +160,9 @@ impl Tray {
                 } else {
                     append(SAMPLE, "샘플로 연습", 0)
                 }
+            }
+            if pins > 0 {
+                append(CLEAR_PINS, &format!("고정 창 모두 닫기  ({pins})"), 0);
             }
             append(0, "", MF_SEPARATOR);
             for (i, (s, _, _)) in KEYS.iter().enumerate() {
