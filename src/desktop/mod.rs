@@ -1,0 +1,510 @@
+mod actions;
+mod draw;
+mod native;
+mod output;
+mod session;
+mod smoke;
+mod tray;
+
+use ici::{
+    edit::Intent,
+    image::{Area, Image, Point},
+};
+use session::{Action, Page, Session};
+use std::{
+    cell::RefCell,
+    ptr::{null, null_mut},
+    sync::mpsc::Receiver,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) };
+    p
+}
+fn tell(s: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(s).as_ptr(),
+            wide("ici. Just point.").as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+        );
+    }
+}
+fn invalidate(w: HWND) {
+    unsafe {
+        InvalidateRect(w, null(), 0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Monitor {
+    handle: isize,
+    area: Area,
+    dpi: u32,
+}
+fn monitor() -> Result<Monitor, String> {
+    unsafe {
+        let h = MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(h, &mut info) == 0 {
+            return Err("모니터 정보를 읽지 못했습니다.".into());
+        }
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        let r = info.rcMonitor;
+        Ok(Monitor {
+            handle: h as _,
+            area: Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
+            dpi: x.max(96),
+        })
+    }
+}
+struct App {
+    hwnd: HWND,
+    pin: HWND,
+    entry: HWND,
+    entry_font: HFONT,
+    tray: tray::Tray,
+    s: Session,
+    previous: HWND,
+    pinned: Option<Image>,
+    frame: Option<Receiver<Result<(Image, Monitor), String>>>,
+    text: Option<Receiver<Result<String, String>>>,
+    back: Page,
+    swatch: Option<u32>,
+    pressed: Option<Action>,
+}
+
+impl App {
+    fn present(&self, hwnd: HWND, dc: HDC) {
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut r);
+        }
+        let Some(buf) = draw::Surface::new(r.right, r.bottom) else {
+            return;
+        };
+        if hwnd == self.pin {
+            if let Some(img) = &self.pinned {
+                buf.blit(img, Area::new(0, 0, r.right, r.bottom));
+                buf.frame(Area::new(1, 1, r.right - 2, r.bottom - 2), draw::MINT, 1);
+            }
+        } else {
+            self.s.paint(&buf)
+        }
+        buf.present(dc)
+    }
+    fn resize_pin(&self, delta: i32) {
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(self.pin, &mut r);
+            let k = if delta > 0 { 1.12 } else { 1. / 1.12 };
+            let w = ((r.right - r.left) as f64 * k).round() as i32;
+            let h = ((r.bottom - r.top) as f64 * k).round() as i32;
+            if w.min(h) > 10 && w < self.s.screen.w.max(3840) && h < self.s.screen.h.max(2160) {
+                SetWindowPos(
+                    self.pin,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOACTIVATE,
+                );
+                invalidate(self.pin)
+            }
+        }
+    }
+    fn pin_event(&mut self, msg: u32, wp: usize) -> bool {
+        match msg {
+            WM_CLOSE | WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
+                unsafe {
+                    ShowWindow(self.pin, SW_HIDE);
+                }
+                self.pinned = None;
+            }
+            WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+                self.pin_event(WM_CLOSE, 0);
+            }
+            WM_LBUTTONDOWN => unsafe {
+                let p = cursor();
+                PostMessageW(
+                    self.pin,
+                    WM_NCLBUTTONDOWN,
+                    HTCAPTION as usize,
+                    ((p.x & 65535) | (p.y << 16)) as isize,
+                );
+            },
+            WM_MOUSEWHEEL => self.resize_pin((wp >> 16) as i16 as i32),
+            _ => return false,
+        }
+        true
+    }
+    fn handle(&mut self, msg: u32, wp: usize, lp: isize) -> Result<bool, String> {
+        let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
+        match msg {
+            WM_HOTKEY => self.call(false)?,
+            tray::EVENT => {
+                let action = match lp as u32 {
+                    WM_LBUTTONUP => tray::CALL,
+                    WM_RBUTTONUP => self.tray.menu(self.s.pending()),
+                    _ => return Ok(true),
+                };
+                match action {
+                    tray::EXIT => unsafe { PostQuitMessage(0) },
+                    tray::CANCEL => self.resume()?,
+                    tray::CALL | tray::OPEN => self.call(action == tray::OPEN)?,
+                    i if i >= tray::KEY => {
+                        if !self.tray.set_key((i - tray::KEY) as usize) {
+                            return Err("이미 사용 중인 단축키입니다.".into());
+                        }
+                        self.tray.update(
+                            false,
+                            self.s.pending(),
+                            &format!("화면 선택   {}", self.tray.shortcut()),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            WM_TIMER => self.poll()?,
+            WM_DISPLAYCHANGE => {
+                self.frame = None;
+                if self.s.page != Page::Hidden {
+                    self.finish()
+                }
+            }
+            WM_CLOSE => self.escape()?,
+            // Holding Enter must not accept a new screen or empty the clipboard twice.
+            WM_KEYDOWN if self.s.page != Page::Hidden && lp & (1 << 30) == 0 => {
+                self.key(wp as u16)?
+            }
+            WM_LBUTTONDOWN => {
+                self.s.cursor = p;
+                self.pressed = self.s.hit(p);
+                if self.pressed.is_none()
+                    && matches!(self.s.page, Page::Select | Page::Edit)
+                    && self.s.view.contains(p)
+                {
+                    self.s.down = Some(p)
+                }
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            WM_LBUTTONUP => {
+                let pressed = self.pressed.take();
+                self.s.cursor = p;
+                if self.s.down.is_some() {
+                    self.swatch = None;
+                    self.s.finish_drag()?
+                }
+                unsafe {
+                    ReleaseCapture();
+                }
+                if let Some(action) = pressed.filter(|a| Some(*a) == self.s.hit(p)) {
+                    self.act(action)?
+                }
+            }
+            WM_MOUSEMOVE => {
+                let prev = self.s.cursor;
+                self.s.cursor = p;
+                if self.s.view.contains(p)
+                    && matches!(self.s.page, Page::Select | Page::Edit)
+                    && let Some(img) = self.s.input.as_ref().or(self.s.preview.as_ref())
+                {
+                    self.swatch = img.pixel(self.s.view.map(p, img.w, img.h));
+                }
+                let hint_area = |at: Point| {
+                    self.s.page == Page::Select
+                        && (at.x - self.s.screen.w / 2).abs() <= self.s.px(215)
+                        && at.y >= self.s.px(18)
+                        && at.y < self.s.px(62)
+                };
+                if self.s.down.is_none()
+                    && self.s.hit(prev) == self.s.hit(p)
+                    && hint_area(prev) == hint_area(p)
+                {
+                    return Ok(true);
+                }
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                self.s.down = None;
+                self.pressed = None;
+            }
+            WM_RBUTTONUP => self.escape()?,
+            WM_SETCURSOR => {
+                let cross = matches!(self.s.page, Page::Select | Page::Edit)
+                    && self.s.view.contains(self.s.cursor);
+                unsafe {
+                    SetCursor(LoadCursorW(
+                        null_mut(),
+                        if cross { IDC_CROSS } else { IDC_ARROW },
+                    ));
+                }
+                return Ok(true);
+            }
+            id if id != 0 && id == self.tray.restart => {
+                self.tray.update(true, self.s.pending(), "");
+            }
+            _ => return Ok(false),
+        }
+        invalidate(self.hwnd);
+        Ok(true)
+    }
+    fn key(&mut self, key: u16) -> Result<(), String> {
+        if self.s.down.is_some() && key != VK_ESCAPE {
+            return Ok(());
+        }
+        let a = match key {
+            VK_ESCAPE => return self.escape(),
+            0x43 if unsafe { GetKeyState(VK_CONTROL as _) < 0 } && self.s.page != Page::Select => {
+                Action::Copy
+            }
+            0x43 if self.s.page == Page::Select => Action::Color,
+            VK_RETURN if self.s.page == Page::Select => {
+                if self.s.input.is_some() {
+                    self.s.down = Some(Point::new(self.s.view.x, self.s.view.y));
+                    self.s.cursor = Point::new(self.s.view.right(), self.s.view.bottom());
+                    self.swatch = None;
+                    self.s.finish_drag()?;
+                }
+                return Ok(());
+            }
+            _ if self.s.page == Page::Select => return Ok(()),
+            VK_RETURN
+                if self.s.page == Page::Note
+                    || self.s.page == Page::Edit && self.s.shots.len() == 2 =>
+            {
+                Action::Accept
+            }
+            VK_RETURN => Action::Copy,
+            _ if self.s.is_input() => return Ok(()),
+            0x41 => Action::Mark(ici::edit::Tool::Arrow),
+            0x42 => Action::Mark(ici::edit::Tool::Highlight),
+            0x52 => Action::Mark(ici::edit::Tool::Mask),
+            0x5a => Action::Undo,
+            0x54 => Action::Ocr(""),
+            0x53 => Action::Save,
+            0x50 => Action::Pin,
+            0x46 => Action::Reference,
+            0x4d => Action::Note,
+            0x43 => Action::Color,
+            0x31..=0x35 => Action::Preset(Intent::ALL[key as usize - 0x31].0),
+            _ => return Ok(()),
+        };
+        if self.s.page == Page::Select || self.s.buttons.iter().any(|b| b.action == a) {
+            self.act(a)?
+        }
+        Ok(())
+    }
+}
+thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+
+// Modal Windows calls may dispatch messages recursively. Never reborrow a
+// mutable editor or let DefWindowProc destroy one of its windows on reentry.
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    if msg == WM_PAINT {
+        let mut paint = PAINTSTRUCT::default();
+        unsafe {
+            let dc = BeginPaint(hwnd, &mut paint);
+            APP.with(|slot| {
+                if let Ok(state) = slot.try_borrow()
+                    && let Some(app) = state.as_ref()
+                {
+                    app.present(hwnd, dc)
+                }
+            });
+            EndPaint(hwnd, &paint);
+        }
+        return 0;
+    }
+    let result = APP.with(|slot| {
+        let Ok(mut state) = slot.try_borrow_mut() else {
+            return Ok(false);
+        };
+        let Some(app) = state.as_mut() else {
+            return Ok(false);
+        };
+        if hwnd == app.pin {
+            return Ok(app.pin_event(msg, wp));
+        }
+        app.handle(msg, wp, lp)
+    });
+    match result {
+        Ok(true) => {
+            if msg == WM_SETCURSOR {
+                1
+            } else {
+                0
+            }
+        }
+        Ok(false) if msg == WM_CLOSE => 0,
+        Ok(false) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        Err(e) => {
+            tell(&e);
+            invalidate(hwnd);
+            0
+        }
+    }
+}
+
+pub fn run() {
+    let _process_runtime = native::ProcessRuntime::start();
+    let mut args = std::env::args_os().skip(1);
+    let arg = args.next();
+    if arg.as_deref() == Some("--self-test".as_ref()) {
+        let Some(path) = args.next() else {
+            std::process::exit(2)
+        };
+        if smoke::check(std::path::Path::new(&path)).is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
+    if let Err(e) = launch(arg.as_deref() == Some("--demo".as_ref())) {
+        tell(&e);
+        std::process::exit(1)
+    }
+}
+
+fn launch(demo: bool) -> Result<(), String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let lock = CreateMutexW(null(), 0, wide("Local\\ici.point.desktop").as_ptr());
+        if lock.is_null() {
+            return Err("ici 시작 실패".into());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
+            return Ok(());
+        }
+        let module = GetModuleHandleW(null());
+        let class = wide("IciPoint");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(proc),
+            hInstance: module,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err("창 클래스 등록 오류".into());
+        }
+        let window = |name: &str| {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide(name).as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            )
+        };
+        let hwnd = window("ici. Just point.");
+        let pin = window("ici. 고정");
+        let entry = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("EDIT").as_ptr(),
+            null(),
+            WS_CHILD
+                | WS_VSCROLL
+                | (ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            null_mut(),
+            module,
+            null(),
+        );
+        if hwnd.is_null() || pin.is_null() || entry.is_null() {
+            return Err("창 생성 오류".into());
+        }
+        let mut tray = tray::Tray::new(hwnd);
+        if !tray.update(
+            true,
+            false,
+            &format!(
+                "{} 로 화면을 선택하세요. 오른쪽 클릭으로 단축키 변경과 종료가 가능합니다.",
+                tray.shortcut()
+            ),
+        ) {
+            return Err("트레이 아이콘 등록 실패".into());
+        }
+        let mut app = App {
+            hwnd,
+            pin,
+            entry,
+            entry_font: null_mut(),
+            tray,
+            s: Session::default(),
+            previous: null_mut(),
+            pinned: None,
+            frame: None,
+            text: None,
+            back: Page::Edit,
+            swatch: None,
+            pressed: None,
+        };
+        if demo {
+            app.previous = GetForegroundWindow();
+            app.open(smoke::sample()?, monitor()?)?
+        }
+        APP.with(|a| a.replace(Some(app)));
+        invalidate(hwnd);
+        let mut m = MSG::default();
+        loop {
+            match GetMessageW(&mut m, null_mut(), 0, 0) {
+                -1 => return Err("메시지 처리 오류".into()),
+                0 => break,
+                _ => {}
+            }
+            if m.hwnd == entry
+                && m.message == WM_KEYDOWN
+                && (m.wParam == VK_ESCAPE as usize
+                    || m.wParam == VK_RETURN as usize && GetKeyState(VK_CONTROL as _) < 0)
+            {
+                SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
+                continue;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        let app = APP.with(|s| s.take()).unwrap();
+        DestroyWindow(entry);
+        if !app.entry_font.is_null() {
+            DeleteObject(app.entry_font);
+        }
+        drop(app);
+        DestroyWindow(pin);
+        DestroyWindow(hwnd);
+        CloseHandle(lock);
+    }
+    Ok(())
+}

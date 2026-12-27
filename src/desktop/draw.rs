@@ -1,0 +1,381 @@
+use super::wide;
+use ici::image::{Area, Image};
+use std::ptr::{copy_nonoverlapping, null_mut};
+use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
+
+pub const BG: u32 = 0x191c23;
+pub const PAPER: u32 = 0xf4f5f1;
+pub const MUTED: u32 = 0xc7ccd6;
+pub const MINT: u32 = 0x92f1bf;
+pub const INK: u32 = 0x17251e;
+pub const CENTER: u32 = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+pub const LEFT: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+
+fn color(rgb: u32) -> u32 {
+    rgb.swap_bytes() >> 8
+}
+
+pub fn info(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn font(px: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            if bold { 650 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as _,
+            0,
+            0,
+            ANTIALIASED_QUALITY as _,
+            0,
+            wide("Malgun Gothic").as_ptr(),
+        )
+    }
+}
+
+/// Owns one top-down, 32-bit bitmap and its memory DC. No stock object is freed.
+pub struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    prev: HGDIOBJ,
+    bits: *mut u32,
+    pub w: i32,
+    pub h: i32,
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.prev);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+impl Surface {
+    pub fn new(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 || w as i64 * h as i64 > 36_000_000 {
+            return None;
+        }
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &info(w, h), DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let prev = SelectObject(dc, bmp);
+            SetBkMode(dc, TRANSPARENT as _);
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            Some(Self {
+                dc,
+                bmp,
+                prev,
+                bits: bits.cast(),
+                w,
+                h,
+            })
+        }
+    }
+    pub fn present(&self, dest: HDC) {
+        unsafe {
+            BitBlt(dest, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
+        }
+    }
+    pub fn image(&self) -> Result<Image, String> {
+        let mut img = Image::new(self.w, self.h, 0)?;
+        unsafe {
+            GdiFlush();
+            copy_nonoverlapping(self.bits, img.pixels.as_mut_ptr(), img.pixels.len())
+        }
+        for p in &mut img.pixels {
+            *p |= 0xff000000
+        }
+        Ok(img)
+    }
+    pub fn rect(&self, a: Area, rgb: u32, r: i32) {
+        unsafe {
+            let brush = CreateSolidBrush(color(rgb));
+            let old = SelectObject(self.dc, brush);
+            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            RoundRect(
+                self.dc,
+                a.x,
+                a.y,
+                a.right() + 1,
+                a.bottom() + 1,
+                r * 2,
+                r * 2,
+            );
+            SelectObject(self.dc, pen);
+            SelectObject(self.dc, old);
+            DeleteObject(brush);
+        }
+    }
+    pub fn frame(&self, a: Area, c: u32, t: i32) {
+        self.rect(Area::new(a.x - t, a.y - t, a.w + 2 * t, t), c, 0);
+        self.rect(Area::new(a.x - t, a.bottom(), a.w + 2 * t, t), c, 0);
+        self.rect(Area::new(a.x - t, a.y, t, a.h), c, 0);
+        self.rect(Area::new(a.right(), a.y, t, a.h), c, 0);
+    }
+    pub fn text(&self, a: Area, s: &str, size: i32, bold: bool, rgb: u32, align: u32) -> i32 {
+        unsafe {
+            let font = font(size, bold);
+            let old = SelectObject(self.dc, font);
+            SetTextColor(self.dc, color(rgb));
+            let mut rect = RECT {
+                left: a.x,
+                top: a.y,
+                right: a.right(),
+                bottom: a.bottom(),
+            };
+            let n = DrawTextW(
+                self.dc,
+                wide(s).as_ptr(),
+                -1,
+                &mut rect,
+                align | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+            n
+        }
+    }
+    pub fn blit(&self, img: &Image, a: Area) {
+        unsafe {
+            StretchDIBits(
+                self.dc,
+                a.x,
+                a.y,
+                a.w,
+                a.h,
+                0,
+                0,
+                img.w,
+                img.h,
+                img.pixels.as_ptr().cast(),
+                &info(img.w, img.h),
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+}
+
+/// The preview, clipboard and file all consume the same flattened image.
+pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String> {
+    let pair = b.is_some();
+    let col = if pair { 720 } else { 1440 };
+    let w = if pair { 1560 } else { 1520 };
+    let media_h = |i: &Image| (i.h as f64 * col as f64 / i.w as f64).round() as i32;
+    let h = media_h(a).max(b.map_or(0, media_h)).clamp(210, 1250);
+    let style = DT_WORDBREAK | DT_EDITCONTROL;
+    let text_box = Area::new(40, h + 126, w - 80, 5000);
+    let err = "이미지 생성에 필요한 메모리가 부족합니다.";
+    let text_h =
+        Surface::new(1, 1)
+            .ok_or(err)?
+            .text(text_box, request, 35, true, INK, style | DT_CALCRECT);
+    let surface = Surface::new(w, h + 162 + text_h).ok_or(err)?;
+    surface.rect(Area::new(0, 0, w, surface.h), PAPER, 0);
+    for (index, img) in std::iter::once(a).chain(b).enumerate() {
+        let x = 40 + index as i32 * (col + 40);
+        let badge = Area::new(x, 25, 48, 48);
+        surface.rect(badge, if index == 0 { 0x5943dd } else { 0x00775e }, 12);
+        surface.text(
+            badge,
+            if index == 0 { "A" } else { "B" },
+            28,
+            true,
+            0xffffff,
+            CENTER,
+        );
+        surface.text(
+            Area::new(x + 64, 25, col - 170, 48),
+            if index == 0 {
+                "대상 화면"
+            } else {
+                "참고 화면"
+            },
+            27,
+            true,
+            INK,
+            LEFT,
+        );
+        let frame = Area::new(x, 96, col, h);
+        surface.rect(frame, 0xffffff, 12);
+        surface.blit(img, frame.fit(img.w, img.h, 2.0));
+    }
+    surface.text(
+        Area::new(w - 128, 20, 88, 51),
+        "ici.",
+        38,
+        true,
+        INK,
+        CENTER,
+    );
+    surface.text(text_box, request, 35, true, INK, style);
+    surface.image()
+}
+
+use super::session::{Action, Page, Session};
+impl Session {
+    pub fn paint(&self, s: &Surface) {
+        let px = |i| self.px(i);
+        s.rect(Area::new(0, 0, s.w, s.h), BG, 0);
+        if self.page == Page::Select {
+            let Some(img) = &self.input else { return };
+            s.blit(img, self.view);
+            let region = self.down.map(|p| Area::span(p, self.cursor));
+            // Shade only the temporary screen bitmap, never the source crop.
+            if let Some(shade) = Surface::new(1, 1) {
+                shade.rect(Area::new(0, 0, 1, 1), 0x101424, 0);
+                unsafe {
+                    let save = SaveDC(s.dc);
+                    if let Some(r) = region {
+                        ExcludeClipRect(s.dc, r.x, r.y, r.right(), r.bottom());
+                    }
+                    GdiAlphaBlend(
+                        s.dc,
+                        0,
+                        0,
+                        s.w,
+                        s.h,
+                        shade.dc,
+                        0,
+                        0,
+                        1,
+                        1,
+                        BLENDFUNCTION {
+                            SourceConstantAlpha: 90,
+                            ..Default::default()
+                        },
+                    );
+                    RestoreDC(s.dc, save);
+                }
+            }
+            let mut label = if self.shots.is_empty() {
+                "드래그 선택   ·   Enter 전체   ·   C 색상   ·   Esc 취소"
+            } else {
+                "ici.    B 참고할 곳을 선택하세요    ·    Esc 돌아가기"
+            }
+            .to_string();
+            let mut panel = Area::new((s.w - px(430)) / 2, px(18), px(430), px(44));
+            if let Some(rect) = region {
+                s.frame(rect, MINT, px(2).max(1));
+                if let Some(r) = self.selection() {
+                    label = format!("{} × {} px", r.w, r.h);
+                    panel.w = px(164);
+                    panel.x = self.cursor.x.clamp(0, s.w - panel.w);
+                    panel.y = if self.cursor.y + px(63) < s.h {
+                        self.cursor.y + px(18)
+                    } else {
+                        self.cursor.y - px(57)
+                    };
+                }
+            } else if panel.contains(self.cursor) {
+                panel.y = s.h - px(65);
+            }
+            s.rect(panel, INK, px(13));
+            s.text(panel, &label, px(15), true, MINT, CENTER);
+            return;
+        }
+        let Some(img) = &self.preview else { return };
+        if let Some(mark) = self.drag_mark().filter(|_| self.page == Page::Edit) {
+            s.blit(&self.shots.last().unwrap().render(Some(mark)), self.view)
+        } else {
+            s.blit(img, self.view)
+        }
+        s.text(
+            Area::new(px(25), px(9), px(55), px(46)),
+            "ici.",
+            px(30),
+            true,
+            MINT,
+            LEFT,
+        );
+        let title = match self.page {
+            Page::Edit if self.shots.len() == 2 => {
+                "B    참고할 곳  /  필요하면 가린 다음 나란히 보세요."
+            }
+            Page::Edit => "A    바꿀 곳  /  드래그해서 표시하세요.",
+            Page::Pair => "여기를, 이렇게.   /   전달할 한 장",
+            Page::Ocr => "글자 복사   /   원본과 비교하고 아래에서 수정하세요.",
+            Page::Note => "메모   /   전달할 내용을 입력하세요.",
+            _ => "",
+        };
+        s.text(
+            Area::new(px(85), px(12), s.w - px(215), px(44)),
+            title,
+            px(16),
+            true,
+            PAPER,
+            LEFT,
+        );
+        for b in &self.buttons {
+            let on = match b.action {
+                Action::Mark(tool) => self.tool == tool,
+                Action::Preset(intent) => self.intent == intent,
+                _ => false,
+            };
+            let primary = matches!(b.action, Action::Copy | Action::Accept);
+            let (bg, fg) = if primary {
+                (MINT, INK)
+            } else if on {
+                (0x6551df, 0xffffff)
+            } else if b.area.contains(self.cursor) {
+                (0x495265, 0xffffff)
+            } else {
+                (0x2b303c, PAPER)
+            };
+            s.rect(b.area, bg, px(10));
+            s.text(b.area, b.label, px(14), true, fg, CENTER);
+        }
+        let note = if !self.hint.is_empty() {
+            self.hint.clone()
+        } else if self.page == Page::Edit {
+            let note = &self.shots.last().unwrap().note;
+            if !note.is_empty() {
+                format!("메모   ·   {note}")
+            } else {
+                format!(
+                    "{} × {} px    ·    Ctrl + Z 되돌리기    ·    Esc 취소",
+                    img.w, img.h
+                )
+            }
+        } else if self.is_input() {
+            "Ctrl + Enter 확인    ·    Esc 돌아가기".into()
+        } else {
+            "A 바꿀 곳    /    B 참고할 곳    ·    이미지에 표시된 내용만 전달합니다.".into()
+        };
+        s.text(
+            Area::new(px(20), s.h - px(45), s.w - px(40), px(36)),
+            &note,
+            px(14),
+            false,
+            if self.hint.is_empty() { MUTED } else { MINT },
+            CENTER,
+        );
+    }
+}

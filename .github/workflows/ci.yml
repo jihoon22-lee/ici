@@ -1,0 +1,42 @@
+name: ici
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    name: Merge Gate
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+      RUST_TEST_THREADS: 2
+      RUSTFLAGS: -Ctarget-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Check Unicode, DIB, PNG and clipboard history exclusion on disposable runner
+        env:
+          ICI_TEST_CLIPBOARD: disposable
+        run: cargo test --locked --bin ici isolated_clipboard_roundtrip -- --ignored
+      - run: cargo build --release --locked
+      - name: Package and run the extracted Windows program
+        run: ./packaging/build.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ici-windows-preview
+          if-no-files-found: error
+          path: |
+            dist/ici-windows-x64.zip
+            dist/ici-windows-x64-unsigned.msix
+            dist/SHA256SUMS
+            dist/smoke

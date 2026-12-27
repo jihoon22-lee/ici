@@ -1,0 +1,362 @@
+use super::*;
+use std::{
+    fs::File,
+    io::BufReader,
+    sync::mpsc::{self, TryRecvError},
+};
+use windows_sys::Win32::UI::Controls::{EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL};
+impl App {
+    pub(super) fn call(&mut self, from_file: bool) -> Result<(), String> {
+        if self.s.page != Page::Hidden {
+            unsafe {
+                SetForegroundWindow(self.hwnd);
+            }
+            return Ok(());
+        }
+        if self.frame.is_some() {
+            return Ok(());
+        }
+        self.previous = unsafe { GetForegroundWindow() };
+        let display = monitor()?;
+        if from_file {
+            if let Some(path) = output::choose(self.hwnd, false)? {
+                let file = File::open(path).map_err(|e| e.to_string())?;
+                self.open(Image::read_png(BufReader::new(file))?, display)?
+            }
+        } else {
+            self.timer()?;
+            let (send, recv) = mpsc::channel();
+            self.frame = Some(recv);
+            std::thread::spawn(move || {
+                let result = native::capture(display.handle).map(|img| (img, display));
+                let _ = send.send(result);
+            });
+        }
+        Ok(())
+    }
+    fn timer(&self) -> Result<(), String> {
+        if unsafe { SetTimer(self.hwnd, 1, 25, None) } == 0 {
+            return Err("작업 타이머를 만들지 못했습니다.".into());
+        }
+        Ok(())
+    }
+    pub(super) fn poll(&mut self) -> Result<(), String> {
+        if let Some(rx) = &self.frame {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                result => {
+                    self.frame = None;
+                    unsafe {
+                        KillTimer(self.hwnd, 1);
+                    }
+                    let (img, m) = result.map_err(|_| "캡처 중단")??;
+                    if img.w != m.area.w || img.h != m.area.h {
+                        return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
+                    }
+                    self.open(img, m)?
+                }
+            }
+        }
+        if let Some(rx) = &self.text {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                result => {
+                    self.text = None;
+                    unsafe {
+                        KillTimer(self.hwnd, 1);
+                    }
+                    unsafe {
+                        EnableWindow(self.entry, 1);
+                        SetFocus(self.entry);
+                    }
+                    match result.map_err(|_| "인식 중단")? {
+                        Ok(text) if !text.trim().is_empty() => {
+                            self.set_entry(&text);
+                            self.s.hint =
+                                "원본의 숫자와 문구를 확인하세요.   ·   Ctrl + Enter 복사".into();
+                        }
+                        Ok(_) => {
+                            self.s.hint =
+                                "읽은 글자가 없습니다. 다른 언어를 선택하거나 직접 입력하세요."
+                                    .into()
+                        }
+                        Err(e) => {
+                            self.s.hint =
+                                "글자 인식 실패   ·   다른 언어나 이미지 복사를 사용하세요.".into();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        if self.frame.is_none() && self.text.is_none() {
+            unsafe {
+                KillTimer(self.hwnd, 1);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn open(&mut self, img: Image, m: Monitor) -> Result<(), String> {
+        self.swatch = None;
+        self.s.begin(img, m.area, m.dpi);
+        self.display()
+    }
+    fn display(&self) -> Result<(), String> {
+        let r = self.s.screen;
+        unsafe {
+            if SetWindowPos(self.hwnd, HWND_TOPMOST, r.x, r.y, r.w, r.h, SWP_SHOWWINDOW) == 0 {
+                return Err("화면 표시 오류".into());
+            }
+            SetForegroundWindow(self.hwnd);
+            SetFocus(self.hwnd);
+            invalidate(self.hwnd)
+        }
+        Ok(())
+    }
+    fn set_entry(&self, text: &str) {
+        unsafe {
+            SetWindowTextW(self.entry, wide(text).as_ptr());
+            SendMessageW(self.entry, EM_EMPTYUNDOBUFFER, 0, 0);
+            SendMessageW(self.entry, EM_SETSEL, 0, -1);
+        }
+    }
+    fn read_entry(&self) -> String {
+        unsafe {
+            let mut buf = vec![0; GetWindowTextLengthW(self.entry) as usize + 1];
+            let n = GetWindowTextW(self.entry, buf.as_mut_ptr(), buf.len() as _);
+            String::from_utf16_lossy(&buf[..n as usize])
+        }
+    }
+    fn hide_entry(&mut self) {
+        self.text = None;
+        self.set_entry("");
+        unsafe {
+            ShowWindow(self.entry, SW_HIDE);
+            EnableWindow(self.entry, 1);
+            SetFocus(self.hwnd);
+        }
+    }
+    fn entry_page(&mut self, page: Page, value: &str) -> Result<(), String> {
+        if !self.s.is_input() {
+            self.back = self.s.page
+        }
+        self.s.show(page)?;
+        let r = self.s.entry;
+        unsafe {
+            let font = draw::font(self.s.px(20), false);
+            SendMessageW(self.entry, WM_SETFONT, font as usize, 1);
+            if !self.entry_font.is_null() {
+                DeleteObject(self.entry_font);
+            }
+            self.entry_font = font;
+            SendMessageW(
+                self.entry,
+                EM_SETLIMITTEXT,
+                if page == Page::Note { 160 } else { 65535 },
+                0,
+            );
+            self.set_entry(value);
+            SetWindowPos(self.entry, HWND_TOP, r.x, r.y, r.w, r.h, SWP_SHOWWINDOW);
+            SetFocus(self.entry);
+        }
+        Ok(())
+    }
+    fn start_ocr(&mut self, tag: &'static str) -> Result<(), String> {
+        if self.text.is_some() {
+            return Ok(());
+        }
+        let existing = if self.s.page == Page::Ocr {
+            self.read_entry()
+        } else {
+            String::new()
+        };
+        if !existing.is_empty()
+            && unsafe {
+                MessageBoxW(
+                    self.hwnd,
+                    wide("현재 글자를 새 인식 결과로 바꿀까요?").as_ptr(),
+                    wide("ici").as_ptr(),
+                    MB_OKCANCEL | MB_ICONQUESTION,
+                )
+            } != IDOK
+        {
+            return Ok(());
+        }
+        self.entry_page(Page::Ocr, &existing)?;
+        let image = self.s.shots[0].render(None);
+        self.timer()?;
+        unsafe {
+            EnableWindow(self.entry, 0);
+            SetFocus(self.hwnd);
+        }
+        self.s.hint = "기기에서 글자를 읽고 있습니다…".into();
+        let (tx, rx) = mpsc::channel();
+        self.text = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(native::recognize(&image, tag));
+        });
+        Ok(())
+    }
+    fn hidden(&mut self) {
+        self.hide_entry();
+        self.pressed = None;
+        self.swatch = None;
+        unsafe {
+            ReleaseCapture();
+            ShowWindow(self.hwnd, SW_HIDE);
+            if IsWindow(self.previous) != 0 {
+                SetForegroundWindow(self.previous);
+            }
+        }
+    }
+    pub(super) fn finish(&mut self) {
+        self.hidden();
+        self.s = Session::default();
+        self.tray.update(false, false, "");
+    }
+    pub(super) fn resume(&mut self) -> Result<(), String> {
+        self.frame = None;
+        self.swatch = None;
+        self.s.shots.truncate(1);
+        let m = monitor()?;
+        self.s.screen = m.area;
+        self.s.scale = (m.dpi as f64 / 96.)
+            .min(m.area.w as f64 / 700.)
+            .min(m.area.h as f64 / 480.);
+        self.s.show(Page::Edit)?;
+        self.tray.update(false, false, "");
+        self.display()
+    }
+    pub(super) fn escape(&mut self) -> Result<(), String> {
+        if self.s.down.take().is_some() {
+            unsafe {
+                ReleaseCapture();
+            }
+            return Ok(());
+        }
+        match self.s.page {
+            Page::Ocr | Page::Note => {
+                self.hide_entry();
+                self.s.show(self.back)?
+            }
+            Page::Select if !self.s.shots.is_empty() => self.resume()?,
+            Page::Edit if self.s.shots.len() == 2 => self.resume()?,
+            _ => self.finish(),
+        }
+        Ok(())
+    }
+
+    pub(super) fn act(&mut self, action: Action) -> Result<(), String> {
+        use Action::*;
+        match action {
+            Close => self.escape()?,
+            Back => {
+                if self.s.page == Page::Pair {
+                    self.s.show(Page::Edit)?
+                } else {
+                    self.escape()?
+                }
+            }
+            Mark(tool) => {
+                self.s.tool = tool;
+                self.s.hint.clear()
+            }
+            Undo => {
+                self.swatch = None;
+                self.s.shots.last_mut().unwrap().undo();
+                self.s.show(Page::Edit)?
+            }
+            Reference => {
+                self.s.show(Page::Hidden)?;
+                self.hidden();
+                self.tray.update(
+                    false,
+                    true,
+                    &format!(
+                        "A를 잠시 보관합니다. 다른 창에서 {} 로 B를 선택하세요.",
+                        self.tray.shortcut()
+                    ),
+                );
+            }
+            Accept if self.s.page == Page::Note => {
+                let text = self.read_entry();
+                self.s.shots[0].note = text;
+                self.hide_entry();
+                self.s.show(self.back)?;
+            }
+            Accept => self.s.show(Page::Pair)?,
+            Swap => {
+                let [a, b] = self.s.shots.as_mut_slice() else {
+                    return Ok(());
+                };
+                std::mem::swap(&mut a.note, &mut b.note);
+                self.s.shots.swap(0, 1);
+                self.s.show(Page::Pair)?
+            }
+            Preset(intent) => {
+                self.s.intent = intent;
+                self.s.show(Page::Pair)?;
+                if intent == Intent::Custom {
+                    self.act(Action::Note)?;
+                }
+            }
+            Note => self.entry_page(Page::Note, &self.s.shots[0].note.clone())?,
+            Ocr(tag) => self.start_ocr(tag)?,
+            Save => {
+                if let Some(name) = output::choose(self.hwnd, true)? {
+                    let bytes = self.s.output()?.png()?;
+                    std::fs::write(name, bytes).map_err(|e| e.to_string())?;
+                    self.finish();
+                }
+            }
+            Pin => {
+                let img = self.s.output()?.into_owned();
+                let r = self.s.screen;
+                let dst = Area::new(0, 0, r.w * 2 / 3, r.h * 2 / 3).fit(img.w, img.h, 1.);
+                self.pinned = Some(img);
+                self.finish();
+                unsafe {
+                    SetWindowPos(
+                        self.pin,
+                        HWND_TOPMOST,
+                        r.x + 30,
+                        r.y + 48,
+                        dst.w,
+                        dst.h,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    );
+                    invalidate(self.pin)
+                }
+                self.tray.update(
+                    false,
+                    false,
+                    "드래그 이동   ·   휠 확대/축소   ·   오른쪽 클릭 닫기",
+                );
+            }
+            Color => {
+                let Some(rgb) = self.swatch else {
+                    self.s.hint = "이미지 위에서 C 키를 눌러 색상을 복사하세요.".into();
+                    return Ok(());
+                };
+                output::copy_text(self.hwnd, &format!("#{rgb:06X}"))?;
+                self.finish()
+            }
+            Text => {
+                output::copy_text(self.hwnd, &self.s.request())?;
+                self.finish()
+            }
+            Copy => {
+                if self.s.page == Page::Ocr {
+                    if self.text.is_some() {
+                        return Ok(());
+                    }
+                    output::copy_text(self.hwnd, &self.read_entry())?;
+                } else {
+                    output::copy_image(self.hwnd, self.s.output()?.as_ref())?
+                }
+                self.finish()
+            }
+        }
+        Ok(())
+    }
+}
