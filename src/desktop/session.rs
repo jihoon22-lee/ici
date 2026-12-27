@@ -21,6 +21,8 @@ pub enum Action {
     Pin,
     Color,
     Ocr(&'static str),
+    Format(usize),
+    Boost,
     Mark(Tool),
     Undo,
     Redo,
@@ -81,6 +83,9 @@ pub struct Session {
     pub input: Option<Image>,
     pub shots: Vec<Shot>,
     pub preview: Option<Rc<Image>>,
+    pub ocr_format: usize,
+    pub ocr_drafts: [String; 3],
+    pub language: &'static str,
     pub quick: Quick,
     pub lens: bool,
     pub shade: OnceCell<super::draw::Surface>,
@@ -105,6 +110,9 @@ impl Default for Session {
             input: None,
             shots: vec![],
             preview: None,
+            ocr_drafts: Default::default(),
+            ocr_format: 0,
+            language: "",
             quick: Quick::Edit,
             lens: false,
             shade: OnceCell::new(),
@@ -305,12 +313,20 @@ impl Session {
                     ("B 편집", Back),
                 ])
             }
-            Page::Ocr => groups.push(vec![
-                ("글자 복사", Copy),
-                ("한국어", Ocr("ko")),
-                ("English", Ocr("en-US")),
-                ("돌아가기", Back),
-            ]),
+            Page::Ocr => {
+                groups.push(vec![
+                    ("원문", Format(0)),
+                    ("한 줄", Format(1)),
+                    ("표 · TSV", Format(2)),
+                    ("작은 글씨 2×", Boost),
+                ]);
+                groups.push(vec![
+                    ("글자 복사", Copy),
+                    ("한국어", Ocr("ko")),
+                    ("English", Ocr("en-US")),
+                    ("돌아가기", Back),
+                ])
+            }
             Page::Note => groups.push(vec![("메모 적용", Accept), ("취소", Back)]),
             _ => {}
         }

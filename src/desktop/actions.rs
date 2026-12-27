@@ -70,8 +70,12 @@ impl App {
                         SetFocus(self.entry);
                     }
                     match result.map_err(|_| "인식 중단")? {
-                        Ok(text) if !text.trim().is_empty() => {
-                            self.set_entry(&text);
+                        Ok(reading) if !reading.text.trim().is_empty() => {
+                            self.set_entry(&reading.text);
+                            self.s.ocr_format = 0;
+                            let one = reading.one_line();
+                            self.s.ocr_drafts =
+                                [reading.text, one, reading.table.unwrap_or_default()];
                             self.s.hint =
                                 "원본의 숫자와 문구를 확인하세요.   ·   Ctrl + Enter 복사".into();
                         }
@@ -133,7 +137,11 @@ impl App {
         }
     }
     fn hide_entry(&mut self) {
+        self.cancel_text
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.text = None;
+        self.s.ocr_drafts = Default::default();
+        self.s.ocr_format = 0;
         self.set_entry("");
         unsafe {
             ShowWindow(self.entry, SW_HIDE);
@@ -166,7 +174,7 @@ impl App {
         }
         Ok(())
     }
-    fn start_ocr(&mut self, tag: &'static str) -> Result<(), String> {
+    fn start_ocr(&mut self, tag: &'static str, boost: bool) -> Result<(), String> {
         if self.text.is_some() {
             return Ok(());
         }
@@ -175,11 +183,11 @@ impl App {
         } else {
             String::new()
         };
-        if !existing.is_empty()
+        if (!existing.is_empty() || self.s.ocr_drafts.iter().any(|v| !v.is_empty()))
             && unsafe {
                 MessageBoxW(
                     self.hwnd,
-                    wide("현재 글자를 새 인식 결과로 바꿀까요?").as_ptr(),
+                    wide("다시 읽으면 모든 형식의 편집 내용이 바뀝니다. 계속할까요?").as_ptr(),
                     wide("ici").as_ptr(),
                     MB_OKCANCEL | MB_ICONQUESTION,
                 )
@@ -188,6 +196,7 @@ impl App {
             return Ok(());
         }
         self.entry_page(Page::Ocr, &existing)?;
+        self.s.language = tag;
         let image = self.s.shots[0].render(None);
         self.timer()?;
         unsafe {
@@ -197,8 +206,15 @@ impl App {
         self.s.hint = "기기에서 글자를 읽고 있습니다…".into();
         let (tx, rx) = mpsc::channel();
         self.text = Some(rx);
+        self.cancel_text = Default::default();
+        let flag = self.cancel_text.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(native::recognize(&image, tag));
+            let input = if boost {
+                ici::ocr::enhance(&image)
+            } else {
+                Ok(image)
+            };
+            let _ = tx.send(input.and_then(|img| native::recognize_layout(&img, tag, &flag)));
         });
         Ok(())
     }
@@ -331,7 +347,29 @@ impl App {
                 }
             }
             Note => self.entry_page(Page::Note, &self.s.shots[0].note.clone())?,
-            Ocr(tag) => self.start_ocr(tag)?,
+            Ocr(tag) => self.start_ocr(tag, false)?,
+            Boost => self.start_ocr(self.s.language, true)?,
+            Format(index) => {
+                if self.text.is_some() || index == self.s.ocr_format {
+                    return Ok(());
+                }
+                if index == 2 && self.s.ocr_drafts[2].is_empty() {
+                    self.s.hint = "표 열을 구분하기 어렵습니다. 원문을 확인해 주세요.".into();
+                    return Ok(());
+                }
+                self.s.ocr_drafts[self.s.ocr_format] = self.read_entry();
+                self.s.ocr_format = index;
+                self.set_entry(&self.s.ocr_drafts[index]);
+                unsafe {
+                    SetFocus(self.entry);
+                }
+                self.s.hint = if index == 2 {
+                    "추정한 표입니다. 열과 숫자를 확인한 뒤 복사하세요."
+                } else {
+                    "이 형식의 편집 내용이 별도로 유지됩니다."
+                }
+                .into()
+            }
             Save => {
                 if let Some(name) = output::choose(self.hwnd, true)? {
                     let bytes = self.s.output()?.png()?;

@@ -1,5 +1,9 @@
 //! One requested frame per session. WinRT objects never leave the calling thread.
-use ici::image::Image;
+use ici::{
+    image::{Area, Image},
+    ocr::{Reading, Word},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::{
     Globalization::Language,
@@ -183,11 +187,18 @@ fn frame(target: Target) -> Result<Image> {
 }
 
 pub fn recognize(image: &Image, tag: &str) -> std::result::Result<String, String> {
-    read(image, tag).map_err(|e| {
+    recognize_layout(image, tag, &AtomicBool::new(false)).map(|r| r.text)
+}
+pub fn recognize_layout(
+    image: &Image,
+    tag: &str,
+    cancel: &AtomicBool,
+) -> std::result::Result<Reading, String> {
+    read(image, tag, cancel).map_err(|e| {
         format!("글자를 읽지 못했습니다. Windows 언어 팩을 확인하거나 다른 언어를 선택하세요.\n{e}")
     })
 }
-fn read(image: &Image, tag: &str) -> Result<String> {
+fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
     let _rt = Runtime::start()?;
     let limit = OcrEngine::MaxImageDimension()? as i32;
     if image.w.max(image.h) > limit {
@@ -214,12 +225,34 @@ fn read(image: &Image, tag: &str) -> Result<String> {
         image.w,
         image.h,
     )?;
-    let result = engine.RecognizeAsync(&bitmap)?.join()?;
-    let mut lines = Vec::new();
-    for line in result.Lines()? {
-        lines.push(line.Text()?.to_string())
+    let op = engine.RecognizeAsync(&bitmap)?;
+    let started = Instant::now();
+    while op.Status()?.0 == 0 {
+        if cancel.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(12) {
+            let _ = op.Cancel();
+            return Err("인식 취소 또는 시간 초과".into());
+        }
+        std::thread::sleep(Duration::from_millis(12));
     }
-    Ok(lines.join("\r\n"))
+    let result = op.GetResults()?;
+    let mut lines = Vec::new();
+    let mut words = Vec::new();
+    for line in result.Lines()? {
+        lines.push(line.Text()?.to_string());
+        for item in line.Words()? {
+            let r = item.BoundingRect()?;
+            words.push(Word {
+                bounds: Area::new(
+                    r.X.round() as _,
+                    r.Y.round() as _,
+                    r.Width.round() as _,
+                    r.Height.round() as _,
+                ),
+                text: item.Text()?.to_string(),
+            })
+        }
+    }
+    Ok(Reading::from_lines(lines, words))
 }
 
 /// Exercise the capture path without acquiring a desktop or any other app's

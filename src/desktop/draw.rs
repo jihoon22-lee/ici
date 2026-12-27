@@ -436,6 +436,8 @@ impl Session {
         for b in &self.buttons {
             let on = match b.action {
                 Action::Mark(tool) => self.tool == tool,
+                Action::Format(i) => self.ocr_format == i,
+                Action::Ocr(lang) => !lang.is_empty() && self.language == lang,
                 Action::Preset(intent) => self.intent == intent,
                 _ => false,
             };

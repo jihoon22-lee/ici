@@ -84,7 +84,8 @@ struct App {
     paint_buffer: RefCell<Option<draw::Surface>>,
     pinned: Option<Image>,
     frame: Option<Receiver<Result<(Image, Monitor), String>>>,
-    text: Option<Receiver<Result<String, String>>>,
+    text: Option<Receiver<Result<ici::ocr::Reading, String>>>,
+    cancel_text: std::sync::Arc<std::sync::atomic::AtomicBool>,
     back: Page,
     swatch: Option<u32>,
     pressed: Option<Action>,
@@ -347,6 +348,11 @@ impl App {
         }
         let a = match key {
             VK_ESCAPE => return self.escape(),
+            0x31..=0x33
+                if self.s.page == Page::Ocr && unsafe { GetKeyState(VK_CONTROL as _) < 0 } =>
+            {
+                Action::Format(key as usize - 0x31)
+            }
             0x43 if unsafe { GetKeyState(VK_CONTROL as _) < 0 } && self.s.page != Page::Select => {
                 Action::Copy
             }
@@ -539,6 +545,7 @@ fn launch(demo: bool) -> Result<(), String> {
             pinned: None,
             frame: None,
             text: None,
+            cancel_text: Default::default(),
             back: Page::Edit,
             swatch: None,
             pressed: None,
@@ -556,13 +563,18 @@ fn launch(demo: bool) -> Result<(), String> {
                 0 => break,
                 _ => {}
             }
-            if m.hwnd == entry
-                && m.message == WM_KEYDOWN
-                && (m.wParam == VK_ESCAPE as usize
-                    || m.wParam == VK_RETURN as usize && GetKeyState(VK_CONTROL as _) < 0)
-            {
-                SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
-                continue;
+            if m.hwnd == entry && m.message == WM_KEYDOWN {
+                let ctrl = GetKeyState(VK_CONTROL as _) < 0;
+                if ctrl && m.wParam == 0x41 {
+                    SendMessageW(entry, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+                    continue;
+                }
+                if m.wParam == VK_ESCAPE as usize
+                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x33)
+                {
+                    SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
+                    continue;
+                }
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);

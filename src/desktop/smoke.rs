@@ -73,8 +73,62 @@ pub fn check(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let result = native::recognize(&a, tag).unwrap_or_else(|s| format!("unavailable: {s}"));
         fs::write(path.join(format!("{tag}.txt")), result)?;
     }
+    fs::write(path.join("stage.txt"), "ocr table")?;
+    table_sample(path)?;
     fs::remove_file(path.join("stage.txt"))?;
     fs::write(path.join("complete.txt"), "OK")?;
+    Ok(())
+}
+
+fn table_sample(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let table = Surface::new(780, 208).ok_or("GDI")?;
+    table.rect(Area::new(0, 0, 780, 208), 0xffffff, 0);
+    for (row, fields) in [
+        ["Project", "Count", "Price"],
+        ["Green", "270", "850"],
+        ["Blue", "", "480"],
+        ["Orange", "380", "720"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (col, text) in fields.iter().enumerate() {
+            table.text(
+                Area::new(36 + 260 * col as i32, 10 + 48 * row as i32, 205, 44),
+                text,
+                28,
+                false,
+                INK,
+                LEFT,
+            );
+        }
+    }
+    let img = table.image()?;
+    fs::write(path.join("table.png"), img.png()?)?;
+    for (mode, input) in [
+        ("table", img.clone()),
+        ("table-2x", ici::ocr::enhance(&img)?),
+    ] {
+        let result = native::recognize_layout(&input, "en-US", &false.into())
+            .map(|r| r.table.unwrap_or_else(|| format!("no table: {}", r.text)))
+            .unwrap_or_else(|s| format!("unavailable: {s}"));
+        fs::write(path.join(format!("{mode}.tsv")), result)?;
+    }
+    let small = Surface::new(380, 50).ok_or("GDI")?;
+    small.rect(Area::new(0, 0, 380, 50), INK, 0);
+    small.text(
+        Area::new(10, 0, 360, 50),
+        "Small screen text 2026",
+        14,
+        false,
+        0xffffff,
+        LEFT,
+    );
+    let enhanced = ici::ocr::enhance(&small.image()?)?;
+    fs::write(path.join("enhanced.png"), enhanced.png()?)?;
+    let result =
+        native::recognize(&enhanced, "en-US").unwrap_or_else(|s| format!("unavailable: {s}"));
+    fs::write(path.join("small.txt"), result)?;
     Ok(())
 }
 
