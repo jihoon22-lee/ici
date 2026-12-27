@@ -112,6 +112,12 @@ impl Drop for Block {
     }
 }
 fn publish(hwnd: HWND, items: Vec<(u32, Block)>) -> Result<(), String> {
+    #[cfg(test)]
+    if std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        || std::env::var("ICI_TEST_CLIPBOARD").as_deref() != Ok("disposable")
+    {
+        return Err("Clipboard access disabled in tests".into());
+    }
     let exclude = Block::make(&1u32.to_le_bytes())?;
     unsafe {
         let format =

@@ -42,6 +42,13 @@ pub struct Tray {
 }
 impl Tray {
     pub fn new(hwnd: HWND) -> Self {
+        if cfg!(test) {
+            return Self {
+                data: NOTIFYICONDATAW::default(),
+                key: None,
+                restart: 0,
+            };
+        }
         let mut pixels = [0u32; 32 * 32];
         for y in 0..32usize {
             for x in 0..32usize {
@@ -116,6 +123,9 @@ impl Tray {
         true
     }
     pub fn update(&mut self, first: bool, pending: bool, msg: &str) -> bool {
+        if self.data.hWnd.is_null() {
+            return true;
+        }
         let hint = if pending {
             "참고할 화면 선택"
         } else {
@@ -198,6 +208,9 @@ impl Tray {
 }
 impl Drop for Tray {
     fn drop(&mut self) {
+        if self.data.hWnd.is_null() {
+            return;
+        }
         unsafe {
             if let Some(k) = self.key {
                 UnregisterHotKey(self.data.hWnd, KEY as i32 + k as i32);

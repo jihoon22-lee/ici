@@ -64,6 +64,9 @@ impl Drop for Runtime {
 }
 
 pub fn capture(monitor: isize, cancel: &AtomicBool) -> std::result::Result<Image, String> {
+    if cfg!(test) {
+        return Err("Monitor capture disabled in tests".into());
+    }
     frame(Target::Monitor(monitor), cancel)
         .map_err(|e| format!("화면을 가져올 수 없습니다. 트레이에서 PNG를 열 수도 있습니다.\n{e}"))
 }

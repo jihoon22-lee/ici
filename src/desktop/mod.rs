@@ -8,6 +8,8 @@ mod session;
 mod smoke;
 mod task;
 mod tray;
+#[cfg(test)]
+mod ui_tests;
 
 use ici::{
     edit::Intent,
@@ -35,6 +37,11 @@ fn cursor() -> POINT {
     p
 }
 fn tell(s: &str) {
+    #[cfg(test)]
+    if cfg!(test) {
+        ui_tests::errors(s);
+        return;
+    }
     unsafe {
         MessageBoxW(
             null_mut(),
@@ -484,17 +491,8 @@ pub fn run() {
     }
 }
 
-fn launch(demo: bool) -> Result<(), String> {
+fn create_app() -> Result<App, String> {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let lock = CreateMutexW(null(), 0, wide("Local\\ici.point.desktop").as_ptr());
-        if lock.is_null() {
-            return Err("ici 시작 실패".into());
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
-            return Ok(());
-        }
         let module = GetModuleHandleW(null());
         let class = wide("IciPoint");
         let wc = WNDCLASSW {
@@ -555,7 +553,7 @@ fn launch(demo: bool) -> Result<(), String> {
         ) {
             return Err("트레이 아이콘 등록 실패".into());
         }
-        let mut app = App {
+        Ok(App {
             hwnd,
             pins: vec![],
             entry,
@@ -571,7 +569,37 @@ fn launch(demo: bool) -> Result<(), String> {
             back: Page::Edit,
             swatch: None,
             pressed: None,
-        };
+        })
+    }
+}
+
+fn destroy_app(app: App) {
+    unsafe {
+        let hwnd = app.hwnd;
+        DestroyWindow(app.entry);
+        if !app.entry_font.is_null() {
+            DeleteObject(app.entry_font);
+        }
+        drop(app);
+        DestroyWindow(hwnd);
+        UnregisterClassW(wide("IciPoint").as_ptr(), GetModuleHandleW(null()));
+    }
+}
+
+fn launch(demo: bool) -> Result<(), String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let lock = CreateMutexW(null(), 0, wide("Local\\ici.point.desktop").as_ptr());
+        if lock.is_null() {
+            return Err("ici 시작 실패".into());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
+            return Ok(());
+        }
+        let mut app = create_app()?;
+        let hwnd = app.hwnd;
+        let entry = app.entry;
         if demo {
             app.call(Source::Sample)?
         }
@@ -601,12 +629,7 @@ fn launch(demo: bool) -> Result<(), String> {
             DispatchMessageW(&m);
         }
         let app = APP.with(|s| s.take()).unwrap();
-        DestroyWindow(entry);
-        if !app.entry_font.is_null() {
-            DeleteObject(app.entry_font);
-        }
-        drop(app);
-        DestroyWindow(hwnd);
+        destroy_app(app);
         CloseHandle(lock);
     }
     Ok(())
