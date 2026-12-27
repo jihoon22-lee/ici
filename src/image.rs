@@ -1,5 +1,5 @@
 //! Top-down pixels. Coordinates are local physical pixels, with exclusive right/bottom.
-use std::io::{BufRead, Seek};
+use std::io::{BufRead, Seek, Write};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
@@ -122,17 +122,23 @@ impl Image {
     }
     pub fn read_png(source: impl BufRead + Seek) -> Result<Self, String> {
         let mut decoder = png::Decoder::new(source);
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut decoder = decoder.read_info().map_err(|e| e.to_string())?;
         let info = decoder.info();
+        if info.animation_control.is_some() {
+            return Err("애니메이션이 없는 PNG를 선택하세요.".into());
+        }
         let mut out = Self::new(info.width as i32, info.height as i32, 0)?;
-        let mut buf = vec![
-            0;
-            decoder
-                .output_buffer_size()
-                .ok_or("메모리 한도를 넘었습니다.")?
-        ];
+        let size = decoder
+            .output_buffer_size()
+            .ok_or("메모리 한도를 넘었습니다.")?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).map_err(|_| "PNG 메모리 부족")?;
+        buf.resize(size, 0);
         let frame = decoder.next_frame(&mut buf).map_err(|e| e.to_string())?;
+        decoder.finish().map_err(|e| e.to_string())?;
         if frame.width != out.w as u32 || frame.height != out.h as u32 {
             return Err("정지 PNG를 선택하세요.".into());
         }
@@ -156,17 +162,28 @@ impl Image {
     }
     pub fn png(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, self.w as u32, self.h as u32);
+        self.write_png(&mut out)?;
+        Ok(out)
+    }
+
+    /// Stream RGB rows instead of holding another three bytes per source pixel.
+    pub fn write_png(&self, out: impl Write) -> Result<(), String> {
+        let mut enc = png::Encoder::new(out, self.w as u32, self.h as u32);
         enc.set_color(png::ColorType::Rgb);
         enc.set_compression(png::Compression::Fast);
-        let mut rgb = Vec::with_capacity(self.pixels.len() * 3);
-        for p in &self.pixels {
-            rgb.extend_from_slice(&p.to_be_bytes()[1..])
-        }
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
-        writer.finish().map_err(|e| e.to_string())?;
-        Ok(out)
+        let mut stream = writer
+            .stream_writer_with_size(65536)
+            .map_err(|e| e.to_string())?;
+        let mut rgb = vec![0; self.w as usize * 3];
+        for row in self.pixels.chunks_exact(self.w as usize) {
+            for (dest, p) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(row) {
+                dest.copy_from_slice(&p.to_be_bytes()[1..]);
+            }
+            stream.write_all(&rgb).map_err(|e| e.to_string())?;
+        }
+        stream.finish().map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())
     }
 }
 
@@ -201,5 +218,35 @@ mod tests {
         assert_eq!(pic.pixel(Point::new(2, 1)), Some(0xffffff));
         assert_eq!(pic.pixel(Point::new(3, 1)), Some(0x990001));
         assert!(Image::new(32000, 31000, 0).is_err());
+    }
+    #[test]
+    fn rejects_truncation_at_header_pixels_and_end_marker() {
+        let png = Image::new(42, 38, 0x4488ff).unwrap().png().unwrap();
+        for n in [0, 8, 24, png.len() / 2, png.len() - 8] {
+            assert!(
+                Image::read_png(std::io::Cursor::new(&png[..n])).is_err(),
+                "length {n}"
+            );
+        }
+    }
+    #[test]
+    fn alpha_is_flattened_and_invisible_colors_cannot_return() {
+        let mut png = vec![];
+        let mut encoder = png::Encoder::new(&mut png, 3, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[1, 2, 3, 0, 0, 0, 0, 128, 20, 50, 70, 255])
+            .unwrap();
+        writer.finish().unwrap();
+        let img = Image::read_png(std::io::Cursor::new(&png)).unwrap();
+        assert_eq!(img.pixels, [0xffffffff, 0xff7f7f7f, 0xff143246]);
+        let flattened = img.png().unwrap();
+        assert_eq!(
+            Image::read_png(std::io::Cursor::new(&flattened))
+                .unwrap()
+                .pixels,
+            img.pixels
+        );
     }
 }

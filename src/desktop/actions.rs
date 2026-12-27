@@ -372,8 +372,9 @@ impl App {
             }
             Save => {
                 if let Some(name) = output::choose(self.hwnd, true)? {
-                    let bytes = self.s.output()?.png()?;
-                    std::fs::write(name, bytes).map_err(|e| e.to_string())?;
+                    ici::save::save_png(&name, self.s.output()?.as_ref()).map_err(|e| {
+                        format!("PNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
+                    })?;
                     self.finish();
                 }
             }

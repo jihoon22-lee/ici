@@ -27,6 +27,7 @@ pub fn choose(owner: HWND, save: bool) -> Result<Option<PathBuf>, String> {
         nMaxFile: path.len() as _,
         lpstrDefExt: ext.as_ptr(),
         Flags: OFN_EXPLORER
+            | OFN_DONTADDTORECENT
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR
             | if save {
@@ -60,8 +61,14 @@ pub fn choose(owner: HWND, save: bool) -> Result<Option<PathBuf>, String> {
 struct Block(HGLOBAL);
 impl Block {
     fn make(bytes: &[u8]) -> Result<Self, String> {
+        Self::parts(&[bytes])
+    }
+    fn parts(parts: &[&[u8]]) -> Result<Self, String> {
         unsafe {
-            let block = Block(GlobalAlloc(GMEM_MOVEABLE, bytes.len()));
+            let block = Block(GlobalAlloc(
+                GMEM_MOVEABLE,
+                parts.iter().map(|p| p.len()).sum(),
+            ));
             if block.0.is_null() {
                 return Err("클립보드 메모리 부족".into());
             }
@@ -69,7 +76,11 @@ impl Block {
             if dest.is_null() {
                 return Err("클립보드 버퍼 오류".into());
             }
-            copy_nonoverlapping(bytes.as_ptr(), dest.cast(), bytes.len());
+            let mut ptr = dest.cast::<u8>();
+            for bytes in parts {
+                copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                ptr = ptr.add(bytes.len());
+            }
             GlobalUnlock(block.0);
             Ok(block)
         }
@@ -81,6 +92,15 @@ impl Block {
         self.0 = std::ptr::null_mut();
         true
     }
+}
+fn retry_open(mut open: impl FnMut() -> bool, mut wait: impl FnMut(u64)) -> bool {
+    for delay in [5, 10, 20, 30, 40] {
+        if open() {
+            return true;
+        }
+        wait(delay);
+    }
+    open()
 }
 impl Drop for Block {
     fn drop(&mut self) {
@@ -99,7 +119,10 @@ fn publish(hwnd: HWND, items: Vec<(u32, Block)>) -> Result<(), String> {
         if format == 0 {
             return Err("기록 제외 설정 실패".into());
         }
-        if OpenClipboard(hwnd) == 0 {
+        if !retry_open(
+            || OpenClipboard(hwnd) != 0,
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        ) {
             return Err("클립보드 사용 중입니다. 다시 시도하거나 PNG로 저장하세요.".into());
         }
         let mut ok = false;
@@ -123,35 +146,44 @@ pub fn copy_text(hwnd: HWND, text: &str) -> Result<(), String> {
     publish(hwnd, vec![(CF_UNICODETEXT.into(), Block::make(&bytes)?)])
 }
 
-pub fn dib(img: &Image) -> Vec<u8> {
+fn with_dib<R>(img: &Image, use_parts: impl FnOnce(&[u8], &[u8]) -> R) -> R {
     let head = draw::info(img.w, img.h).bmiHeader;
-    let mut bytes = Vec::with_capacity(size_of_val(&head) + img.pixels.len() * 4);
     // BITMAPINFOHEADER has no padding (40 bytes); negative height is top down.
     unsafe {
-        bytes.extend_from_slice(std::slice::from_raw_parts(
-            (&raw const head).cast::<u8>(),
-            size_of_val(&head),
-        ));
-        bytes.extend_from_slice(std::slice::from_raw_parts(
-            img.pixels.as_ptr().cast::<u8>(),
-            img.pixels.len() * 4,
-        ));
+        let header = std::slice::from_raw_parts((&raw const head).cast::<u8>(), size_of_val(&head));
+        let pixels =
+            std::slice::from_raw_parts(img.pixels.as_ptr().cast::<u8>(), img.pixels.len() * 4);
+        use_parts(header, pixels)
     }
-    bytes
+}
+pub fn dib(img: &Image) -> Vec<u8> {
+    with_dib(img, |head, pixels| [head, pixels].concat())
 }
 pub fn copy_image(hwnd: HWND, img: &Image) -> Result<(), String> {
     let png = unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) };
-    publish(
-        hwnd,
-        vec![
-            (png, Block::make(&img.png()?)?),
-            (CF_DIB.into(), Block::make(&dib(img))?),
-        ],
-    )
+    let file = Block::make(&img.png()?)?;
+    let bitmap = with_dib(img, |head, pixels| Block::parts(&[head, pixels]))?;
+    publish(hwnd, vec![(png, file), (CF_DIB.into(), bitmap)])
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_clipboard_retries_briefly_without_spin() {
+        let mut attempts = 0;
+        let mut elapsed = 0;
+        assert!(retry_open(
+            || {
+                attempts += 1;
+                attempts == 3
+            },
+            |ms| elapsed += ms
+        ));
+        assert_eq!(elapsed, 15);
+        let mut elapsed = 0;
+        assert!(!retry_open(|| false, |ms| elapsed += ms));
+        assert_eq!(elapsed, 105);
+    }
     #[test]
     fn top_down_bgra() {
         let img = Image::new(3, 2, 0x112233).unwrap();
