@@ -183,6 +183,21 @@ impl Surface {
     }
 }
 
+fn resize(img: &Image, w: i32, h: i32) -> Result<Image, String> {
+    let surface = Surface::new(w, h).ok_or("미리보기 메모리 부족")?;
+    surface.blit(img, Area::new(0, 0, w, h));
+    surface.image()
+}
+
+// Scale each large reference once. A preset change never resamples a 4K capture.
+pub fn thumbnail(img: &Image) -> Result<Image, String> {
+    let fit = Area::new(0, 0, 720, 1250).fit(img.w, img.h, 1.);
+    if (fit.w, fit.h) == (img.w, img.h) {
+        return Ok(img.clone());
+    }
+    resize(img, fit.w, fit.h)
+}
+
 /// The preview, clipboard and file all consume the same flattened image.
 pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String> {
     let pair = b.is_some();
@@ -302,8 +317,29 @@ impl Session {
             return;
         }
         let Some(img) = &self.preview else { return };
-        if let Some(mark) = self.drag_mark().filter(|_| self.page == Page::Edit) {
-            s.blit(&self.shots.last().unwrap().render(Some(mark)), self.view)
+        // Never allocate a full source-sized copy while the pointer moves.
+        if self.scaled.get().is_none()
+            && let Ok(scaled) = resize(img, self.view.w, self.view.h)
+        {
+            let _ = self.scaled.set(scaled);
+        }
+        if let Some(display) = self.scaled.get() {
+            if self.page == Page::Edit
+                && let Some(mut mark) = self.drag_mark()
+            {
+                let mut display = display.clone();
+                let project = |p| img.bounds().map(p, self.view.w, self.view.h);
+                mark.a = project(mark.a);
+                mark.b = project(mark.b);
+                mark.styled(
+                    &mut display,
+                    self.ink,
+                    self.shots.last().unwrap().next_number(),
+                );
+                s.blit(&display, self.view)
+            } else {
+                s.blit(display, self.view)
+            }
         } else {
             s.blit(img, self.view)
         }
@@ -326,7 +362,12 @@ impl Session {
             _ => "",
         };
         s.text(
-            Area::new(px(85), px(12), s.w - px(215), px(44)),
+            Area::new(
+                px(85),
+                px(12),
+                s.w - px(if self.page == Page::Edit { 465 } else { 215 }),
+                px(44),
+            ),
             title,
             px(16),
             true,
@@ -350,13 +391,43 @@ impl Session {
                 (0x2b303c, PAPER)
             };
             s.rect(b.area, bg, px(10));
-            s.text(b.area, b.label, px(14), true, fg, CENTER);
+            match b.action {
+                Action::InkColor | Action::Weight => {
+                    let thick = b.action == Action::Weight;
+                    let ht = if thick {
+                        px(self.ink.weight * 2)
+                    } else {
+                        px(13)
+                    };
+                    s.rect(
+                        Area::new(b.area.x + px(8), b.area.y + (b.area.h - ht) / 2, px(14), ht),
+                        if thick { MINT } else { self.ink.color },
+                        ht / 2,
+                    );
+                    s.text(
+                        Area::new(b.area.x + px(21), b.area.y, b.area.w - px(21), b.area.h),
+                        b.label,
+                        px(13),
+                        true,
+                        fg,
+                        CENTER,
+                    );
+                }
+                _ => {
+                    s.text(b.area, b.label, px(14), true, fg, CENTER);
+                }
+            }
         }
         let note = if !self.hint.is_empty() {
             self.hint.clone()
         } else if self.page == Page::Edit {
-            let note = &self.shots.last().unwrap().note;
-            if !note.is_empty() {
+            let shot = self.shots.last().unwrap();
+            let note = &shot.note;
+            if self.tool == ici::edit::Tool::Trim {
+                "남길 부분을 드래그하세요.  ·  Z로 되돌리기".into()
+            } else if self.tool == ici::edit::Tool::Number {
+                format!("클릭해서 {}번 표시  ·  V로 색 전환", shot.next_number())
+            } else if !note.is_empty() {
                 format!("메모   ·   {note}")
             } else {
                 format!(

@@ -261,9 +261,31 @@ impl App {
                 self.s.tool = tool;
                 self.s.hint.clear()
             }
-            Undo => {
+            InkColor => {
+                let colors = ici::marks::PALETTE;
+                let idx = colors
+                    .iter()
+                    .position(|c| *c == self.s.ink.color)
+                    .unwrap_or(0);
+                self.s.ink.color = colors[(idx + 1) % colors.len()];
+                self.s.hint = "다음 화살표 · 강조 · 번호에 적용됩니다.".into()
+            }
+            Weight => {
+                self.s.ink.weight = self.s.ink.weight % 3 + 1;
+                self.s.hint = format!(
+                    "선 굵기 {}단계  ·  다음 화살표와 강조에 적용됩니다.",
+                    self.s.ink.weight
+                );
+            }
+            Undo | Redo => {
                 self.swatch = None;
-                self.s.shots.last_mut().unwrap().undo();
+                self.s.preview.take();
+                let shot = self.s.shots.last_mut().unwrap();
+                if action == Undo {
+                    shot.undo()
+                } else {
+                    shot.redo()
+                }
                 self.s.show(Page::Edit)?
             }
             Reference => {
@@ -291,6 +313,7 @@ impl App {
                 };
                 std::mem::swap(&mut a.note, &mut b.note);
                 self.s.shots.swap(0, 1);
+                self.s.references = None;
                 self.s.show(Page::Pair)?
             }
             Preset(intent) => {

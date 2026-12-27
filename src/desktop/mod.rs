@@ -225,7 +225,7 @@ impl App {
                 self.s.cursor = p;
                 if self.s.view.contains(p)
                     && matches!(self.s.page, Page::Select | Page::Edit)
-                    && let Some(img) = self.s.input.as_ref().or(self.s.preview.as_ref())
+                    && let Some(img) = self.s.input.as_ref().or(self.s.preview.as_deref())
                 {
                     self.swatch = img.pixel(self.s.view.map(p, img.w, img.h));
                 }
@@ -297,6 +297,12 @@ impl App {
             0x41 => Action::Mark(ici::edit::Tool::Arrow),
             0x42 => Action::Mark(ici::edit::Tool::Highlight),
             0x52 => Action::Mark(ici::edit::Tool::Mask),
+            0x4e => Action::Mark(ici::edit::Tool::Number),
+            0x58 => Action::Mark(ici::edit::Tool::Trim),
+            0x56 => Action::InkColor,
+            0x57 => Action::Weight,
+            0x59 => Action::Redo,
+            0x5a if unsafe { GetKeyState(VK_SHIFT as _) < 0 } => Action::Redo,
             0x5a => Action::Undo,
             0x54 => Action::Ocr(""),
             0x53 => Action::Save,

@@ -1,8 +1,10 @@
-use super::draw::card;
+use super::draw::{card, thumbnail};
+use ici::marks::Ink;
 use ici::{
     edit::{Intent, Mark, Shot, Tool},
     image::{Area, Image, Point},
 };
+use std::{cell::OnceCell, rc::Rc};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Hidden,
@@ -21,6 +23,9 @@ pub enum Action {
     Ocr(&'static str),
     Mark(Tool),
     Undo,
+    Redo,
+    InkColor,
+    Weight,
     Reference,
     Accept,
     Note,
@@ -41,7 +46,10 @@ pub struct Session {
     pub page: Page,
     pub input: Option<Image>,
     pub shots: Vec<Shot>,
-    pub preview: Option<Image>,
+    pub preview: Option<Rc<Image>>,
+    pub scaled: OnceCell<Image>,
+    pub ink: Ink,
+    pub references: Option<(Image, Image)>,
     pub tool: Tool,
     pub intent: Intent,
     pub cursor: Point,
@@ -60,6 +68,9 @@ impl Default for Session {
             input: None,
             shots: vec![],
             preview: None,
+            scaled: OnceCell::new(),
+            ink: Ink::default(),
+            references: None,
             tool: Tool::Arrow,
             intent: Intent::default(),
             cursor: Point::default(),
@@ -81,6 +92,8 @@ impl Session {
         self.page == Page::Hidden && !self.shots.is_empty()
     }
     pub fn begin(&mut self, img: Image, screen: Area, dpi: u32) {
+        self.references = None;
+        self.scaled.take();
         self.input = Some(img);
         self.down = None;
         self.scale = (dpi as f64 / 96.)
@@ -113,11 +126,17 @@ impl Session {
             self.tool = Tool::Arrow;
             self.show(Page::Edit)?;
         } else if self.page == Page::Edit {
-            if let Some(mark) = self.drag_mark() {
-                self.shots.last_mut().unwrap().add(mark)
-            }
-            self.down = None;
+            let mark = self.drag_mark().unwrap();
+            // Release the view's Rc before editing for in-place changes.
+            self.preview.take();
+            let applied = self.shots.last_mut().unwrap().commit(mark, self.ink);
             self.show(Page::Edit)?;
+            if applied && self.tool == Tool::Trim {
+                self.tool = Tool::Arrow;
+            }
+            if !applied {
+                self.hint = "변경이 없습니다. 영역 크기 또는 표시 수 한도를 확인하세요.".into()
+            }
         }
         Ok(())
     }
@@ -134,14 +153,23 @@ impl Session {
         self.shots[0].request((self.shots.len() == 2).then_some(self.intent))
     }
     pub fn show(&mut self, page: Page) -> Result<(), String> {
+        self.scaled.take();
+        if page != Page::Pair {
+            self.references = None;
+        }
         let preview = match page {
             Page::Hidden | Page::Select => None,
-            Page::Pair => Some(card(
-                &self.shots[0].render(None),
-                Some(&self.shots[1].render(None)),
-                &self.request(),
-            )?),
-            _ => Some(self.shots.last().unwrap().render(None)),
+            Page::Pair => {
+                if self.references.is_none() {
+                    self.references = Some((
+                        thumbnail(&self.shots[0].visible())?,
+                        thumbnail(&self.shots[1].visible())?,
+                    ));
+                }
+                let (a, b) = self.references.as_ref().unwrap();
+                Some(Rc::new(card(a, Some(b), &self.request())?))
+            }
+            _ => Some(self.shots.last().unwrap().visible()),
         };
         self.input = None;
         self.preview = preview;
@@ -152,7 +180,7 @@ impl Session {
         Ok(())
     }
     pub fn output(&self) -> Result<std::borrow::Cow<'_, Image>, String> {
-        let img = self.preview.as_ref().ok_or("영역을 먼저 선택하세요.")?;
+        let img = self.preview.as_deref().ok_or("영역을 먼저 선택하세요.")?;
         if self.page == Page::Edit && !self.shots.last().unwrap().note.trim().is_empty() {
             Ok(std::borrow::Cow::Owned(card(
                 img,
@@ -197,8 +225,10 @@ impl Session {
                     ("화살표  A", Mark(Tool::Arrow)),
                     ("강조  B", Mark(Tool::Highlight)),
                     ("가림  R", Mark(Tool::Mask)),
-                    ("되돌리기  Z", Undo),
-                    ("색상  C", Color),
+                    ("번호  N", Mark(Tool::Number)),
+                    ("자르기  X", Mark(Tool::Trim)),
+                    ("취소  Z", Undo),
+                    ("다시  Y", Redo),
                 ]);
                 groups.push(if self.shots.len() == 2 {
                     vec![("나란히 보기 ↵", Accept), ("참고 취소", Back)]
@@ -248,6 +278,23 @@ impl Session {
                 );
                 self.buttons.push(Button {
                     area,
+                    label,
+                    action,
+                });
+            }
+        }
+        if self.page == Page::Edit {
+            for (i, (label, action)) in [("색  V", InkColor), ("선  W", Weight), ("추출  C", Color)]
+                .into_iter()
+                .enumerate()
+            {
+                self.buttons.push(Button {
+                    area: Area::new(
+                        w - self.px(365 - i as i32 * 85),
+                        self.px(16),
+                        self.px(78),
+                        self.px(34),
+                    ),
                     label,
                     action,
                 });
