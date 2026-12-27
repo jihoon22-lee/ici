@@ -10,6 +10,7 @@ $stage = (New-Item -ItemType Directory -Path "$Out\portable" -Force).FullName
 $dest = (Resolve-Path $Out).Path
 Copy-Item -LiteralPath $Binary -Destination "$stage\ici.exe"
 Copy-Item README.md, PRODUCT.md, CHANGELOG.md -Destination $stage
+Copy-Item -LiteralPath docs -Destination "$stage\docs" -Recurse
 $meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
 if ($LASTEXITCODE) { throw "Cargo metadata failed" }
 $packages = ($meta | ConvertFrom-Json).packages
