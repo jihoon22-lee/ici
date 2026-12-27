@@ -157,40 +157,68 @@ impl Shot {
         if !valid || self.marks.len() >= 300 {
             return false;
         }
+        if !self.apply(Edit { mark, ink }) {
+            return false;
+        }
         self.redo.clear();
-        self.apply(Edit { mark, ink });
         true
     }
-    fn apply(&mut self, edit: Edit) {
+    fn apply(&mut self, edit: Edit) -> bool {
         // Work on the last flattened selection. Undo replays the small command
         // list from the selected source, never from an uncropped desktop frame.
         let mut next = self.visible.take().unwrap_or_else(|| self.src.clone());
         if edit.mark.tool == Tool::Trim {
             let Some(crop) = next.crop(Area::span(edit.mark.a, edit.mark.b)) else {
                 self.visible = Some(next);
-                return;
+                return false;
             };
             next = Rc::new(crop);
         } else {
+            if Rc::get_mut(&mut next).is_none() {
+                let Some(copy) = next.crop(next.bounds()) else {
+                    self.visible = Some(next);
+                    return false;
+                };
+                next = Rc::new(copy);
+            }
             edit.mark
                 .styled(Rc::make_mut(&mut next), edit.ink, self.next_number());
         }
         self.visible = Some(next);
         self.marks.push(edit);
+        true
     }
-    pub fn undo(&mut self) {
-        if let Some(last) = self.marks.pop() {
-            self.redo.push(last);
-            self.visible.take();
-            for e in std::mem::take(&mut self.marks) {
-                self.apply(e)
+    pub fn undo(&mut self) -> bool {
+        let Some((&last, rest)) = self.marks.split_last() else {
+            return false;
+        };
+        // A failed crop during replay must never move later masks to the
+        // wrong origin. Keep the last good raster and history until success.
+        let mut replay = Self {
+            src: self.src.clone(),
+            marks: Vec::with_capacity(rest.len()),
+            redo: vec![],
+            visible: None,
+            note: String::new(),
+        };
+        for &edit in rest {
+            if !replay.apply(edit) {
+                return false;
             }
         }
+        self.visible = replay.visible;
+        self.marks.pop();
+        self.redo.push(last);
+        true
     }
-    pub fn redo(&mut self) {
-        if let Some(e) = self.redo.pop() {
-            self.apply(e)
+    pub fn redo(&mut self) -> bool {
+        if let Some(&e) = self.redo.last()
+            && self.apply(e)
+        {
+            self.redo.pop();
+            return true;
         }
+        false
     }
     pub fn visible(&self) -> Rc<Image> {
         self.visible.as_ref().unwrap_or(&self.src).clone()
@@ -315,16 +343,30 @@ mod history_tests {
         }
         assert_eq!(s.count(), 300);
         for _ in 0..300 {
-            s.undo()
+            assert!(s.undo());
         }
         assert_eq!(s.count(), 0);
         for _ in 0..300 {
-            s.redo()
+            assert!(s.redo());
         }
         assert_eq!(s.count(), 300);
         for _ in 0..10 {
             s.commit(mark(Tool::Trim, 5, 10), Ink::default());
         }
         assert_eq!(s.size(), (30, 30));
+    }
+    #[test]
+    fn failed_replay_does_not_drop_or_move_a_mask() {
+        let mut s = Shot::new(Image::new(60, 60, 0x118822).unwrap());
+        s.add(mark(Tool::Trim, 10, 50));
+        s.add(mark(Tool::Mask, 1, 30));
+        s.add(mark(Tool::Number, 35, 35));
+        let good = s.visible();
+        // Force the same failure path as a crop allocation that didn't succeed.
+        s.marks[0].mark = mark(Tool::Trim, 61, 80);
+        assert!(!s.undo());
+        assert!(Rc::ptr_eq(&good, &s.visible()));
+        assert_eq!(s.count(), 3);
+        assert!(!s.can_redo());
     }
 }

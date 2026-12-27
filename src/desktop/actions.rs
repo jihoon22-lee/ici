@@ -308,8 +308,7 @@ impl App {
     pub(super) fn act(&mut self, action: Action) -> Result<(), String> {
         use Action::*;
         match action {
-            Close => self.escape()?,
-            Back => self.escape()?,
+            Close | Back => self.escape()?,
             Inspect => self.s.show(Page::Inspect)?,
             Split => self.s.inspect_mode(false, false),
             Highlight => self.s.inspect_mode(true, false),
@@ -338,12 +337,20 @@ impl App {
                 self.swatch = None;
                 self.s.preview.take();
                 let shot = self.s.shots.last_mut().unwrap();
-                if action == Undo {
+                let changed = if action == Undo {
                     shot.undo()
                 } else {
                     shot.redo()
+                };
+                self.s.show(Page::Edit)?;
+                if !changed {
+                    self.s.hint = if action == Undo {
+                        "되돌릴 수 없습니다."
+                    } else {
+                        "다시 실행할 수 없습니다."
+                    }
+                    .into();
                 }
-                self.s.show(Page::Edit)?
             }
             Reference if self.practice => self.open(smoke::reference()?, monitor()?)?,
             Reference => {
