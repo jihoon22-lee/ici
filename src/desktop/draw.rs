@@ -261,47 +261,66 @@ impl Session {
         s.rect(Area::new(0, 0, s.w, s.h), BG, 0);
         if self.page == Page::Select {
             let Some(img) = &self.input else { return };
-            s.blit(img, self.view);
             let region = self.down.map(|p| Area::span(p, self.cursor));
-            // Shade only the temporary screen bitmap, never the source crop.
-            if let Some(shade) = Surface::new(1, 1) {
-                shade.rect(Area::new(0, 0, 1, 1), 0x101424, 0);
-                unsafe {
-                    let save = SaveDC(s.dc);
-                    if let Some(r) = region {
-                        ExcludeClipRect(s.dc, r.x, r.y, r.right(), r.bottom());
+            // Cache a single dimmed backdrop only while selecting. The active
+            // region is always drawn from the immutable original.
+            if self.shade.get().is_none()
+                && let Some(base) = Surface::new(s.w, s.h)
+            {
+                base.rect(Area::new(0, 0, s.w, s.h), BG, 0);
+                base.blit(img, self.view);
+                if let Some(shade) = Surface::new(1, 1) {
+                    shade.rect(Area::new(0, 0, 1, 1), 0x101424, 0);
+                    unsafe {
+                        GdiAlphaBlend(
+                            base.dc,
+                            0,
+                            0,
+                            s.w,
+                            s.h,
+                            shade.dc,
+                            0,
+                            0,
+                            1,
+                            1,
+                            BLENDFUNCTION {
+                                SourceConstantAlpha: 90,
+                                ..Default::default()
+                            },
+                        );
                     }
-                    GdiAlphaBlend(
-                        s.dc,
-                        0,
-                        0,
-                        s.w,
-                        s.h,
-                        shade.dc,
-                        0,
-                        0,
-                        1,
-                        1,
-                        BLENDFUNCTION {
-                            SourceConstantAlpha: 90,
-                            ..Default::default()
-                        },
-                    );
-                    RestoreDC(s.dc, save);
                 }
+                let _ = self.shade.set(base);
+            }
+            if let Some(base) = self.shade.get() {
+                base.present(s.dc);
+                if let Some(r) = region {
+                    unsafe {
+                        let save = SaveDC(s.dc);
+                        if save != 0 {
+                            IntersectClipRect(s.dc, r.x, r.y, r.right(), r.bottom());
+                            s.blit(img, self.view);
+                            RestoreDC(s.dc, save);
+                        }
+                    }
+                }
+            } else {
+                s.blit(img, self.view);
             }
             let mut label = if self.shots.is_empty() {
-                "드래그 선택   ·   Enter 전체   ·   C 색상   ·   Esc 취소"
+                format!(
+                    "{}    ·    Tab 전환    ·    L 확대    ·    C 색상    ·    Enter 전체    ·    Esc 취소",
+                    self.quick.label()
+                )
             } else {
-                "ici.    B 참고할 곳을 선택하세요    ·    Esc 돌아가기"
-            }
-            .to_string();
-            let mut panel = Area::new((s.w - px(430)) / 2, px(18), px(430), px(44));
+                "B 참고할 곳을 선택하세요    ·    L 확대    ·    Esc 돌아가기".to_string()
+            };
+            let mut panel = Area::new((s.w - px(620)) / 2, px(18), px(620), px(44));
             if let Some(rect) = region {
                 s.frame(rect, MINT, px(2).max(1));
                 if let Some(r) = self.selection() {
-                    label = format!("{} × {} px", r.w, r.h);
-                    panel.w = px(164);
+                    label = format!("{} × {} px   ·   {}", r.w, r.h, self.quick.label());
+                    panel.w = px(238).min(s.w);
                     panel.x = self.cursor.x.clamp(0, s.w - panel.w);
                     panel.y = if self.cursor.y + px(63) < s.h {
                         self.cursor.y + px(18)
@@ -314,6 +333,46 @@ impl Session {
             }
             s.rect(panel, INK, px(13));
             s.text(panel, &label, px(15), true, MINT, CENTER);
+            if self.lens && self.view.contains(self.cursor) {
+                let cell = px(10).max(3);
+                let side = cell * 11;
+                let gap = px(10);
+                let width = side + gap * 2;
+                let height = width + px(31);
+                let x = if self.cursor.x + width + px(28) < s.w {
+                    self.cursor.x + px(28)
+                } else {
+                    self.cursor.x - width - px(28)
+                };
+                let y = (self.cursor.y - height / 2).clamp(0, (s.h - height).max(0));
+                let p = self.view.map(self.cursor, img.w, img.h);
+                s.rect(Area::new(x, y, width, height), BG, px(10));
+                for row in 0..11 {
+                    for col in 0..11 {
+                        let sample = ici::image::Point::new(p.x + col - 5, p.y + row - 5);
+                        if let Some(color) = img.pixel(sample) {
+                            s.rect(
+                                Area::new(x + gap + col * cell, y + gap + row * cell, cell, cell),
+                                color,
+                                0,
+                            )
+                        }
+                    }
+                }
+                let focus = Area::new(x + gap + 5 * cell, y + gap + 5 * cell, cell, cell);
+                s.frame(focus, 0xffffff, 3);
+                s.frame(focus, 0, 1);
+                if let Some(rgb) = img.pixel(p) {
+                    s.text(
+                        Area::new(x, y + side + gap, width, px(33)),
+                        &format!("#{rgb:06X}"),
+                        px(16),
+                        true,
+                        MINT,
+                        CENTER,
+                    );
+                }
+            }
             return;
         }
         let Some(img) = &self.preview else { return };

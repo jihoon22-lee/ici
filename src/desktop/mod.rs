@@ -10,7 +10,7 @@ use ici::{
     edit::Intent,
     image::{Area, Image, Point},
 };
-use session::{Action, Page, Session};
+use session::{Action, Page, Quick, Session};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -81,6 +81,7 @@ struct App {
     tray: tray::Tray,
     s: Session,
     previous: HWND,
+    paint_buffer: RefCell<Option<draw::Surface>>,
     pinned: Option<Image>,
     frame: Option<Receiver<Result<(Image, Monitor), String>>>,
     text: Option<Receiver<Result<String, String>>>,
@@ -95,16 +96,27 @@ impl App {
         unsafe {
             GetClientRect(hwnd, &mut r);
         }
-        let Some(buf) = draw::Surface::new(r.right, r.bottom) else {
-            return;
+        let mut pin_buffer = None;
+        let mut cache = self.paint_buffer.borrow_mut();
+        let slot = if hwnd == self.pin {
+            &mut pin_buffer
+        } else {
+            &mut *cache
         };
+        if slot
+            .as_ref()
+            .is_none_or(|old| old.w != r.right || old.h != r.bottom)
+        {
+            *slot = draw::Surface::new(r.right, r.bottom);
+        }
+        let Some(buf) = slot.as_ref() else { return };
         if hwnd == self.pin {
             if let Some(img) = &self.pinned {
                 buf.blit(img, Area::new(0, 0, r.right, r.bottom));
                 buf.frame(Area::new(1, 1, r.right - 2, r.bottom - 2), draw::MINT, 1);
             }
         } else {
-            self.s.paint(&buf)
+            self.s.paint(buf)
         }
         buf.present(dc)
     }
@@ -190,7 +202,10 @@ impl App {
             }
             WM_CLOSE => self.escape()?,
             // Holding Enter must not accept a new screen or empty the clipboard twice.
-            WM_KEYDOWN if self.s.page != Page::Hidden && lp & (1 << 30) == 0 => {
+            WM_KEYDOWN
+                if self.s.page != Page::Hidden
+                    && (lp & (1 << 30) == 0 || (VK_LEFT..=VK_DOWN).contains(&(wp as u16))) =>
+            {
                 self.key(wp as u16)?
             }
             WM_LBUTTONDOWN => {
@@ -209,12 +224,11 @@ impl App {
             WM_LBUTTONUP => {
                 let pressed = self.pressed.take();
                 self.s.cursor = p;
-                if self.s.down.is_some() {
-                    self.swatch = None;
-                    self.s.finish_drag()?
-                }
                 unsafe {
                     ReleaseCapture();
+                }
+                if self.s.down.is_some() {
+                    self.end_drag()?;
                 }
                 if let Some(action) = pressed.filter(|a| Some(*a) == self.s.hit(p)) {
                     self.act(action)?
@@ -231,12 +245,13 @@ impl App {
                 }
                 let hint_area = |at: Point| {
                     self.s.page == Page::Select
-                        && (at.x - self.s.screen.w / 2).abs() <= self.s.px(215)
+                        && (at.x - self.s.screen.w / 2).abs() <= self.s.px(310)
                         && at.y >= self.s.px(18)
                         && at.y < self.s.px(62)
                 };
                 if self.s.down.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
+                    && !(self.s.page == Page::Select && self.s.lens)
                     && hint_area(prev) == hint_area(p)
                 {
                     return Ok(true);
@@ -266,7 +281,67 @@ impl App {
         invalidate(self.hwnd);
         Ok(true)
     }
+    fn end_drag(&mut self) -> Result<(), String> {
+        let selecting = self.s.page == Page::Select;
+        self.swatch = None;
+        self.s.finish_drag()?;
+        if selecting && self.s.page == Page::Edit {
+            self.paint_buffer.take();
+            if self.s.shots.len() == 1
+                && let Some(action) = self.s.quick.action()
+            {
+                self.act(action)?
+            }
+        }
+        Ok(())
+    }
+    fn select_key(&mut self, key: u16) -> Result<(), String> {
+        let n = if unsafe { GetKeyState(VK_SHIFT as _) } < 0 {
+            10
+        } else {
+            1
+        };
+        let s = &mut self.s;
+        match key {
+            VK_ESCAPE => return self.escape(),
+            VK_LEFT => s.nudge(-n, 0),
+            VK_RIGHT => s.nudge(n, 0),
+            VK_UP => s.nudge(0, -n),
+            VK_DOWN => s.nudge(0, n),
+            VK_SPACE if s.down.is_none() => {
+                s.nudge(0, 0);
+                s.down = Some(s.cursor)
+            }
+            VK_SPACE | VK_RETURN => {
+                if s.down.is_none() {
+                    s.down = Some(Point::new(s.view.x, s.view.y));
+                    s.cursor = Point::new(s.view.right(), s.view.bottom());
+                }
+                unsafe {
+                    ReleaseCapture();
+                }
+                return self.end_drag();
+            }
+            VK_TAB if s.shots.is_empty() => s.quick = s.quick.next(),
+            0x31..=0x34 if s.shots.is_empty() => {
+                s.quick = [Quick::Edit, Quick::Copy, Quick::Text, Quick::Pin][key as usize - 0x31]
+            }
+            0x4c => s.lens = !s.lens,
+            0x43 if s.down.is_none() => {
+                self.swatch = s
+                    .input
+                    .as_ref()
+                    .and_then(|img| img.pixel(s.view.map(s.cursor, img.w, img.h)));
+                return self.act(Action::Color);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     fn key(&mut self, key: u16) -> Result<(), String> {
+        if self.s.page == Page::Select {
+            return self.select_key(key);
+        }
         if self.s.down.is_some() && key != VK_ESCAPE {
             return Ok(());
         }
@@ -275,17 +350,6 @@ impl App {
             0x43 if unsafe { GetKeyState(VK_CONTROL as _) < 0 } && self.s.page != Page::Select => {
                 Action::Copy
             }
-            0x43 if self.s.page == Page::Select => Action::Color,
-            VK_RETURN if self.s.page == Page::Select => {
-                if self.s.input.is_some() {
-                    self.s.down = Some(Point::new(self.s.view.x, self.s.view.y));
-                    self.s.cursor = Point::new(self.s.view.right(), self.s.view.bottom());
-                    self.swatch = None;
-                    self.s.finish_drag()?;
-                }
-                return Ok(());
-            }
-            _ if self.s.page == Page::Select => return Ok(()),
             VK_RETURN
                 if self.s.page == Page::Note
                     || self.s.page == Page::Edit && self.s.shots.len() == 2 =>
@@ -313,7 +377,7 @@ impl App {
             0x31..=0x35 => Action::Preset(Intent::ALL[key as usize - 0x31].0),
             _ => return Ok(()),
         };
-        if self.s.page == Page::Select || self.s.buttons.iter().any(|b| b.action == a) {
+        if self.s.buttons.iter().any(|b| b.action == a) {
             self.act(a)?
         }
         Ok(())
@@ -471,6 +535,7 @@ fn launch(demo: bool) -> Result<(), String> {
             tray,
             s: Session::default(),
             previous: null_mut(),
+            paint_buffer: RefCell::new(None),
             pinned: None,
             frame: None,
             text: None,

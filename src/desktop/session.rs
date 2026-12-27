@@ -42,11 +42,48 @@ pub struct Button {
     pub label: &'static str,
     pub action: Action,
 }
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Quick {
+    #[default]
+    Edit,
+    Copy,
+    Text,
+    Pin,
+}
+impl Quick {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Edit => Self::Copy,
+            Self::Copy => Self::Text,
+            Self::Text => Self::Pin,
+            Self::Pin => Self::Edit,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Edit => "편집",
+            Self::Copy => "즉시 복사",
+            Self::Text => "글자 읽기",
+            Self::Pin => "즉시 고정",
+        }
+    }
+    pub fn action(self) -> Option<Action> {
+        match self {
+            Self::Edit => None,
+            Self::Copy => Some(Action::Copy),
+            Self::Text => Some(Action::Ocr("")),
+            Self::Pin => Some(Action::Pin),
+        }
+    }
+}
 pub struct Session {
     pub page: Page,
     pub input: Option<Image>,
     pub shots: Vec<Shot>,
     pub preview: Option<Rc<Image>>,
+    pub quick: Quick,
+    pub lens: bool,
+    pub shade: OnceCell<super::draw::Surface>,
     pub scaled: OnceCell<Image>,
     pub ink: Ink,
     pub references: Option<(Image, Image)>,
@@ -68,6 +105,9 @@ impl Default for Session {
             input: None,
             shots: vec![],
             preview: None,
+            quick: Quick::Edit,
+            lens: false,
+            shade: OnceCell::new(),
             scaled: OnceCell::new(),
             ink: Ink::default(),
             references: None,
@@ -94,6 +134,10 @@ impl Session {
     pub fn begin(&mut self, img: Image, screen: Area, dpi: u32) {
         self.references = None;
         self.scaled.take();
+        self.shade.take();
+        self.quick = Quick::Edit;
+        self.lens = false;
+        self.cursor = Point::new(screen.w / 2, screen.h / 2);
         self.input = Some(img);
         self.down = None;
         self.scale = (dpi as f64 / 96.)
@@ -104,6 +148,12 @@ impl Session {
         self.page = Page::Select;
         self.hint.clear();
         self.layout()
+    }
+    pub fn nudge(&mut self, dx: i32, dy: i32) {
+        self.lens = true;
+        let end = i32::from(self.down.is_none());
+        self.cursor.x = (self.cursor.x + dx).clamp(self.view.x, self.view.right() - end);
+        self.cursor.y = (self.cursor.y + dy).clamp(self.view.y, self.view.bottom() - end);
     }
     pub fn selection(&self) -> Option<Area> {
         let img = self.input.as_ref()?;
@@ -171,6 +221,7 @@ impl Session {
             }
             _ => Some(self.shots.last().unwrap().visible()),
         };
+        self.shade.take();
         self.input = None;
         self.preview = preview;
         self.down = None;
@@ -411,5 +462,50 @@ mod layout_tests {
         assert!(s.shots.is_empty());
         s.show(Page::Hidden).unwrap();
         assert!(s.input.is_none());
+    }
+}
+
+#[cfg(test)]
+mod precision {
+    use super::*;
+
+    #[test]
+    fn pointer_stops_on_last_pixel_or_exclusive_edge() {
+        let mut s = Session::default();
+        s.begin(
+            Image::new(300, 200, 0x336699).unwrap(),
+            Area::new(-900, -400, 300, 200),
+            96,
+        );
+        s.nudge(400, 400);
+        assert_eq!(s.cursor, Point::new(299, 199));
+        s.down = Some(s.cursor);
+        s.nudge(1, 1);
+        assert_eq!(s.selection(), Some(Area::new(299, 199, 1, 1)));
+        let buf = super::super::draw::Surface::new(300, 200).unwrap();
+        s.paint(&buf);
+        assert!(s.shade.get().is_some());
+        s.finish_drag().unwrap();
+        assert!(s.input.is_none() && s.shade.get().is_none());
+        assert_eq!(s.shots[0].size(), (1, 1));
+    }
+    #[test]
+    fn quick_intent_lasts_one_selection() {
+        let mut s = Session::default();
+        let r = Area::new(0, 0, 1366, 768);
+        s.begin(Image::new(800, 500, 0).unwrap(), r, 120);
+        for action in [
+            Some(Action::Copy),
+            Some(Action::Ocr("")),
+            Some(Action::Pin),
+            None,
+        ] {
+            s.quick = s.quick.next();
+            assert_eq!(s.quick.action(), action)
+        }
+        s.quick = Quick::Copy;
+        s.show(Page::Hidden).unwrap();
+        s.begin(Image::new(800, 500, 0).unwrap(), r, 120);
+        assert_eq!(s.quick.action(), None)
     }
 }

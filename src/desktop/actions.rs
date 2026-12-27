@@ -99,6 +99,11 @@ impl App {
     pub(super) fn open(&mut self, img: Image, m: Monitor) -> Result<(), String> {
         self.swatch = None;
         self.s.begin(img, m.area, m.dpi);
+        let p = cursor();
+        let local = Point::new(p.x - m.area.x, p.y - m.area.y);
+        if self.s.view.contains(local) {
+            self.s.cursor = local
+        }
         self.display()
     }
     fn display(&self) -> Result<(), String> {
@@ -198,6 +203,7 @@ impl App {
         Ok(())
     }
     fn hidden(&mut self) {
+        self.paint_buffer.take();
         self.hide_entry();
         self.pressed = None;
         self.swatch = None;
@@ -217,6 +223,7 @@ impl App {
     pub(super) fn resume(&mut self) -> Result<(), String> {
         self.frame = None;
         self.swatch = None;
+        self.paint_buffer.take();
         self.s.shots.truncate(1);
         let m = monitor()?;
         self.s.screen = m.area;
