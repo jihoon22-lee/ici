@@ -33,10 +33,10 @@ jobs:
         run: ./packaging/build.ps1
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ici-windows-preview
+          name: ici-windows-x64
           if-no-files-found: error
           path: |
-            dist/ici-windows-x64.zip
-            dist/ici-windows-x64-unsigned.msix
+            dist/ici-v*-windows-x64.zip
+            dist/ici-v*-windows-x64-unsigned.msix
             dist/SHA256SUMS
             dist/smoke

@@ -497,6 +497,7 @@ fn create_app() -> Result<App, String> {
         let class = wide("IciPoint");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
+            hIcon: LoadIconW(module, 101usize as _),
             lpfnWndProc: Some(proc),
             hInstance: module,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),

@@ -8,12 +8,20 @@ $ErrorActionPreference = "Stop"
 if (Test-Path $Out) { throw "Use an unused output directory: $Out" }
 $stage = (New-Item -ItemType Directory -Path "$Out\portable" -Force).FullName
 $dest = (Resolve-Path $Out).Path
-$prefix = Join-Path $dest 'ici-windows-x64'
 Copy-Item -LiteralPath $Binary -Destination "$stage\ici.exe"
 Copy-Item README.md, PRODUCT.md, CHANGELOG.md -Destination $stage
 $meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
 if ($LASTEXITCODE) { throw "Cargo metadata failed" }
-$deps = ($meta | ConvertFrom-Json).packages | Where-Object source | Sort-Object name,version
+$packages = ($meta | ConvertFrom-Json).packages
+$version = ($packages | Where-Object { $_.name -eq 'ici' -and !$_.source }).version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing package version' }
+$prefix = Join-Path $dest "ici-v$version-windows-x64"
+$fileInfo = (Get-Item -LiteralPath "$stage\ici.exe").VersionInfo
+if ($fileInfo.ProductVersion -ne $version -or $fileInfo.FileVersion -ne $version -or
+    $fileInfo.ProductName -ne 'ici. Just point.') { throw "Unexpected Windows resource: $fileInfo" }
+[xml]$appx = Get-Content -LiteralPath "$PSScriptRoot\AppxManifest.xml" -Raw
+if ($appx.Package.Identity.Version -ne "$version.0") { throw 'MSIX version differs from Cargo' }
+$deps = $packages | Where-Object source | Sort-Object name,version
 $notices = "$stage\licenses"
 New-Item -Type Directory -Path $notices | Out-Null
 foreach ($pkg in $deps) {
@@ -59,12 +67,23 @@ if (!$PortableOnly) {
     & $sdk.FullName unpack /p "$prefix-unsigned.msix" /d "$dest\unpacked" /o
     if ($LASTEXITCODE -or (Get-FileHash "$dest\unpacked\ici.exe").Hash -ne (Get-FileHash $Binary).Hash) { throw "MSIX round-trip failed" }
 }
-$proc = Start-Process -FilePath "$unpack\ici.exe" -ArgumentList '--self-test smoke' -WorkingDirectory $unpack -PassThru -Wait
+$proc = Start-Process -FilePath "$unpack\ici.exe" -ArgumentList '--self-test smoke' -WorkingDirectory $unpack -PassThru
+if (!$proc.WaitForExit(90000)) {
+    $proc.Kill()
+    throw 'Timed out waiting for synthetic test'
+}
 if ($proc.ExitCode -or !(Test-Path "$unpack\smoke\complete.txt")) {
     Get-ChildItem "$unpack\smoke" -ErrorAction SilentlyContinue | Select-Object Name,Length
     Get-Content "$unpack\smoke\stage.txt" -ErrorAction SilentlyContinue
     throw "Native self-test failed: $($proc.ExitCode)"
 }
+foreach ($sample in 'select.png','edit.png','preview.png','split.png','difference.png','delta.png','pair.png','mark.png','table.png','enhanced.png') {
+    $data = [IO.File]::ReadAllBytes("$unpack\smoke\$sample")
+    if ($data.Length -lt 64 -or [BitConverter]::ToString($data,0,8) -ne '89-50-4E-47-0D-0A-1A-0A') {
+        throw "Invalid PNG output $sample"
+    }
+}
+if ((Get-Content "$unpack\smoke\version.txt" -Raw).Trim() -ne $version) { throw 'Packaged self-test version mismatch' }
 Move-Item -LiteralPath "$unpack\smoke" -Destination "$dest\smoke"
 Remove-Item -LiteralPath $unpack -Force -Recurse
 Get-ChildItem -Path "$prefix*" -File | ForEach-Object {

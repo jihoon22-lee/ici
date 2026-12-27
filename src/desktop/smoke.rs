@@ -45,6 +45,7 @@ fn make_sample(reference: bool) -> Result<Image, String> {
 
 pub fn check(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir(path)?;
+    fs::write(path.join("version.txt"), env!("CARGO_PKG_VERSION"))?;
     fs::write(path.join("stage.txt"), "render")?;
     let src = sample()?;
     frames(path, &src)?;
