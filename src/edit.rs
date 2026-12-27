@@ -1,10 +1,14 @@
 use crate::image::{Area, Image, Point};
+use crate::marks::{Ink, badge};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Arrow,
     Highlight,
     Mask,
+    Number,
+    Trim,
 }
 #[derive(Clone, Copy)]
 pub struct Mark {
@@ -14,19 +18,23 @@ pub struct Mark {
 }
 impl Mark {
     pub fn draw(self, img: &mut Image) {
+        self.styled(img, Ink::default(), 1)
+    }
+    pub fn styled(self, img: &mut Image, ink: Ink, number: usize) {
         let r = Area::span(self.a, self.b);
-        let stroke = ((img.w.max(img.h) + 180) / 220).clamp(3, 14);
-        const ORANGE: u32 = 0xff4d20;
+        let stroke = ((img.w.max(img.h) + 180) / 220).clamp(3, 14) * ink.weight.clamp(1, 3);
+
         match self.tool {
             Tool::Mask => img.fill(r, 0x151925),
-            Tool::Highlight => {
+            Tool::Number => badge(img, self.a, number, ink.color),
+            Tool::Highlight | Tool::Trim => {
                 for part in [
                     Area::new(r.x, r.y, r.w, stroke),
                     Area::new(r.x, r.bottom() - stroke, r.w, stroke),
                     Area::new(r.x, r.y, stroke, r.h),
                     Area::new(r.right() - stroke, r.y, stroke, r.h),
                 ] {
-                    img.fill(part, ORANGE)
+                    img.fill(part, ink.color)
                 }
             }
             Tool::Arrow => {
@@ -40,7 +48,7 @@ impl Mark {
                         self.b.y - ((dy - side * dx) * factor) as i32,
                     )
                 };
-                for (size, c) in [(stroke + 3, 0xffffff), (stroke, ORANGE)] {
+                for (size, c) in [(stroke + 3, 0xffffff), (stroke, ink.color)] {
                     for p in [self.a, head(0.62), head(-0.62)] {
                         line(img, p, self.b, size, c)
                     }
@@ -95,35 +103,102 @@ impl Intent {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Edit {
+    mark: Mark,
+    ink: Ink,
+}
+
 pub struct Shot {
-    src: Image,
-    marks: Vec<Mark>,
+    src: Rc<Image>,
+    marks: Vec<Edit>,
+    redo: Vec<Edit>,
+    visible: Option<Rc<Image>>,
     pub note: String,
 }
 impl Shot {
     pub fn new(src: Image) -> Self {
         Self {
-            src,
+            src: Rc::new(src),
             marks: Vec::new(),
+            redo: Vec::new(),
+            visible: None,
             note: String::new(),
         }
     }
     pub fn size(&self) -> (i32, i32) {
-        (self.src.w, self.src.h)
+        let i = self.visible();
+        (i.w, i.h)
     }
-    pub fn add(&mut self, m: Mark) {
-        let r = Area::span(m.a, m.b);
-        if (m.tool == Tool::Arrow && r.w.max(r.h) > 2) || (r.w > 0 && r.h > 0) {
-            self.marks.push(m)
+    pub fn next_number(&self) -> usize {
+        1 + self
+            .marks
+            .iter()
+            .filter(|m| m.mark.tool == Tool::Number)
+            .count()
+    }
+    pub fn count(&self) -> usize {
+        self.marks.len()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn add(&mut self, mark: Mark) {
+        self.commit(mark, Ink::default());
+    }
+    pub fn commit(&mut self, mark: Mark, ink: Ink) -> bool {
+        let r = Area::span(mark.a, mark.b);
+        let valid = match mark.tool {
+            Tool::Arrow => r.w.max(r.h) > 2,
+            Tool::Number => self.next_number() <= 99,
+            Tool::Trim => self.visible().bounds().clip(r).is_some() && r != self.visible().bounds(),
+            _ => r.w > 0 && r.h > 0,
+        };
+        if !valid || self.marks.len() >= 300 {
+            return false;
         }
+        self.redo.clear();
+        self.apply(Edit { mark, ink });
+        true
+    }
+    fn apply(&mut self, edit: Edit) {
+        // Work on the last flattened selection. Undo replays the small command
+        // list from the selected source, never from an uncropped desktop frame.
+        let mut next = self.visible.take().unwrap_or_else(|| self.src.clone());
+        if edit.mark.tool == Tool::Trim {
+            let Some(crop) = next.crop(Area::span(edit.mark.a, edit.mark.b)) else {
+                self.visible = Some(next);
+                return;
+            };
+            next = Rc::new(crop);
+        } else {
+            edit.mark
+                .styled(Rc::make_mut(&mut next), edit.ink, self.next_number());
+        }
+        self.visible = Some(next);
+        self.marks.push(edit);
     }
     pub fn undo(&mut self) {
-        self.marks.pop();
+        if let Some(last) = self.marks.pop() {
+            self.redo.push(last);
+            self.visible.take();
+            for e in std::mem::take(&mut self.marks) {
+                self.apply(e)
+            }
+        }
+    }
+    pub fn redo(&mut self) {
+        if let Some(e) = self.redo.pop() {
+            self.apply(e)
+        }
+    }
+    pub fn visible(&self) -> Rc<Image> {
+        self.visible.as_ref().unwrap_or(&self.src).clone()
     }
     pub fn render(&self, drag: Option<Mark>) -> Image {
-        let mut out = self.src.clone();
-        for m in self.marks.iter().copied().chain(drag) {
-            m.draw(&mut out)
+        let mut out = self.visible().as_ref().clone();
+        if let Some(mark) = drag {
+            mark.styled(&mut out, Ink::default(), self.next_number())
         }
         out
     }
@@ -178,5 +253,78 @@ mod tests {
             shot.request(Some(Intent::Layout))
                 .ends_with("유지해 주세요.\n확인")
         );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    fn mark(tool: Tool, a: i32, b: i32) -> Mark {
+        Mark {
+            tool,
+            a: Point::new(a, a),
+            b: Point::new(b, b),
+        }
+    }
+    #[test]
+    fn undo_trim_and_redo_retain_the_opaque_mask() {
+        let mut s = Shot::new(Image::new(80, 80, 0xabcdef).unwrap());
+        s.add(mark(Tool::Mask, 20, 40));
+        let masked = s.visible();
+        s.add(mark(Tool::Trim, 60, 10));
+        assert_eq!(s.size(), (50, 50));
+        let trimmed = s.visible();
+        assert_eq!(trimmed.pixel(Point::new(10, 10)), Some(0x151925));
+        s.undo();
+        s.undo();
+        assert_eq!(s.size(), (80, 80));
+        s.redo();
+        assert_eq!(s.visible().pixels, masked.pixels);
+        s.redo();
+        assert_eq!(s.visible().pixels, trimmed.pixels);
+        s.undo();
+        s.add(mark(Tool::Number, 37, 37));
+        assert!(!s.can_redo());
+        assert_eq!(s.next_number(), 2);
+        assert_ne!(s.visible().pixels, masked.pixels);
+    }
+    #[test]
+    fn history_keeps_ink_and_reuses_unchanged_pixels() {
+        let mut s = Shot::new(Image::new(80, 80, 0x111111).unwrap());
+        assert!(Rc::ptr_eq(&s.visible(), &s.visible()));
+        s.commit(
+            mark(Tool::Highlight, 0, 65),
+            Ink {
+                color: 0x005500,
+                weight: 2,
+            },
+        );
+        let first = s.visible();
+        assert_eq!(first.pixel(Point::new(1, 1)), Some(0x005500));
+        s.undo();
+        s.redo();
+        assert_eq!(s.visible().pixels, first.pixels);
+        assert!(!s.commit(mark(Tool::Trim, 20, 20), Ink::default()));
+        assert_eq!(s.count(), 1);
+    }
+    #[test]
+    fn repeated_edits_are_bounded() {
+        let mut s = Shot::new(Image::new(30, 30, 0x111111).unwrap());
+        for _ in 0..500 {
+            s.add(mark(Tool::Mask, 1, 11))
+        }
+        assert_eq!(s.count(), 300);
+        for _ in 0..300 {
+            s.undo()
+        }
+        assert_eq!(s.count(), 0);
+        for _ in 0..300 {
+            s.redo()
+        }
+        assert_eq!(s.count(), 300);
+        for _ in 0..10 {
+            s.commit(mark(Tool::Trim, 5, 10), Ink::default());
+        }
+        assert_eq!(s.size(), (30, 30));
     }
 }

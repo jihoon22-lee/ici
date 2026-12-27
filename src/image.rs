@@ -82,14 +82,30 @@ impl Image {
         if w <= 0 || h <= 0 || w > 32768 || h > 32768 || w as i64 * h as i64 > 36_000_000 {
             return Err("지원 범위를 벗어난 이미지입니다. 3,600만 픽셀 이하를 선택하세요.".into());
         }
-        Ok(Self {
-            w,
-            h,
-            pixels: vec![color | 0xff000000; (w * h) as usize],
-        })
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact((w * h) as usize)
+            .map_err(|_| "이미지 메모리가 부족합니다.")?;
+        pixels.resize((w * h) as usize, color | 0xff000000);
+        Ok(Self { w, h, pixels })
     }
     pub fn bounds(&self) -> Area {
         Area::new(0, 0, self.w, self.h)
+    }
+    /// Read a rectangular portion without zeroing a second frame first.
+    pub fn crop(&self, r: Area) -> Option<Self> {
+        let r = self.bounds().clip(r)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact((r.w * r.h) as usize).ok()?;
+        for y in r.y..r.bottom() {
+            let start = (y * self.w + r.x) as usize;
+            pixels.extend_from_slice(&self.pixels[start..start + r.w as usize]);
+        }
+        Some(Self {
+            w: r.w,
+            h: r.h,
+            pixels,
+        })
     }
     pub fn pixel(&self, p: Point) -> Option<u32> {
         self.bounds()
@@ -103,15 +119,6 @@ impl Image {
                 self.pixels[at..at + r.w as usize].fill(c | 0xff000000)
             }
         }
-    }
-    pub fn crop(&self, r: Area) -> Option<Self> {
-        let r = self.bounds().clip(r)?;
-        let mut img = Self::new(r.w, r.h, 0).ok()?;
-        for (y, row) in img.pixels.chunks_exact_mut(r.w as usize).enumerate() {
-            let from = ((r.y + y as i32) * self.w + r.x) as usize;
-            row.copy_from_slice(&self.pixels[from..from + row.len()]);
-        }
-        Some(img)
     }
     pub fn read_png(source: impl BufRead + Seek) -> Result<Self, String> {
         let mut decoder = png::Decoder::new(source);
