@@ -1,36 +1,62 @@
 use super::*;
-use std::{
-    fs::File,
-    io::BufReader,
-    sync::mpsc::{self, TryRecvError},
-};
+use std::{fs::File, io::BufReader};
 use windows_sys::Win32::UI::Controls::{EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL};
 impl App {
-    pub(super) fn call(&mut self, from_file: bool) -> Result<(), String> {
+    pub(super) fn waiting(&self) -> bool {
+        self.frame.is_some() || self.delay.is_some()
+    }
+    pub(super) fn stop_capture(&mut self) {
+        if self.waiting() {
+            self.frame = None;
+            self.delay = None;
+            unsafe {
+                KillTimer(self.hwnd, 1);
+            }
+            self.tray
+                .update(false, self.s.pending(), "선택을 취소했습니다.");
+        }
+    }
+    pub(super) fn delayed(&mut self) -> Result<(), String> {
+        if self.s.page != Page::Hidden || self.waiting() {
+            return Ok(());
+        }
+        self.timer()?;
+        self.delay = Some(Instant::now() + Duration::from_secs(3));
+        self.tray.update(
+            false,
+            self.s.pending(),
+            "3초 후 포인터가 있는 화면을 선택합니다. 단축키나 트레이 클릭으로 취소하세요.",
+        );
+        Ok(())
+    }
+    pub(super) fn call(&mut self, source: Source) -> Result<(), String> {
         if self.s.page != Page::Hidden {
             unsafe {
                 SetForegroundWindow(self.hwnd);
             }
             return Ok(());
         }
-        if self.frame.is_some() {
+        if self.waiting() {
+            self.stop_capture();
             return Ok(());
         }
         self.previous = unsafe { GetForegroundWindow() };
         let display = monitor()?;
-        if from_file {
-            if let Some(path) = output::choose(self.hwnd, false)? {
-                let file = File::open(path).map_err(|e| e.to_string())?;
-                self.open(Image::read_png(BufReader::new(file))?, display)?
+        self.practice = matches!(source, Source::Sample);
+        match source {
+            Source::Png => {
+                if let Some(path) = output::choose(self.hwnd, false)? {
+                    let file = File::open(path).map_err(|e| e.to_string())?;
+                    self.open(Image::read_png(BufReader::new(file))?, display)?
+                }
             }
-        } else {
-            self.timer()?;
-            let (send, recv) = mpsc::channel();
-            self.frame = Some(recv);
-            std::thread::spawn(move || {
-                let result = native::capture(display.handle).map(|img| (img, display));
-                let _ = send.send(result);
-            });
+            Source::Sample => self.open(smoke::sample()?, display)?,
+            Source::Monitor => {
+                self.timer()?;
+                self.frame = Some(task::Task::start(7, move |cancel| {
+                    native::capture(display.handle, cancel).map(|img| (img, display))
+                })?);
+            }
         }
         Ok(())
     }
@@ -41,55 +67,59 @@ impl App {
         Ok(())
     }
     pub(super) fn poll(&mut self) -> Result<(), String> {
-        if let Some(rx) = &self.frame {
-            match rx.try_recv() {
-                Err(TryRecvError::Empty) => return Ok(()),
-                result => {
-                    self.frame = None;
-                    unsafe {
-                        KillTimer(self.hwnd, 1);
-                    }
-                    let (img, m) = result.map_err(|_| "캡처 중단")??;
-                    if img.w != m.area.w || img.h != m.area.h {
-                        return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
-                    }
-                    self.open(img, m)?
-                }
+        if let Some(at) = self.delay {
+            let Some(late) = Instant::now().checked_duration_since(at) else {
+                return Ok(());
+            };
+            if late > Duration::from_secs(1) {
+                self.stop_capture();
+                return Ok(());
             }
+            self.delay = None;
+            return self.call(Source::Monitor);
         }
-        if let Some(rx) = &self.text {
-            match rx.try_recv() {
-                Err(TryRecvError::Empty) => return Ok(()),
-                result => {
-                    self.text = None;
-                    unsafe {
-                        KillTimer(self.hwnd, 1);
-                    }
-                    unsafe {
-                        EnableWindow(self.entry, 1);
-                        SetFocus(self.entry);
-                    }
-                    match result.map_err(|_| "인식 중단")? {
-                        Ok(reading) if !reading.text.trim().is_empty() => {
-                            self.set_entry(&reading.text);
-                            self.s.ocr_format = 0;
-                            let one = reading.one_line();
-                            self.s.ocr_drafts =
-                                [reading.text, one, reading.table.unwrap_or_default()];
-                            self.s.hint =
-                                "원본의 숫자와 문구를 확인하세요.   ·   Ctrl + Enter 복사".into();
-                        }
-                        Ok(_) => {
-                            self.s.hint =
-                                "읽은 글자가 없습니다. 다른 언어를 선택하거나 직접 입력하세요."
-                                    .into()
-                        }
-                        Err(e) => {
-                            self.s.hint =
-                                "글자 인식 실패   ·   다른 언어나 이미지 복사를 사용하세요.".into();
-                            return Err(e);
-                        }
-                    }
+        if let Some(task) = &self.frame {
+            let Some(result) = task.take() else {
+                return Ok(());
+            };
+            self.frame = None;
+            unsafe {
+                KillTimer(self.hwnd, 1);
+            }
+            let (img, m) = result?;
+            if img.w != m.area.w || img.h != m.area.h {
+                return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
+            }
+            self.open(img, m)?
+        }
+        if let Some(task) = &self.text {
+            let Some(result) = task.take() else {
+                return Ok(());
+            };
+            self.text = None;
+            unsafe {
+                KillTimer(self.hwnd, 1);
+            }
+            unsafe {
+                EnableWindow(self.entry, 1);
+                SetFocus(self.entry);
+            }
+            match result {
+                Ok(reading) if !reading.text.trim().is_empty() => {
+                    self.set_entry(&reading.text);
+                    self.s.ocr_format = 0;
+                    let one = reading.one_line();
+                    self.s.ocr_drafts = [reading.text, one, reading.table.unwrap_or_default()];
+                    self.s.hint = "원본의 숫자와 문구를 확인하세요.   ·   Ctrl + Enter 복사".into();
+                }
+                Ok(_) => {
+                    self.s.hint =
+                        "읽은 글자가 없습니다. 다른 언어를 선택하거나 직접 입력하세요.".into()
+                }
+                Err(e) => {
+                    self.s.hint =
+                        "글자 인식 실패   ·   다른 언어나 이미지 복사를 사용하세요.".into();
+                    return Err(e);
                 }
             }
         }
@@ -103,6 +133,14 @@ impl App {
     pub(super) fn open(&mut self, img: Image, m: Monitor) -> Result<(), String> {
         self.swatch = None;
         self.s.begin(img, m.area, m.dpi);
+        if self.practice {
+            self.s.hint = if self.s.shots.is_empty() {
+                "연습   ·   드래그하거나 Enter   →   T 글자 읽기   /   F 참고 화면"
+            } else {
+                "연습 B   ·   Q 같은 크기   /   Enter 전체   →   나란히 보기   →   D 대조"
+            }
+            .into();
+        }
         let p = cursor();
         let local = Point::new(p.x - m.area.x, p.y - m.area.y);
         if self.s.view.contains(local) {
@@ -137,8 +175,6 @@ impl App {
         }
     }
     fn hide_entry(&mut self) {
-        self.cancel_text
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.text = None;
         self.s.ocr_drafts = Default::default();
         self.s.ocr_format = 0;
@@ -199,23 +235,19 @@ impl App {
         self.s.language = tag;
         let image = self.s.shots[0].render(None);
         self.timer()?;
+        self.text = Some(task::Task::start(16, move |cancel| {
+            let input = if boost {
+                ici::ocr::enhance(&image)?
+            } else {
+                image
+            };
+            native::recognize_layout(&input, tag, cancel)
+        })?);
         unsafe {
             EnableWindow(self.entry, 0);
             SetFocus(self.hwnd);
         }
         self.s.hint = "기기에서 글자를 읽고 있습니다…".into();
-        let (tx, rx) = mpsc::channel();
-        self.text = Some(rx);
-        self.cancel_text = Default::default();
-        let flag = self.cancel_text.clone();
-        std::thread::spawn(move || {
-            let input = if boost {
-                ici::ocr::enhance(&image)
-            } else {
-                Ok(image)
-            };
-            let _ = tx.send(input.and_then(|img| native::recognize_layout(&img, tag, &flag)));
-        });
         Ok(())
     }
     fn hidden(&mut self) {
@@ -232,6 +264,8 @@ impl App {
         }
     }
     pub(super) fn finish(&mut self) {
+        self.stop_capture();
+        self.practice = false;
         self.hidden();
         self.s = Session::default();
         self.tray.update(false, false, "");
@@ -311,6 +345,7 @@ impl App {
                 }
                 self.s.show(Page::Edit)?
             }
+            Reference if self.practice => self.open(smoke::reference()?, monitor()?)?,
             Reference => {
                 self.s.show(Page::Hidden)?;
                 self.hidden();

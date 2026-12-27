@@ -9,6 +9,9 @@ use std::{fs, path::Path};
 pub fn sample() -> Result<Image, String> {
     make_sample(false)
 }
+pub fn reference() -> Result<Image, String> {
+    make_sample(true)
+}
 fn make_sample(reference: bool) -> Result<Image, String> {
     let s = Surface::new(840, 460).ok_or("GDI")?;
     s.rect(Area::new(0, 0, 840, 460), 0xe6e2f6, 0);

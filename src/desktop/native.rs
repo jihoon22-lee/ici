@@ -63,8 +63,8 @@ impl Drop for Runtime {
     }
 }
 
-pub fn capture(monitor: isize) -> std::result::Result<Image, String> {
-    frame(Target::Monitor(monitor))
+pub fn capture(monitor: isize, cancel: &AtomicBool) -> std::result::Result<Image, String> {
+    frame(Target::Monitor(monitor), cancel)
         .map_err(|e| format!("화면을 가져올 수 없습니다. 트레이에서 PNG를 열 수도 있습니다.\n{e}"))
 }
 
@@ -73,7 +73,7 @@ enum Target {
     #[cfg(test)]
     Fixture(isize),
 }
-fn frame(target: Target) -> Result<Image> {
+fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
     let _rt = Runtime::start()?;
     if !GraphicsCaptureSession::IsSupported()? {
         return Err("화면 캡처 미지원".into());
@@ -137,9 +137,15 @@ fn frame(target: Target) -> Result<Image> {
     // End the session on every path, including a display change or a timeout.
     let result = (|| -> Result<Image> {
         session.SetIsCursorCaptureEnabled(false)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("캡처 취소".into());
+        }
         session.StartCapture()?;
         let start = Instant::now();
         let frame = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("캡처 취소".into());
+            }
             if let Ok(f) = pool.TryGetNextFrame() {
                 break f;
             }
@@ -225,6 +231,9 @@ fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
         image.w,
         image.h,
     )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("인식 취소".into());
+    }
     let op = engine.RecognizeAsync(&bitmap)?;
     let started = Instant::now();
     while op.Status()?.0 == 0 {
@@ -323,34 +332,37 @@ fn capture_only_the_fixture_window() {
         );
         UpdateWindow(window);
         let handle = window as isize;
-        let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let result = frame(Target::Fixture(handle)).map_err(|e| e.to_string());
-            let _ = tx.send(result);
-        });
-        let mut msg = MSG::default();
-        let result = loop {
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                DispatchMessageW(&msg);
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = frame(Target::Fixture(handle), &AtomicBool::new(false))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+            let mut msg = MSG::default();
+            let result = loop {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(img) => break img,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => panic!("capture worker disconnected"),
+                }
+            };
+            worker.join().unwrap();
+            let image = result.unwrap();
+            let rgb = image
+                .pixel(ici::image::Point::new(image.w / 2, image.h / 2))
+                .unwrap();
+            for (shift, expected) in [(16, 42), (8, 214), (0, 124)] {
+                assert!(
+                    ((rgb >> shift) & 0xffu32).abs_diff(expected) <= 8,
+                    "unexpected synthetic color {rgb:#08x}"
+                );
             }
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(img) => break img,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                _ => panic!("capture worker disconnected"),
-            }
-        };
-        worker.join().unwrap();
+        }
         DestroyWindow(window);
         UnregisterClassW(name.as_ptr(), h);
-        let image = result.unwrap();
-        let rgb = image
-            .pixel(ici::image::Point::new(image.w / 2, image.h / 2))
-            .unwrap();
-        for (shift, expected) in [(16, 42), (8, 214), (0, 124)] {
-            assert!(
-                ((rgb >> shift) & 0xffu32).abs_diff(expected) <= 8,
-                "unexpected synthetic color {rgb:#08x}"
-            );
-        }
     }
 }

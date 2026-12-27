@@ -10,6 +10,10 @@ pub const CALL: u32 = 101;
 pub const OPEN: u32 = 102;
 pub const CANCEL: u32 = 103;
 pub const EXIT: u32 = 104;
+pub const SAMPLE: u32 = 105;
+pub const DELAY: u32 = 106;
+pub const STOP: u32 = 107;
+pub const HELP: u32 = 108;
 pub const KEY: u32 = 110;
 const KEYS: [(&str, u32, u32); 3] = [
     ("Ctrl + Alt + I", MOD_CONTROL | MOD_ALT, b'I' as u32),
@@ -130,24 +134,31 @@ impl Tray {
         }
         unsafe { Shell_NotifyIconW(if first { NIM_ADD } else { NIM_MODIFY }, &self.data) != 0 }
     }
-    pub fn menu(&self, pending: bool) -> u32 {
+    pub fn menu(&self, pending: bool, waiting: bool) -> u32 {
         unsafe {
             let h = CreatePopupMenu();
             let append = |id: u32, s: &str, flags: u32| {
                 AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
             };
-            append(
-                CALL,
+            if waiting {
+                append(STOP, "화면 선택 취소", 0);
+            } else {
+                append(
+                    CALL,
+                    if pending {
+                        "B 참고 화면 선택"
+                    } else {
+                        "화면 선택"
+                    },
+                    0,
+                );
+                append(DELAY, "3초 뒤 화면 선택", 0);
+                append(OPEN, "PNG 열기…", 0);
                 if pending {
-                    "B 참고 화면 선택"
+                    append(CANCEL, "참고 선택 취소 · A로 돌아가기", 0)
                 } else {
-                    "화면 선택"
-                },
-                0,
-            );
-            append(OPEN, "PNG 열기…", 0);
-            if pending {
-                append(CANCEL, "참고 선택 취소 · A로 돌아가기", 0)
+                    append(SAMPLE, "샘플로 연습", 0)
+                }
             }
             append(0, "", MF_SEPARATOR);
             for (i, (s, _, _)) in KEYS.iter().enumerate() {
@@ -158,6 +169,11 @@ impl Tray {
                 );
             }
             append(0, "", MF_SEPARATOR);
+            append(
+                HELP,
+                concat!("사용법   ·   ici ", env!("CARGO_PKG_VERSION")),
+                0,
+            );
             append(EXIT, "ici 종료", 0);
             let pos = cursor();
             SetForegroundWindow(self.data.hWnd);

@@ -5,6 +5,7 @@ mod native;
 mod output;
 mod session;
 mod smoke;
+mod task;
 mod tray;
 
 use ici::{
@@ -15,7 +16,7 @@ use session::{Action, Page, Quick, Session};
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
-    sync::mpsc::Receiver,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -74,6 +75,11 @@ fn monitor() -> Result<Monitor, String> {
         })
     }
 }
+enum Source {
+    Monitor,
+    Png,
+    Sample,
+}
 struct App {
     hwnd: HWND,
     pin: HWND,
@@ -84,15 +90,23 @@ struct App {
     previous: HWND,
     paint_buffer: RefCell<Option<draw::Surface>>,
     pinned: Option<Image>,
-    frame: Option<Receiver<Result<(Image, Monitor), String>>>,
-    text: Option<Receiver<Result<ici::ocr::Reading, String>>>,
-    cancel_text: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    frame: Option<task::Task<(Image, Monitor)>>,
+    text: Option<task::Task<ici::ocr::Reading>>,
+    delay: Option<Instant>,
+    practice: bool,
     back: Page,
     swatch: Option<u32>,
     pressed: Option<Action>,
 }
 
 impl App {
+    fn help(&self) {
+        tell(&format!(
+            "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nTab    이번에만 복사 · 글자 · 고정으로 시작\nL 확대경    방향키 미세 이동    Space 시작과 확정\n\nEnter 이미지 복사    S PNG 저장    P 고정\nT 글자 읽기    Ctrl+1 / 2 / 3 원문 · 한 줄 · 표\nA 화살표    B 강조    R 가림    N 번호    X 자르기\nV 색    W 굵기    Z 되돌리기    Y 다시 실행\nM 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Q 같은 크기    D 대조    Space 차이 강조\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
+            env!("CARGO_PKG_VERSION"),
+            self.tray.shortcut()
+        ));
+    }
     fn present(&self, hwnd: HWND, dc: HDC) {
         let mut r = RECT::default();
         unsafe {
@@ -171,17 +185,22 @@ impl App {
     fn handle(&mut self, msg: u32, wp: usize, lp: isize) -> Result<bool, String> {
         let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
-            WM_HOTKEY => self.call(false)?,
+            WM_HOTKEY => self.call(Source::Monitor)?,
             tray::EVENT => {
                 let action = match lp as u32 {
                     WM_LBUTTONUP => tray::CALL,
-                    WM_RBUTTONUP => self.tray.menu(self.s.pending()),
+                    WM_RBUTTONUP => self.tray.menu(self.s.pending(), self.waiting()),
                     _ => return Ok(true),
                 };
                 match action {
                     tray::EXIT => unsafe { PostQuitMessage(0) },
                     tray::CANCEL => self.resume()?,
-                    tray::CALL | tray::OPEN => self.call(action == tray::OPEN)?,
+                    tray::CALL => self.call(Source::Monitor)?,
+                    tray::OPEN => self.call(Source::Png)?,
+                    tray::SAMPLE => self.call(Source::Sample)?,
+                    tray::DELAY => self.delayed()?,
+                    tray::STOP => self.stop_capture(),
+                    tray::HELP => self.help(),
                     i if i >= tray::KEY => {
                         if !self.tray.set_key((i - tray::KEY) as usize) {
                             return Err("이미 사용 중인 단축키입니다.".into());
@@ -196,8 +215,10 @@ impl App {
                 }
             }
             WM_TIMER => self.poll()?,
-            WM_DISPLAYCHANGE => {
-                self.frame = None;
+            WM_DISPLAYCHANGE | WM_POWERBROADCAST
+                if msg == WM_DISPLAYCHANGE || wp == PBT_APMSUSPEND as usize =>
+            {
+                self.stop_capture();
                 if self.s.page != Page::Hidden {
                     self.finish()
                 }
@@ -357,6 +378,10 @@ impl App {
         Ok(())
     }
     fn key(&mut self, key: u16) -> Result<(), String> {
+        if key == VK_F1 && self.s.down.is_none() {
+            self.help();
+            return Ok(());
+        }
         if self.s.page == Page::Select {
             return self.select_key(key);
         }
@@ -591,14 +616,14 @@ fn launch(demo: bool) -> Result<(), String> {
             pinned: None,
             frame: None,
             text: None,
-            cancel_text: Default::default(),
+            delay: None,
+            practice: false,
             back: Page::Edit,
             swatch: None,
             pressed: None,
         };
         if demo {
-            app.previous = GetForegroundWindow();
-            app.open(smoke::sample()?, monitor()?)?
+            app.call(Source::Sample)?
         }
         APP.with(|a| a.replace(Some(app)));
         invalidate(hwnd);
