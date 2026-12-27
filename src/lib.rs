@@ -1,3 +1,4 @@
+pub mod compare;
 pub mod edit;
 pub mod image;
 pub mod marks;

@@ -264,6 +264,8 @@ impl App {
             }
             Page::Select if !self.s.shots.is_empty() => self.resume()?,
             Page::Edit if self.s.shots.len() == 2 => self.resume()?,
+            Page::Inspect => self.s.show(Page::Pair)?,
+            Page::Pair => self.s.show(Page::Edit)?,
             _ => self.finish(),
         }
         Ok(())
@@ -273,13 +275,11 @@ impl App {
         use Action::*;
         match action {
             Close => self.escape()?,
-            Back => {
-                if self.s.page == Page::Pair {
-                    self.s.show(Page::Edit)?
-                } else {
-                    self.escape()?
-                }
-            }
+            Back => self.escape()?,
+            Inspect => self.s.show(Page::Inspect)?,
+            Split => self.s.inspect_mode(false, false),
+            Highlight => self.s.inspect_mode(true, false),
+            Tolerance => self.s.inspect_mode(true, true),
             Mark(tool) => {
                 self.s.tool = tool;
                 self.s.hint.clear()

@@ -152,6 +152,7 @@ fn frames(path: &Path, src: &Image) -> Result<(), Box<dyn std::error::Error>> {
         s.down = Some(pos(42, 32));
         s.cursor = pos(796, 429);
         if i == 0 {
+            s.lens = true;
             s.paint(&dest);
             fs::write(path.join("select.png"), dest.image()?.png()?)?;
         }
@@ -173,6 +174,16 @@ fn frames(path: &Path, src: &Image) -> Result<(), Box<dyn std::error::Error>> {
             s.show(Page::Pair)?;
             s.paint(&dest);
             fs::write(path.join("preview.png"), dest.image()?.png()?)?;
+            s.show(Page::Inspect)?;
+            s.paint(&dest);
+            fs::write(path.join("split.png"), dest.image()?.png()?)?;
+            s.inspect_mode(true, false);
+            if !s.inspect.as_ref().is_some_and(|v| v.highlights) {
+                return Err("pixel comparison".into());
+            }
+            s.paint(&dest);
+            fs::write(path.join("difference.png"), dest.image()?.png()?)?;
+            fs::write(path.join("delta.png"), s.output()?.png()?)?;
         }
     }
     Ok(())

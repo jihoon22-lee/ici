@@ -1,4 +1,5 @@
 use super::draw::{card, thumbnail};
+use super::inspect::Inspect;
 use ici::marks::Ink;
 use ici::{
     edit::{Intent, Mark, Shot, Tool},
@@ -11,6 +12,7 @@ pub enum Page {
     Select,
     Edit,
     Pair,
+    Inspect,
     Ocr,
     Note,
 }
@@ -34,6 +36,10 @@ pub enum Action {
     Back,
     Preset(Intent),
     Swap,
+    Inspect,
+    Split,
+    Highlight,
+    Tolerance,
     Text,
     Close,
 }
@@ -88,6 +94,8 @@ pub struct Session {
     pub language: &'static str,
     pub quick: Quick,
     pub lens: bool,
+    pub match_size: bool,
+    pub inspect: Option<Inspect>,
     pub shade: OnceCell<super::draw::Surface>,
     pub scaled: OnceCell<Image>,
     pub ink: Ink,
@@ -115,6 +123,8 @@ impl Default for Session {
             language: "",
             quick: Quick::Edit,
             lens: false,
+            match_size: false,
+            inspect: None,
             shade: OnceCell::new(),
             scaled: OnceCell::new(),
             ink: Ink::default(),
@@ -145,6 +155,8 @@ impl Session {
         self.shade.take();
         self.quick = Quick::Edit;
         self.lens = false;
+        self.match_size = false;
+        self.inspect = None;
         self.cursor = Point::new(screen.w / 2, screen.h / 2);
         self.input = Some(img);
         self.down = None;
@@ -159,14 +171,56 @@ impl Session {
     }
     pub fn nudge(&mut self, dx: i32, dy: i32) {
         self.lens = true;
-        let end = i32::from(self.down.is_none());
+        let end = i32::from(self.down.is_none() || self.match_size);
         self.cursor.x = (self.cursor.x + dx).clamp(self.view.x, self.view.right() - end);
         self.cursor.y = (self.cursor.y + dy).clamp(self.view.y, self.view.bottom() - end);
     }
     pub fn selection(&self) -> Option<Area> {
         let img = self.input.as_ref()?;
         let map = |p| self.view.map(p, img.w, img.h);
+        if self.match_size {
+            let (w, h) = self.shots.first()?.size();
+            if w > img.w || h > img.h {
+                return None;
+            }
+            let p = map(self.cursor);
+            return Some(Area::new(
+                (p.x - w / 2).clamp(0, img.w - w),
+                (p.y - h / 2).clamp(0, img.h - h),
+                w,
+                h,
+            ));
+        }
         Area::span(map(self.down?), map(self.cursor)).clip(img.bounds())
+    }
+    pub fn toggle_size(&mut self) {
+        if self.shots.is_empty() || self.down.is_some() {
+            return;
+        }
+        self.match_size = !self.match_size;
+        self.hint.clear();
+        if self.match_size && self.selection().is_none() {
+            self.match_size = false;
+            self.hint = "A가 이 화면보다 큽니다. B를 직접 드래그하세요.".into();
+        }
+    }
+    pub fn move_split(&mut self) {
+        if let Some(state) = &mut self.inspect
+            && !state.highlights
+        {
+            state.position(self.view.map(self.cursor, state.right.w, state.right.h).x)
+        }
+    }
+    pub fn inspect_mode(&mut self, highlight: bool, next: bool) {
+        if let Some(view) = &mut self.inspect {
+            if let Err(e) = view.update(highlight, next) {
+                self.hint = e;
+                return;
+            }
+            self.hint.clear();
+            self.preview = Some(view.view());
+            self.scaled.take();
+        }
     }
     pub fn finish_drag(&mut self) -> Result<(), String> {
         if self.down.is_none() {
@@ -183,6 +237,9 @@ impl Session {
             self.shots.push(Shot::new(shot));
             self.tool = Tool::Arrow;
             self.show(Page::Edit)?;
+        } else if self.page == Page::Inspect {
+            self.move_split();
+            self.down = None;
         } else if self.page == Page::Edit {
             let mark = self.drag_mark().unwrap();
             // Release the view's Rc before editing for in-place changes.
@@ -217,6 +274,12 @@ impl Session {
         }
         let preview = match page {
             Page::Hidden | Page::Select => None,
+            Page::Inspect => {
+                let state = Inspect::new(self.shots[0].visible(), self.shots[1].visible())?;
+                let view = state.view();
+                self.inspect = Some(state);
+                Some(view)
+            }
             Page::Pair => {
                 if self.references.is_none() {
                     self.references = Some((
@@ -229,6 +292,9 @@ impl Session {
             }
             _ => Some(self.shots.last().unwrap().visible()),
         };
+        if page != Page::Inspect {
+            self.inspect = None;
+        }
         self.shade.take();
         self.input = None;
         self.preview = preview;
@@ -240,6 +306,11 @@ impl Session {
     }
     pub fn output(&self) -> Result<std::borrow::Cow<'_, Image>, String> {
         let img = self.preview.as_deref().ok_or("영역을 먼저 선택하세요.")?;
+        if let Some(view) = &self.inspect
+            && !view.highlights
+        {
+            return Ok(std::borrow::Cow::Owned(view.output()?));
+        }
         if self.page == Page::Edit && !self.shots.last().unwrap().note.trim().is_empty() {
             Ok(std::borrow::Cow::Owned(card(
                 img,
@@ -303,7 +374,9 @@ impl Session {
                 })
             }
             Page::Pair => {
-                groups.push(Intent::ALL.map(|(i, label)| (label, Preset(i))).to_vec());
+                let mut intents = Intent::ALL.map(|(i, label)| (label, Preset(i))).to_vec();
+                intents.push(("대조  D", Inspect));
+                groups.push(intents);
                 groups.push(vec![
                     ("한 장 복사 ↵", Copy),
                     ("문장 복사", Text),
@@ -312,6 +385,14 @@ impl Session {
                     ("PNG  S", Save),
                     ("B 편집", Back),
                 ])
+            }
+            Page::Inspect => {
+                let mut modes = vec![("분할 보기", Split)];
+                if self.inspect.as_ref().is_some_and(|i| i.exact) {
+                    modes.extend([("차이 강조", Highlight), ("허용차 전환", Tolerance)]);
+                }
+                modes.extend([("복사 ↵", Copy), ("PNG  S", Save), ("나란히", Back)]);
+                groups.push(modes)
             }
             Page::Ocr => {
                 groups.push(vec![
@@ -369,7 +450,11 @@ impl Session {
         }
         self.buttons.push(Button {
             area: Area::new(w - self.px(108), self.px(16), self.px(84), self.px(34)),
-            label: "닫기  Esc",
+            label: if self.page == Page::Edit && self.shots.len() == 1 {
+                "닫기  Esc"
+            } else {
+                "뒤로  Esc"
+            },
             action: Close,
         });
         let top = self.px(75);
@@ -439,8 +524,8 @@ mod layout_tests {
                 s.down = Some(Point::new(s.view.x, s.view.y));
                 s.cursor = Point::new(s.view.right(), s.view.bottom());
                 s.finish_drag().unwrap();
-                for page in [Page::Edit, Page::Ocr, Page::Note, Page::Pair] {
-                    if page == Page::Pair && i == 0 {
+                for page in [Page::Edit, Page::Ocr, Page::Note, Page::Pair, Page::Inspect] {
+                    if matches!(page, Page::Pair | Page::Inspect) && i == 0 {
                         continue;
                     }
                     s.show(page).unwrap();
@@ -523,5 +608,56 @@ mod precision {
         s.show(Page::Hidden).unwrap();
         s.begin(Image::new(800, 500, 0).unwrap(), r, 120);
         assert_eq!(s.quick.action(), None)
+    }
+
+    #[test]
+    fn same_size_second_shot_clamps_to_source_and_exports_current_view() {
+        let mut s = Session::default();
+        s.shots
+            .push(Shot::new(Image::new(317, 118, 0x001122).unwrap()));
+        s.begin(
+            Image::new(450, 251, 0x445566).unwrap(),
+            Area::new(-1250, 0, 1250, 750),
+            120,
+        );
+        s.toggle_size();
+        s.cursor = Point::new(1200, 700);
+        s.down = Some(s.cursor);
+        assert_eq!(s.selection(), Some(Area::new(133, 133, 317, 118)));
+        s.finish_drag().unwrap();
+        assert!(s.input.is_none());
+        s.show(Page::Inspect).unwrap();
+        s.down = Some(s.cursor);
+        s.cursor = Point::new(s.view.right(), s.view.y);
+        s.finish_drag().unwrap();
+        assert_eq!(s.output().unwrap().pixels, s.shots[0].visible().pixels);
+        s.inspect_mode(true, false);
+        assert!(s.output().unwrap().pixels.iter().all(|p| *p == 0xffff5946));
+        s.inspect_mode(true, true);
+        assert_eq!(s.inspect.as_ref().unwrap().tolerance, 8);
+        s.show(Page::Pair).unwrap();
+        assert!(s.inspect.is_none());
+    }
+
+    #[test]
+    fn too_small_reference_is_never_given_a_pixel_percentage() {
+        let mut s = Session::default();
+        s.shots
+            .push(Shot::new(Image::new(317, 118, 0x001122).unwrap()));
+        s.begin(
+            Image::new(300, 250, 0x445566).unwrap(),
+            Area::new(0, 0, 1250, 750),
+            120,
+        );
+        s.toggle_size();
+        assert!(!s.match_size);
+        s.down = Some(Point::new(s.view.x, s.view.y));
+        s.cursor = Point::new(s.view.right(), s.view.bottom());
+        s.finish_drag().unwrap();
+        s.show(Page::Inspect).unwrap();
+        assert!(!s.buttons.iter().any(|b| b.action == Action::Highlight));
+        s.inspect_mode(true, false);
+        assert!(!s.inspect.as_ref().unwrap().highlights);
+        assert!(!s.hint.contains('%'));
     }
 }

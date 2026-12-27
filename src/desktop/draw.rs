@@ -1,5 +1,5 @@
 use super::wide;
-use ici::image::{Area, Image};
+use ici::image::{Area, Image, Point};
 use std::ptr::{copy_nonoverlapping, null_mut};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
@@ -261,7 +261,17 @@ impl Session {
         s.rect(Area::new(0, 0, s.w, s.h), BG, 0);
         if self.page == Page::Select {
             let Some(img) = &self.input else { return };
-            let region = self.down.map(|p| Area::span(p, self.cursor));
+            let region = if self.match_size {
+                self.selection().map(|r| {
+                    let to_view = |x, y| {
+                        let p = img.bounds().map(Point::new(x, y), self.view.w, self.view.h);
+                        Point::new(p.x + self.view.x, p.y + self.view.y)
+                    };
+                    Area::span(to_view(r.x, r.y), to_view(r.right(), r.bottom()))
+                })
+            } else {
+                self.down.map(|p| Area::span(p, self.cursor))
+            };
             // Cache a single dimmed backdrop only while selecting. The active
             // region is always drawn from the immutable original.
             if self.shade.get().is_none()
@@ -307,22 +317,35 @@ impl Session {
             } else {
                 s.blit(img, self.view);
             }
-            let mut label = if self.shots.is_empty() {
+            let mut label = if !self.hint.is_empty() {
+                self.hint.clone()
+            } else if self.shots.is_empty() {
                 format!(
                     "{}    ·    Tab 전환    ·    L 확대    ·    C 색상    ·    Enter 전체    ·    Esc 취소",
                     self.quick.label()
                 )
             } else {
-                "B 참고할 곳을 선택하세요    ·    L 확대    ·    Esc 돌아가기".to_string()
+                "B 참고할 곳    ·    Q로 A 크기에 맞추기    ·    L 확대    ·    Esc 돌아가기"
+                    .to_string()
             };
             let mut panel = Area::new((s.w - px(620)) / 2, px(18), px(620), px(44));
             if let Some(rect) = region {
                 s.frame(rect, MINT, px(2).max(1));
                 if let Some(r) = self.selection() {
-                    label = format!("{} × {} px   ·   {}", r.w, r.h, self.quick.label());
-                    panel.w = px(238).min(s.w);
+                    label = if self.match_size {
+                        format!("{} × {} px   ·   클릭 확정   ·   Q 해제", r.w, r.h)
+                    } else {
+                        format!("{} × {} px   ·   {}", r.w, r.h, self.quick.label())
+                    };
+                    panel.w = px(if self.match_size { 320 } else { 238 }).min(s.w);
                     panel.x = self.cursor.x.clamp(0, s.w - panel.w);
-                    panel.y = if self.cursor.y + px(63) < s.h {
+                    panel.y = if self.match_size {
+                        if rect.y > px(66) {
+                            rect.y - px(58)
+                        } else {
+                            (rect.bottom() + px(10)).min(s.h - px(56))
+                        }
+                    } else if self.cursor.y + px(63) < s.h {
                         self.cursor.y + px(18)
                     } else {
                         self.cursor.y - px(57)
@@ -331,8 +354,6 @@ impl Session {
             } else if panel.contains(self.cursor) {
                 panel.y = s.h - px(65);
             }
-            s.rect(panel, INK, px(13));
-            s.text(panel, &label, px(15), true, MINT, CENTER);
             if self.lens && self.view.contains(self.cursor) {
                 let cell = px(10).max(3);
                 let side = cell * 11;
@@ -342,9 +363,20 @@ impl Session {
                 let x = if self.cursor.x + width + px(28) < s.w {
                     self.cursor.x + px(28)
                 } else {
-                    self.cursor.x - width - px(28)
+                    (self.cursor.x - width - px(28)).max(0)
                 };
                 let y = (self.cursor.y - height / 2).clamp(0, (s.h - height).max(0));
+                if panel.clip(Area::new(x, y, width, height)).is_some() {
+                    if x >= panel.w + gap {
+                        panel.x = x - panel.w - gap;
+                    } else if x + width + gap + panel.w <= s.w {
+                        panel.x = x + width + gap;
+                    } else if y >= panel.h + gap {
+                        panel.y = y - panel.h - gap;
+                    } else {
+                        panel.y = (y + height + gap).min(s.h - panel.h);
+                    }
+                }
                 let p = self.view.map(self.cursor, img.w, img.h);
                 s.rect(Area::new(x, y, width, height), BG, px(10));
                 for row in 0..11 {
@@ -373,6 +405,8 @@ impl Session {
                     );
                 }
             }
+            s.rect(panel, INK, px(13));
+            s.text(panel, &label, px(15), true, MINT, CENTER);
             return;
         }
         let Some(img) = &self.preview else { return };
@@ -402,6 +436,30 @@ impl Session {
         } else {
             s.blit(img, self.view)
         }
+        if let Some(state) = &self.inspect
+            && !state.highlights
+        {
+            let v = self.view;
+            if state.right_preview.get().is_none()
+                && let Ok(img) = resize(&state.right, v.w, v.h)
+            {
+                let _ = state.right_preview.set(img);
+            }
+            let x = state.boundary(v);
+            unsafe {
+                let saved = SaveDC(s.dc);
+                if saved != 0 {
+                    IntersectClipRect(s.dc, x, v.y, v.right(), v.bottom());
+                    s.blit(state.right_preview.get().unwrap_or(&state.right), v);
+                    RestoreDC(s.dc, saved);
+                }
+            }
+            s.rect(Area::new(x - px(2), v.y, px(4), v.h), INK, 0);
+            s.rect(Area::new(x - px(1), v.y, px(2), v.h), MINT, 0);
+            let knob = Area::new(x - px(21), v.y + v.h / 2 - px(15), px(42), px(30));
+            s.rect(knob, MINT, px(15));
+            s.text(knob, "↔", px(19), true, INK, CENTER);
+        }
         s.text(
             Area::new(px(25), px(9), px(55), px(46)),
             "ici.",
@@ -416,6 +474,7 @@ impl Session {
             }
             Page::Edit => "A    바꿀 곳  /  드래그해서 표시하세요.",
             Page::Pair => "여기를, 이렇게.   /   전달할 한 장",
+            Page::Inspect => "A  /  B     ·     화면 대조",
             Page::Ocr => "글자 복사   /   원본과 비교하고 아래에서 수정하세요.",
             Page::Note => "메모   /   전달할 내용을 입력하세요.",
             _ => "",
@@ -439,6 +498,8 @@ impl Session {
                 Action::Format(i) => self.ocr_format == i,
                 Action::Ocr(lang) => !lang.is_empty() && self.language == lang,
                 Action::Preset(intent) => self.intent == intent,
+                Action::Split => self.inspect.as_ref().is_some_and(|v| !v.highlights),
+                Action::Highlight => self.inspect.as_ref().is_some_and(|v| v.highlights),
                 _ => false,
             };
             let primary = matches!(b.action, Action::Copy | Action::Accept);
@@ -481,6 +542,8 @@ impl Session {
         }
         let note = if !self.hint.is_empty() {
             self.hint.clone()
+        } else if let Some(view) = &self.inspect {
+            view.caption()
         } else if self.page == Page::Edit {
             let shot = self.shots.last().unwrap();
             let note = &shot.note;

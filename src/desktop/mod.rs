@@ -1,5 +1,6 @@
 mod actions;
 mod draw;
+mod inspect;
 mod native;
 mod output;
 mod session;
@@ -213,10 +214,12 @@ impl App {
                 self.s.cursor = p;
                 self.pressed = self.s.hit(p);
                 if self.pressed.is_none()
-                    && matches!(self.s.page, Page::Select | Page::Edit)
+                    && (matches!(self.s.page, Page::Select | Page::Edit)
+                        || self.s.inspect.as_ref().is_some_and(|i| !i.highlights))
                     && self.s.view.contains(p)
                 {
-                    self.s.down = Some(p)
+                    self.s.down = Some(p);
+                    self.s.move_split()
                 }
                 unsafe {
                     SetCapture(self.hwnd);
@@ -238,6 +241,9 @@ impl App {
             WM_MOUSEMOVE => {
                 let prev = self.s.cursor;
                 self.s.cursor = p;
+                if self.s.down.is_some() {
+                    self.s.move_split()
+                }
                 if self.s.view.contains(p)
                     && matches!(self.s.page, Page::Select | Page::Edit)
                     && let Some(img) = self.s.input.as_ref().or(self.s.preview.as_deref())
@@ -252,7 +258,7 @@ impl App {
                 };
                 if self.s.down.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
-                    && !(self.s.page == Page::Select && self.s.lens)
+                    && !(self.s.page == Page::Select && (self.s.lens || self.s.match_size))
                     && hint_area(prev) == hint_area(p)
                 {
                     return Ok(true);
@@ -266,10 +272,18 @@ impl App {
             WM_SETCURSOR => {
                 let cross = matches!(self.s.page, Page::Select | Page::Edit)
                     && self.s.view.contains(self.s.cursor);
+                let slide = self.s.inspect.as_ref().is_some_and(|v| !v.highlights)
+                    && self.s.view.contains(self.s.cursor);
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
-                        if cross { IDC_CROSS } else { IDC_ARROW },
+                        if cross {
+                            IDC_CROSS
+                        } else if slide {
+                            IDC_SIZEWE
+                        } else {
+                            IDC_ARROW
+                        },
                     ));
                 }
                 return Ok(true);
@@ -309,12 +323,14 @@ impl App {
             VK_RIGHT => s.nudge(n, 0),
             VK_UP => s.nudge(0, -n),
             VK_DOWN => s.nudge(0, n),
-            VK_SPACE if s.down.is_none() => {
+            VK_SPACE if s.down.is_none() && !s.match_size => {
                 s.nudge(0, 0);
                 s.down = Some(s.cursor)
             }
             VK_SPACE | VK_RETURN => {
-                if s.down.is_none() {
+                if s.match_size {
+                    s.down = Some(s.cursor)
+                } else if s.down.is_none() {
                     s.down = Some(Point::new(s.view.x, s.view.y));
                     s.cursor = Point::new(s.view.right(), s.view.bottom());
                 }
@@ -328,6 +344,7 @@ impl App {
                 s.quick = [Quick::Edit, Quick::Copy, Quick::Text, Quick::Pin][key as usize - 0x31]
             }
             0x4c => s.lens = !s.lens,
+            0x51 => s.toggle_size(),
             0x43 if s.down.is_none() => {
                 self.swatch = s
                     .input
@@ -345,6 +362,34 @@ impl App {
         }
         if self.s.down.is_some() && key != VK_ESCAPE {
             return Ok(());
+        }
+        if let Some(view) = &mut self.s.inspect {
+            let step = if unsafe { GetKeyState(VK_SHIFT as _) < 0 } {
+                10
+            } else {
+                1
+            };
+            match key {
+                VK_SPACE | 0x44 => {
+                    let show = !view.highlights;
+                    self.s.inspect_mode(show, false);
+                    return Ok(());
+                }
+                VK_LEFT | VK_RIGHT | VK_HOME | VK_END => {
+                    let pos = match key {
+                        VK_LEFT => view.split - step,
+                        VK_RIGHT => view.split + step,
+                        VK_HOME => 0,
+                        _ => view.right.w,
+                    };
+                    view.position(pos);
+                    if view.highlights {
+                        self.s.inspect_mode(false, false);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         let a = match key {
             VK_ESCAPE => return self.escape(),
@@ -378,6 +423,7 @@ impl App {
             0x53 => Action::Save,
             0x50 => Action::Pin,
             0x46 => Action::Reference,
+            0x44 => Action::Inspect,
             0x4d => Action::Note,
             0x43 => Action::Color,
             0x31..=0x35 => Action::Preset(Intent::ALL[key as usize - 0x31].0),
