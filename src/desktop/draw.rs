@@ -458,30 +458,49 @@ impl Session {
         }
         let Some(img) = &self.preview else { return };
         // Never allocate a full source-sized copy while the pointer moves.
-        if self.scaled.get().is_none()
-            && let Ok(scaled) = resize(img, self.view.w, self.view.h)
-        {
-            let _ = self.scaled.set(scaled);
+        let source = self.zoom.source(img.bounds());
+        if self.scaled.get().is_none() {
+            let scaled = if source == img.bounds() {
+                resize(img, self.view.w, self.view.h)
+            } else {
+                img.crop(source)
+                    .ok_or_else(|| "확대 메모리 부족".to_string())
+                    .and_then(|area| resize(&area, self.view.w, self.view.h))
+            };
+            if let Ok(scaled) = scaled {
+                let _ = self.scaled.set(scaled);
+            }
         }
         if let Some(display) = self.scaled.get() {
             if self.page == Page::Edit
                 && let Some(mut mark) = self.drag_mark()
             {
                 let mut display = display.clone();
-                let project = |p| img.bounds().map(p, self.view.w, self.view.h);
+                let project = |p| source.map(p, self.view.w, self.view.h);
                 mark.a = project(mark.a);
                 mark.b = project(mark.b);
-                mark.styled(
+                mark.at_scale(
                     &mut display,
                     self.ink,
                     self.shots.last().unwrap().next_number(),
+                    img.w.max(img.h),
+                    self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
                 );
                 s.blit(&display, self.view)
             } else {
                 s.blit(display, self.view)
             }
-        } else {
+        } else if self.zoom.level == 0 {
             s.blit(img, self.view)
+        } else {
+            s.text(
+                self.view,
+                "확대 메모리 부족   ·   0 전체 보기",
+                px(17),
+                true,
+                MINT,
+                CENTER,
+            );
         }
         if let Some(state) = &self.inspect
             && !state.highlights
@@ -594,7 +613,12 @@ impl Session {
         } else if self.page == Page::Edit {
             let shot = self.shots.last().unwrap();
             let note = &shot.note;
-            if self.tool == ici::edit::Tool::Trim {
+            if self.zoom.level > 0 {
+                format!(
+                    "보기 {}×    ·    가운데 드래그 이동    ·    0 전체 보기    ·    전체 선택을 내보냅니다",
+                    1 << self.zoom.level
+                )
+            } else if self.tool == ici::edit::Tool::Trim {
                 "남길 부분을 드래그하세요.  ·  Z로 되돌리기".into()
             } else if self.tool == ici::edit::Tool::Number {
                 format!("클릭해서 {}번 표시  ·  V로 색 전환", shot.next_number())
@@ -602,7 +626,7 @@ impl Session {
                 format!("메모   ·   {note}")
             } else {
                 format!(
-                    "{} × {} px    ·    Ctrl + Z 되돌리기    ·    Esc 취소",
+                    "{} × {} px    ·    휠 확대    ·    Ctrl + Z 되돌리기    ·    F1 사용법",
                     img.w, img.h
                 )
             }

@@ -30,8 +30,7 @@ const DIGITS: [[u8; 7]; 10] = [
     [14, 17, 17, 15, 1, 2, 12],
 ];
 
-pub fn badge(img: &mut Image, at: Point, number: usize, color: u32) {
-    let unit = ((img.w.max(img.h) + 500) / 550).clamp(2, 8);
+pub(crate) fn badge(img: &mut Image, at: Point, number: usize, color: u32, unit: i32) {
     let radius = unit * 8;
     let (cx, cy) = (at.x, at.y);
     for y in -radius..=radius {

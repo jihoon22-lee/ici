@@ -12,6 +12,7 @@ mod timings;
 mod tray;
 #[cfg(test)]
 mod ui_tests;
+mod zoom;
 
 use ici::{
     edit::Intent,
@@ -112,7 +113,7 @@ struct App {
 impl App {
     fn help(&self) {
         tell(&format!(
-            "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nTab    이번에만 복사 · 글자 · 고정으로 시작\nL 확대경    방향키 미세 이동    Space 시작과 확정\n\nEnter 이미지 복사    S PNG 저장    P 고정\nT 글자 읽기    Ctrl+1 / 2 / 3 원문 · 한 줄 · 표\nA 화살표    B 강조    R 가림    N 번호    X 자르기\nV 색    W 굵기    Z 되돌리기    Y 다시 실행\nM 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Q 같은 크기    D 대조    Space 차이 강조\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
+            "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nTab    이번에만 복사 · 글자 · 고정으로 시작\nL 확대경    방향키 미세 이동    Space 시작과 확정\n\nEnter 이미지 복사    S PNG 저장    P 고정\nT 글자 읽기    Ctrl+1 / 2 / 3 원문 · 한 줄 · 표\n휠 확대    가운데 드래그 이동    0 전체 보기\nA 화살표    B 강조    R 가림    N 번호    X 자르기\nV 색    W 굵기    Z 되돌리기    Y 다시 실행\nM 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Q 같은 크기    D 대조    Space 차이 강조\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
             env!("CARGO_PKG_VERSION"),
             self.tray.shortcut()
         ));
@@ -192,6 +193,26 @@ impl App {
             {
                 self.key(wp as u16)?
             }
+            WM_MOUSEWHEEL if self.s.page == Page::Edit => {
+                let r = self.s.screen;
+                let local = Point::new(p.x - r.x, p.y - r.y);
+                if self.s.view.contains(local) {
+                    self.s.cursor = local;
+                    self.s.magnify((wp >> 16) as i16 as i32, local);
+                    self.swatch = None;
+                }
+            }
+            WM_MBUTTONDOWN if self.s.begin_pan(p) => unsafe {
+                SetCapture(self.hwnd);
+            },
+            WM_MBUTTONUP if self.s.zoom.pan.is_some() => {
+                self.s.pan_to(p);
+                self.s.zoom.pan = None;
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP if self.s.zoom.pan.is_some() => return Ok(true),
             WM_LBUTTONDOWN => {
                 self.s.cursor = p;
                 self.pressed = self.s.hit(p);
@@ -222,6 +243,7 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 let prev = self.s.cursor;
+                self.s.pan_to(p);
                 self.s.cursor = p;
                 if self.s.down.is_some() {
                     self.s.move_split()
@@ -230,7 +252,7 @@ impl App {
                     && matches!(self.s.page, Page::Select | Page::Edit)
                     && let Some(img) = self.s.input.as_ref().or(self.s.preview.as_deref())
                 {
-                    self.swatch = img.pixel(self.s.view.map(p, img.w, img.h));
+                    self.swatch = img.pixel(self.s.zoom.map(self.s.view, img.bounds(), p));
                 }
                 let hint_area = |at: Point| {
                     self.s.page == Page::Select
@@ -239,6 +261,7 @@ impl App {
                         && at.y < self.s.px(62)
                 };
                 if self.s.down.is_none()
+                    && self.s.zoom.pan.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
                     && !(self.s.page == Page::Select && (self.s.lens || self.s.match_size))
                     && hint_area(prev) == hint_area(p)
@@ -247,6 +270,7 @@ impl App {
                 }
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
+                self.s.zoom.pan = None;
                 self.s.down = None;
                 self.pressed = None;
             }
@@ -259,7 +283,9 @@ impl App {
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
-                        if cross {
+                        if self.s.zoom.pan.is_some() {
+                            IDC_SIZEALL
+                        } else if cross {
                             IDC_CROSS
                         } else if slide {
                             IDC_SIZEWE
@@ -346,7 +372,22 @@ impl App {
         if self.s.page == Page::Select {
             return self.select_key(key);
         }
-        if self.s.down.is_some() && key != VK_ESCAPE {
+        if (self.s.down.is_some() || self.s.zoom.pan.is_some()) && key != VK_ESCAPE {
+            return Ok(());
+        }
+        if self.s.page == Page::Edit
+            && matches!(
+                key,
+                VK_OEM_PLUS | VK_OEM_MINUS | VK_ADD | VK_SUBTRACT | 0x30 | VK_NUMPAD0
+            )
+        {
+            let delta = match key {
+                VK_ADD | VK_OEM_PLUS => 1,
+                VK_SUBTRACT | VK_OEM_MINUS => -1,
+                _ => 0,
+            };
+            self.s.magnify(delta, self.s.cursor);
+            self.swatch = None;
             return Ok(());
         }
         if let Some(view) = &mut self.s.inspect {
@@ -411,7 +452,15 @@ impl App {
             0x46 => Action::Reference,
             0x44 => Action::Inspect,
             0x4d => Action::Note,
-            0x43 => Action::Color,
+            0x43 => {
+                if let Some(img) = self.s.preview.as_deref()
+                    && self.s.view.contains(self.s.cursor)
+                {
+                    self.swatch =
+                        img.pixel(self.s.zoom.map(self.s.view, img.bounds(), self.s.cursor));
+                }
+                Action::Color
+            }
             0x31..=0x35 => Action::Preset(Intent::ALL[key as usize - 0x31].0),
             _ => return Ok(()),
         };

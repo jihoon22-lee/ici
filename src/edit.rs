@@ -21,12 +21,23 @@ impl Mark {
         self.styled(img, Ink::default(), 1)
     }
     pub fn styled(self, img: &mut Image, ink: Ink, number: usize) {
+        self.at_scale(img, ink, number, img.w.max(img.h), 1.)
+    }
+    /// Scale ink from the source, even when viewing a zoomed-in crop.
+    pub fn at_scale(self, img: &mut Image, ink: Ink, number: usize, source_edge: i32, scale: f64) {
         let r = Area::span(self.a, self.b);
-        let stroke = ((img.w.max(img.h) + 180) / 220).clamp(3, 14) * ink.weight.clamp(1, 3);
+        let scaled = |n: i32| ((n as f64 * scale).round() as i32).clamp(1, 1024);
+        let stroke = scaled(((source_edge + 180) / 220).clamp(3, 14) * ink.weight.clamp(1, 3));
 
         match self.tool {
             Tool::Mask => img.fill(r, 0x151925),
-            Tool::Number => badge(img, self.a, number, ink.color),
+            Tool::Number => badge(
+                img,
+                self.a,
+                number,
+                ink.color,
+                scaled(((source_edge + 500) / 550).clamp(2, 8)),
+            ),
             Tool::Highlight | Tool::Trim => {
                 for part in [
                     Area::new(r.x, r.y, r.w, stroke),
@@ -48,7 +59,7 @@ impl Mark {
                         self.b.y - ((dy - side * dx) * factor) as i32,
                     )
                 };
-                for (size, c) in [(stroke + 3, 0xffffff), (stroke, ink.color)] {
+                for (size, c) in [(stroke + scaled(3), 0xffffff), (stroke, ink.color)] {
                     for p in [self.a, head(0.62), head(-0.62)] {
                         line(img, p, self.b, size, c)
                     }
@@ -62,16 +73,22 @@ fn line(img: &mut Image, a: Point, b: Point, size: i32, color: u32) {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let n = dx.abs().max(dy.abs()).max(1);
-    for i in 0..=n {
-        img.fill(
-            Area::new(
-                a.x + dx * i / n - size / 2,
-                a.y + dy * i / n - size / 2,
-                size,
-                size,
-            ),
-            color,
-        )
+    let (x0, y0) = (a.x - size / 2, a.y - size / 2);
+    img.fill(Area::new(x0, y0, size, size), color);
+    let (mut last_x, mut last_y) = (x0, y0);
+    // Each step moves at most one pixel on each axis. Paint only the
+    // uncovered edges of the square brush, especially at high zoom.
+    for i in 1..=n {
+        let (x, y) = (x0 + dx * i / n, y0 + dy * i / n);
+        if x != last_x {
+            let edge = if x > last_x { x + size - 1 } else { x };
+            img.fill(Area::new(edge, y, 1, size), color);
+        }
+        if y != last_y {
+            let edge = if y > last_y { y + size - 1 } else { y };
+            img.fill(Area::new(x, edge, size, 1), color);
+        }
+        (last_x, last_y) = (x, y);
     }
 }
 
@@ -244,6 +261,36 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn brush_edges_match_full_stamps_in_all_directions() {
+        for dx in [-23, -7, 0, 7, 23] {
+            for dy in [-23, -7, 0, 7, 23] {
+                for width in [1, 3, 8, 28] {
+                    let mut expected = Image::new(39, 39, 0).unwrap();
+                    let mut actual = expected.clone();
+                    let a = Point::new(19, 19);
+                    let b = Point::new(19 + dx, 19 + dy);
+                    let n = dx.abs().max(dy.abs()).max(1);
+                    for i in 0..=n {
+                        expected.fill(
+                            Area::new(
+                                a.x + dx * i / n - width / 2,
+                                a.y + dy * i / n - width / 2,
+                                width,
+                                width,
+                            ),
+                            0xabcdef,
+                        );
+                    }
+                    line(&mut actual, a, b, width, 0xabcdef);
+                    assert!(
+                        actual.pixels == expected.pixels,
+                        "offset {dx}/{dy}, width {width}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn mask_is_flattened_before_encoding() {
         let mut shot = Shot::new(Image::new(50, 20, 0x00aa00).unwrap());

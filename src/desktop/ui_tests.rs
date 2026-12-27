@@ -62,6 +62,16 @@ fn isolated_editor_messages() {
         assert_eq!(page(), Page::Edit);
         message(hwnd, WM_KEYDOWN, VK_RETURN as usize, 1 << 30);
         assert_eq!(page(), Page::Edit);
+        key(VK_ADD);
+        with_app(|app| assert_eq!(app.s.zoom.level, 1));
+        let view = with_app(|app| app.s.view);
+        let centre = Point::new(view.x + view.w / 2, view.y + view.h / 2);
+        message(hwnd, WM_MBUTTONDOWN, 0, point(centre));
+        message(hwnd, WM_MOUSEMOVE, 0, point(Point::new(view.x, view.y)));
+        message(hwnd, WM_MBUTTONUP, 0, point(Point::new(view.x, view.y)));
+        UpdateWindow(hwnd);
+        key(0x30);
+        with_app(|app| assert_eq!(app.s.zoom.level, 0));
         key(b'R' as u16);
         let v = with_app(|a| a.s.view);
         let a = Point::new(v.x + v.w / 4, v.y + v.h / 4);

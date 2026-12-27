@@ -285,7 +285,7 @@ impl App {
         self.display()
     }
     pub(super) fn escape(&mut self) -> Result<(), String> {
-        if self.s.down.take().is_some() {
+        if self.s.down.take().is_some() || self.s.zoom.pan.take().is_some() {
             unsafe {
                 ReleaseCapture();
             }

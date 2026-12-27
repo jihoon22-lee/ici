@@ -94,6 +94,7 @@ pub struct Session {
     pub language: &'static str,
     pub quick: Quick,
     pub lens: bool,
+    pub zoom: super::zoom::Zoom,
     pub match_size: bool,
     pub inspect: Option<Inspect>,
     pub shade: OnceCell<super::draw::Surface>,
@@ -123,6 +124,7 @@ impl Default for Session {
             language: "",
             quick: Quick::Edit,
             lens: false,
+            zoom: Default::default(),
             match_size: false,
             inspect: None,
             shade: OnceCell::new(),
@@ -155,6 +157,7 @@ impl Session {
         self.shade.take();
         self.quick = Quick::Edit;
         self.lens = false;
+        self.zoom = Default::default();
         self.match_size = false;
         self.inspect = None;
         self.cursor = Point::new(screen.w / 2, screen.h / 2);
@@ -257,7 +260,7 @@ impl Session {
     }
     pub fn drag_mark(&self) -> Option<Mark> {
         let (w, h) = self.shots.last()?.size();
-        let map = |p| self.view.map(p, w, h);
+        let map = |p| self.zoom.map(self.view, Area::new(0, 0, w, h), p);
         Some(Mark {
             tool: self.tool,
             a: map(self.down?),
@@ -297,6 +300,13 @@ impl Session {
         }
         self.shade.take();
         self.input = None;
+        if page == Page::Edit {
+            if let Some(pic) = &preview {
+                self.zoom.reset_if_changed(pic.bounds());
+            }
+        } else {
+            self.zoom = Default::default();
+        }
         self.preview = preview;
         self.down = None;
         self.page = page;
