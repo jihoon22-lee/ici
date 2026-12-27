@@ -49,6 +49,8 @@ pub fn check(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(path.join("stage.txt"), "render")?;
     let src = sample()?;
     frames(path, &src)?;
+    fs::write(path.join("stage.txt"), "repeat editing")?;
+    repeat_edits(path)?;
     let mut shot = Shot::new(src.crop(Area::new(60, 42, 720, 376)).ok_or("crop")?);
     let a = shot.render(None);
     shot.add(Mark {
@@ -189,6 +191,63 @@ fn frames(path: &Path, src: &Image) -> Result<(), Box<dyn std::error::Error>> {
             fs::write(path.join("difference.png"), dest.image()?.png()?)?;
             fs::write(path.join("delta.png"), s.output()?.png()?)?;
         }
+    }
+    Ok(())
+}
+
+/// Check resource lifetime in the single-threaded self-test, not in parallel
+/// unit tests where a change in process-wide GDI usage would be ambiguous.
+fn repeat_edits(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use super::session::{Page, Session};
+    use windows_sys::Win32::{
+        Graphics::Gdi::GdiFlush,
+        System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources},
+    };
+    let count = || unsafe {
+        GdiFlush();
+        GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS)
+    };
+    let cycle = || -> Result<(), String> {
+        let mut s = Session::default();
+        let buf = Surface::new(800, 520).ok_or("GDI")?;
+        s.begin(
+            Image::new(480, 300, 0xffddcc)?,
+            Area::new(0, 0, 800, 520),
+            96,
+        );
+        s.down = Some(Point::new(160, 120));
+        s.cursor = Point::new(640, 400);
+        s.paint(&buf);
+        s.finish_drag()?;
+        if s.input.is_some() || s.shade.get().is_some() {
+            return Err("frame retention".into());
+        }
+        s.tool = Tool::Mask;
+        s.down = Some(Point::new(s.view.x, s.view.y));
+        s.cursor = Point::new(s.view.right(), s.view.bottom());
+        s.finish_drag()?;
+        s.shots[0].undo();
+        s.shots[0].redo();
+        s.show(Page::Edit)?;
+        if s.output()?.pixels.iter().any(|p| *p != 0xff151925) {
+            return Err("mask history".into());
+        }
+        s.paint(&buf);
+        s.show(Page::Hidden)?;
+        Ok(())
+    };
+    cycle()?;
+    let before = count();
+    for _ in 0..100 {
+        cycle()?;
+    }
+    let after = count();
+    fs::write(
+        path.join("resources.txt"),
+        format!("cycles=100\ngdi_before={before}\ngdi_after={after}\n"),
+    )?;
+    if after > before + 4 {
+        return Err("GDI handles retained after 100 edit cycles".into());
     }
     Ok(())
 }

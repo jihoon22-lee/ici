@@ -7,6 +7,8 @@ mod pin;
 mod session;
 mod smoke;
 mod task;
+#[cfg(test)]
+mod timings;
 mod tray;
 #[cfg(test)]
 mod ui_tests;
