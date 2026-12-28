@@ -96,6 +96,7 @@ struct App {
     pins: Vec<pin::Pin>,
     entry: HWND,
     entry_font: HFONT,
+    entry_bg_brush: HBRUSH,
     tray: tray::Tray,
     config: ici::config::Config,
     s: Session,
@@ -105,6 +106,7 @@ struct App {
     frame: Option<task::Task<(Image, Monitor)>>,
     text: Option<task::Task<ici::ocr::Reading>>,
     delay: Option<Instant>,
+    toast_until: Option<Instant>,
     timer_active: bool,
     practice: bool,
     back: Page,
@@ -126,7 +128,21 @@ impl App {
             let _ = self.config.save_default();
         }
     }
-    fn help(&self) {
+    pub(super) fn set_help(&mut self, open: bool) {
+        self.s.show_help = open;
+        if self.s.is_input() {
+            unsafe {
+                ShowWindow(self.entry, if open { SW_HIDE } else { SW_SHOW });
+                SetFocus(if open { self.hwnd } else { self.entry });
+            }
+        }
+        invalidate(self.hwnd);
+    }
+    fn help(&mut self) {
+        if self.s.page != Page::Hidden && self.s.page != Page::Select {
+            self.set_help(!self.s.show_help);
+            return;
+        }
         tell(&format!(
             "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nTab    이번에만 복사 · 글자 · 고정으로 시작\nL 확대경    방향키 미세 이동    Space 시작과 확정\n\nEnter 이미지 복사    S PNG 저장    P 고정\nT 글자 읽기    Ctrl+1 / 2 / 3 원문 · 한 줄 · 표\n휠 확대    가운데 드래그 이동    0 전체 보기\nA 화살표    B 강조    R 가림    N 번호    X 자르기\nV 색    W 굵기    Z 되돌리기    Y 다시 실행\nM 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Q 같은 크기    D 대조    Space 차이 강조\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
             env!("CARGO_PKG_VERSION"),
@@ -216,16 +232,17 @@ impl App {
             {
                 self.key(wp as u16)?
             }
-            WM_MOUSEWHEEL if self.s.page == Page::Edit => {
+            WM_MOUSEWHEEL if self.s.page == Page::Edit && !self.s.show_help => {
                 let r = self.s.screen;
                 let local = Point::new(p.x - r.x, p.y - r.y);
                 if self.s.view.contains(local) {
                     self.s.cursor = local;
                     self.s.magnify((wp >> 16) as i16 as i32, local);
                     self.swatch = None;
+                    self.s.swatch = None;
                 }
             }
-            WM_MBUTTONDOWN if self.s.begin_pan(p) => unsafe {
+            WM_MBUTTONDOWN if !self.s.show_help && self.s.begin_pan(p) => unsafe {
                 SetCapture(self.hwnd);
             },
             WM_MBUTTONUP if self.s.zoom.pan.is_some() => {
@@ -238,6 +255,10 @@ impl App {
             WM_LBUTTONDOWN | WM_LBUTTONUP if self.s.zoom.pan.is_some() => return Ok(true),
             WM_LBUTTONDOWN => {
                 self.s.cursor = p;
+                if self.s.show_help {
+                    self.set_help(false);
+                    return Ok(true);
+                }
                 self.pressed = self.s.hit(p);
                 if self.pressed.is_none()
                     && (matches!(self.s.page, Page::Select | Page::Edit)
@@ -265,7 +286,11 @@ impl App {
                 }
             }
             WM_MOUSEMOVE => {
+                if self.s.show_help {
+                    return Ok(true);
+                }
                 let prev = self.s.cursor;
+                let prev_swatch = self.swatch;
                 self.s.pan_to(p);
                 self.s.cursor = p;
                 if self.s.down.is_some() {
@@ -276,7 +301,10 @@ impl App {
                     && let Some(img) = self.s.input.as_ref().or(self.s.preview.as_deref())
                 {
                     self.swatch = img.pixel(self.s.zoom.map(self.s.view, img.bounds(), p));
+                } else if self.s.page == Page::Edit {
+                    self.swatch = None;
                 }
+                self.s.swatch = self.swatch;
                 let hint_area = |at: Point| {
                     self.s.page == Page::Select
                         && (at.x - self.s.screen.w / 2).abs() <= self.s.px(310)
@@ -286,6 +314,7 @@ impl App {
                 if self.s.down.is_none()
                     && self.s.zoom.pan.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
+                    && !(self.s.page == Page::Edit && prev_swatch != self.swatch)
                     && !(self.s.page == Page::Select && (self.s.lens || self.s.match_size))
                     && hint_area(prev) == hint_area(p)
                 {
@@ -392,6 +421,12 @@ impl App {
             self.help();
             return Ok(());
         }
+        if self.s.show_help {
+            if key == VK_ESCAPE {
+                self.set_help(false);
+            }
+            return Ok(());
+        }
         if self.s.page == Page::Select {
             return self.select_key(key);
         }
@@ -481,6 +516,7 @@ impl App {
                 {
                     self.swatch =
                         img.pixel(self.s.zoom.map(self.s.view, img.bounds(), self.s.cursor));
+                    self.s.swatch = self.swatch;
                 }
                 Action::Color
             }
@@ -500,6 +536,21 @@ thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     if msg == WM_ERASEBKGND {
         return 1;
+    }
+    if msg == WM_CTLCOLOREDIT {
+        let brush = APP.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|state| state.as_ref().map(|a| a.entry_bg_brush))
+        });
+        if let Some(brush) = brush.filter(|b| !b.is_null()) {
+            unsafe {
+                let hdc = wp as HDC;
+                SetTextColor(hdc, draw::colorref(draw::PAPER));
+                SetBkColor(hdc, draw::colorref(draw::ENTRY_BG));
+            }
+            return brush as isize;
+        }
     }
     if msg == WM_PAINT {
         let mut paint = PAINTSTRUCT::default();
@@ -539,7 +590,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         Ok(false) if msg == WM_CLOSE => 0,
         Ok(false) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         Err(e) => {
-            tell(&e);
+            let shown_in_overlay = !cfg!(test)
+                && APP.with(|slot| {
+                    if let Ok(mut state) = slot.try_borrow_mut()
+                        && let Some(app) = state.as_mut()
+                        && app.s.page != Page::Hidden
+                    {
+                        app.show_toast(e.clone(), true);
+                        return true;
+                    }
+                    false
+                });
+            if !shown_in_overlay {
+                tell(&e);
+            }
             invalidate(hwnd);
             0
         }
@@ -599,7 +663,7 @@ fn create_app() -> Result<App, String> {
         };
         let hwnd = window("ici. Just point.");
         let entry = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             wide("EDIT").as_ptr(),
             null(),
             WS_CHILD
@@ -617,6 +681,7 @@ fn create_app() -> Result<App, String> {
         if hwnd.is_null() || entry.is_null() {
             return Err("창 생성 오류".into());
         }
+        let entry_bg_brush = CreateSolidBrush(draw::colorref(draw::ENTRY_BG));
         let config = if cfg!(test) {
             ici::config::Config::default()
         } else {
@@ -638,6 +703,7 @@ fn create_app() -> Result<App, String> {
             pins: vec![],
             entry,
             entry_font: null_mut(),
+            entry_bg_brush,
             tray,
             config,
             s: Session::default(),
@@ -646,6 +712,7 @@ fn create_app() -> Result<App, String> {
             frame: None,
             text: None,
             delay: None,
+            toast_until: None,
             timer_active: false,
             practice: false,
             back: Page::Edit,
@@ -663,6 +730,9 @@ fn destroy_app(app: App) {
         DestroyWindow(app.entry);
         if !app.entry_font.is_null() {
             DeleteObject(app.entry_font);
+        }
+        if !app.entry_bg_brush.is_null() {
+            DeleteObject(app.entry_bg_brush);
         }
         drop(app);
         DestroyWindow(hwnd);
@@ -703,6 +773,7 @@ fn launch(demo: bool) -> Result<(), String> {
                     continue;
                 }
                 if m.wParam == VK_ESCAPE as usize
+                    || m.wParam == VK_F1 as usize
                     || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x33)
                 {
                     SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);

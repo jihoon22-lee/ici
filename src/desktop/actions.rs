@@ -6,7 +6,15 @@ impl App {
         self.frame.is_some() || self.delay.is_some()
     }
     fn needs_timer(&self) -> bool {
-        self.delay.is_some() || self.frame.is_some() || self.text.is_some()
+        self.delay.is_some()
+            || self.frame.is_some()
+            || self.text.is_some()
+            || self.toast_until.is_some()
+    }
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.s.toast = Some((msg.into(), is_error));
+        self.toast_until = Some(Instant::now() + Duration::from_millis(2600));
+        let _ = self.sync_timer();
     }
     pub(super) fn sync_timer(&mut self) -> Result<(), String> {
         let want = self.needs_timer();
@@ -83,6 +91,14 @@ impl App {
         Ok(())
     }
     pub(super) fn poll(&mut self) -> Result<(), String> {
+        if let Some(until) = self.toast_until
+            && Instant::now() >= until
+        {
+            self.toast_until = None;
+            self.s.toast = None;
+            let _ = self.sync_timer();
+            invalidate(self.hwnd);
+        }
         if let Some(at) = self.delay {
             let Some(late) = Instant::now().checked_duration_since(at) else {
                 return Ok(());
@@ -287,6 +303,7 @@ impl App {
     }
     pub(super) fn finish(&mut self) {
         self.stop_capture();
+        self.toast_until = None;
         self.practice = false;
         self.hidden();
         self.s = Session::default();
@@ -308,6 +325,10 @@ impl App {
         self.display()
     }
     pub(super) fn escape(&mut self) -> Result<(), String> {
+        if self.s.show_help {
+            self.set_help(false);
+            return Ok(());
+        }
         if self.s.down.take().is_some() || self.s.zoom.pan.take().is_some() {
             unsafe {
                 ReleaseCapture();
@@ -332,6 +353,17 @@ impl App {
         use Action::*;
         match action {
             Close | Back => self.escape()?,
+            Help => self.help(),
+            ZoomCycle => {
+                let next = if self.s.zoom.level >= 3 { 0 } else { 1 };
+                let center = Point::new(
+                    self.s.view.x + self.s.view.w / 2,
+                    self.s.view.y + self.s.view.h / 2,
+                );
+                self.s.magnify(next, center);
+                self.swatch = None;
+                self.s.swatch = None;
+            }
             Inspect => self.s.show(Page::Inspect)?,
             Split => self.s.inspect_mode(false, false),
             Highlight => self.s.inspect_mode(true, false),
@@ -349,15 +381,15 @@ impl App {
                 self.s.ink.color = colors[(idx + 1) % colors.len()];
                 self.config.ink_color = Some(self.s.ink.color);
                 self.save_config();
-                self.s.hint = "다음 화살표 · 강조 · 번호에 적용됩니다.".into()
+                self.show_toast("다음 화살표 · 강조 · 번호에 색상이 적용됩니다.", false);
             }
             Weight => {
                 self.s.ink.weight = self.s.ink.weight % 3 + 1;
                 self.config.ink_weight = Some(self.s.ink.weight);
                 self.save_config();
-                self.s.hint = format!(
-                    "선 굵기 {}단계  ·  다음 화살표와 강조에 적용됩니다.",
-                    self.s.ink.weight
+                self.show_toast(
+                    format!("선 굵기 {}단계로 변경했습니다.", self.s.ink.weight),
+                    false,
                 );
             }
             Undo | Redo => {

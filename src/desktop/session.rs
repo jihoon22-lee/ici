@@ -1,9 +1,10 @@
 use super::draw::{card, thumbnail};
 use super::inspect::Inspect;
-use ici::marks::Ink;
 use ici::{
+    canvas::Icon,
     edit::{Intent, Mark, Shot, Tool},
     image::{Area, Image, Point},
+    marks::Ink,
 };
 use std::{
     cell::{OnceCell, RefCell},
@@ -44,6 +45,8 @@ pub enum Action {
     Highlight,
     Tolerance,
     Text,
+    ZoomCycle,
+    Help,
     Close,
 }
 
@@ -51,6 +54,8 @@ pub enum Action {
 pub struct Button {
     pub area: Area,
     pub label: &'static str,
+    pub shortcut: &'static str,
+    pub icon: Option<Icon>,
     pub action: Action,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -110,9 +115,14 @@ pub struct Session {
     pub cursor: Point,
     pub down: Option<Point>,
     pub buttons: Vec<Button>,
+    pub docks: Vec<Area>,
     pub view: Area,
     pub hint: String,
+    pub toast: Option<(String, bool)>,
+    pub swatch: Option<u32>,
+    pub show_help: bool,
     pub entry: Area,
+    pub entry_frame: Area,
     pub scale: f64,
     pub screen: Area,
 }
@@ -141,9 +151,14 @@ impl Default for Session {
             cursor: Point::default(),
             down: None,
             buttons: vec![],
+            docks: vec![],
             view: Area::default(),
             hint: String::new(),
+            toast: None,
+            swatch: None,
+            show_help: false,
             entry: Area::default(),
+            entry_frame: Area::default(),
             scale: 1.,
             screen: Area::default(),
         }
@@ -186,6 +201,9 @@ impl Session {
         self.screen = screen;
         self.page = Page::Select;
         self.hint.clear();
+        self.toast = None;
+        self.swatch = None;
+        self.show_help = false;
         self.layout()
     }
     pub fn nudge(&mut self, dx: i32, dy: i32) {
@@ -328,6 +346,7 @@ impl Session {
         self.down = None;
         self.page = page;
         self.hint.clear();
+        self.show_help = false;
         self.layout();
         Ok(())
     }
@@ -348,7 +367,19 @@ impl Session {
             Ok(std::borrow::Cow::Borrowed(img))
         }
     }
+    pub fn is_enabled(&self, action: Action) -> bool {
+        match action {
+            Action::Undo => self.shots.last().is_some_and(|s| s.count() > 0),
+            Action::Redo => self.shots.last().is_some_and(|s| s.can_redo()),
+            Action::Format(2) => !self.ocr_drafts[2].is_empty(),
+            Action::Highlight | Action::Tolerance => self.inspect.as_ref().is_some_and(|i| i.exact),
+            _ => true,
+        }
+    }
     pub fn hit(&self, p: Point) -> Option<Action> {
+        if self.show_help {
+            return None;
+        }
         self.buttons
             .iter()
             .find(|b| b.area.contains(p))
@@ -362,6 +393,7 @@ impl Session {
         let w = self.screen.w;
         let h = self.screen.h;
         self.buttons.clear();
+        self.docks.clear();
         if self.page == Page::Hidden {
             return;
         }
@@ -375,126 +407,174 @@ impl Session {
             };
             return;
         }
-        let mut groups = vec![];
+        type Spec = (&'static str, &'static str, Option<Icon>, Action);
+        let mut groups: Vec<Vec<Spec>> = vec![];
         match self.page {
             Page::Edit => {
                 groups.push(vec![
-                    ("화살표  A", Mark(Tool::Arrow)),
-                    ("강조  B", Mark(Tool::Highlight)),
-                    ("가림  R", Mark(Tool::Mask)),
-                    ("번호  N", Mark(Tool::Number)),
-                    ("자르기  X", Mark(Tool::Trim)),
-                    ("취소  Z", Undo),
-                    ("다시  Y", Redo),
+                    ("화살표", "A", Some(Icon::Arrow), Mark(Tool::Arrow)),
+                    ("강조", "B", Some(Icon::Highlight), Mark(Tool::Highlight)),
+                    ("가림", "R", Some(Icon::Mask), Mark(Tool::Mask)),
+                    ("번호", "N", Some(Icon::Number), Mark(Tool::Number)),
+                    ("자르기", "X", Some(Icon::Trim), Mark(Tool::Trim)),
+                    ("취소", "Z", Some(Icon::Undo), Undo),
+                    ("다시", "Y", Some(Icon::Redo), Redo),
                 ]);
                 groups.push(if self.shots.len() == 2 {
-                    vec![("나란히 보기 ↵", Accept), ("참고 취소", Back)]
+                    vec![
+                        ("나란히 보기", "↵", Some(Icon::Accept), Accept),
+                        ("참고 취소", "", Some(Icon::Back), Back),
+                    ]
                 } else {
                     vec![
-                        ("복사 ↵", Copy),
-                        ("글자  T", Ocr("")),
-                        ("고정  P", Pin),
-                        ("메모  M", Note),
-                        ("참고 +  F", Reference),
-                        ("PNG  S", Save),
+                        ("복사", "↵", Some(Icon::Copy), Copy),
+                        ("글자", "T", Some(Icon::Ocr), Ocr("")),
+                        ("고정", "P", Some(Icon::Pin), Pin),
+                        ("메모", "M", Some(Icon::Note), Note),
+                        ("참고 +", "F", Some(Icon::Reference), Reference),
+                        ("PNG", "S", Some(Icon::Save), Save),
                     ]
                 })
             }
             Page::Pair => {
-                let mut intents = Intent::ALL.map(|(i, label)| (label, Preset(i))).to_vec();
-                intents.push(("대조  D", Inspect));
+                let mut intents: Vec<Spec> = Intent::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (intent, label))| {
+                        let key = ["1", "2", "3", "4", "5"][i];
+                        (label, key, None, Preset(intent))
+                    })
+                    .collect();
+                intents.push(("대조", "D", Some(Icon::Inspect), Inspect));
                 groups.push(intents);
                 groups.push(vec![
-                    ("한 장 복사 ↵", Copy),
-                    ("문장 복사", Text),
-                    ("A ↔ B", Swap),
-                    ("메모  M", Note),
-                    ("PNG  S", Save),
-                    ("B 편집", Back),
+                    ("한 장 복사", "↵", Some(Icon::Copy), Copy),
+                    ("문장 복사", "", Some(Icon::Text), Text),
+                    ("A ↔ B", "", Some(Icon::Swap), Swap),
+                    ("메모", "M", Some(Icon::Note), Note),
+                    ("PNG", "S", Some(Icon::Save), Save),
+                    ("B 편집", "", Some(Icon::Back), Back),
                 ])
             }
             Page::Inspect => {
-                let mut modes = vec![("분할 보기", Split)];
+                let mut modes: Vec<Spec> = vec![("분할 보기", "", Some(Icon::Split), Split)];
                 if self.inspect.as_ref().is_some_and(|i| i.exact) {
-                    modes.extend([("차이 강조", Highlight), ("허용차 전환", Tolerance)]);
+                    modes.extend([
+                        ("차이 강조", "Space", Some(Icon::Diff), Highlight),
+                        ("허용차", "", Some(Icon::Tolerance), Tolerance),
+                    ]);
                 }
-                modes.extend([("복사 ↵", Copy), ("PNG  S", Save), ("나란히", Back)]);
+                modes.extend([
+                    ("복사", "↵", Some(Icon::Copy), Copy),
+                    ("PNG", "S", Some(Icon::Save), Save),
+                    ("나란히", "", Some(Icon::Back), Back),
+                ]);
                 groups.push(modes)
             }
             Page::Ocr => {
                 groups.push(vec![
-                    ("원문", Format(0)),
-                    ("한 줄", Format(1)),
-                    ("표 · TSV", Format(2)),
-                    ("작은 글씨 2×", Boost),
+                    ("원문", "1", None, Format(0)),
+                    ("한 줄", "2", None, Format(1)),
+                    ("표 · TSV", "3", None, Format(2)),
+                    ("작은 글씨 2×", "", Some(Icon::Boost), Boost),
                 ]);
                 groups.push(vec![
-                    ("글자 복사", Copy),
-                    ("한국어", Ocr("ko")),
-                    ("English", Ocr("en-US")),
-                    ("돌아가기", Back),
+                    ("글자 복사", "↵", Some(Icon::Copy), Copy),
+                    ("한국어", "", None, Ocr("ko")),
+                    ("English", "", None, Ocr("en-US")),
+                    ("돌아가기", "", Some(Icon::Back), Back),
                 ])
             }
-            Page::Note => groups.push(vec![("메모 적용", Accept), ("취소", Back)]),
+            Page::Note => groups.push(vec![
+                ("메모 적용", "↵", Some(Icon::Accept), Accept),
+                ("취소", "", Some(Icon::Back), Back),
+            ]),
             _ => {}
         }
-        let gap = self.px(7);
-        let row = self.px(46);
-        let bottom = h - self.px(48) - groups.len() as i32 * row;
+        let gap = self.px(6);
+        let btn_h = self.px(38);
+        let dock_pad_x = self.px(7);
+        let dock_pad_y = self.px(5);
+        let row_pitch = btn_h + dock_pad_y * 2 + self.px(6);
+        let bottom = h - self.px(44) - groups.len() as i32 * row_pitch;
         for (j, buttons) in groups.iter().enumerate() {
             let count = buttons.len() as i32;
-            let width = ((w - self.px(40)) / count - gap).min(self.px(130));
-            for (i, &(label, action)) in buttons.iter().enumerate() {
-                let area = Area::new(
-                    (w - count * (width + gap) + gap) / 2 + (width + gap) * i as i32,
-                    bottom + row * j as i32,
-                    width,
-                    row - gap,
-                );
+            let width = ((w - self.px(52)) / count - gap).min(self.px(140));
+            let row_w = count * width + (count - 1) * gap;
+            let row_x = (w - row_w) / 2;
+            let row_y = bottom + row_pitch * j as i32 + dock_pad_y;
+            self.docks.push(Area::new(
+                (row_x - dock_pad_x).max(self.px(8)),
+                row_y - dock_pad_y,
+                (row_w + dock_pad_x * 2).min(w - self.px(16)),
+                btn_h + dock_pad_y * 2,
+            ));
+            for (i, &(label, shortcut, icon, action)) in buttons.iter().enumerate() {
+                let area = Area::new(row_x + (width + gap) * i as i32, row_y, width, btn_h);
                 self.buttons.push(Button {
                     area,
                     label,
+                    shortcut,
+                    icon,
                     action,
                 });
             }
         }
+        let top_y = self.px(15);
+        let top_h = self.px(34);
+        let top_gap = self.px(7);
+        let mut rx = w - self.px(20);
+        let mut push_top = |label: &'static str,
+                            shortcut: &'static str,
+                            icon: Option<Icon>,
+                            action: Action,
+                            bw: i32| {
+            rx -= bw;
+            self.buttons.push(Button {
+                area: Area::new(rx, top_y, bw, top_h),
+                label,
+                shortcut,
+                icon,
+                action,
+            });
+            rx -= top_gap;
+        };
+        let is_close = self.page == Page::Edit && self.shots.len() == 1;
+        push_top(
+            if is_close { "닫기" } else { "뒤로" },
+            "Esc",
+            Some(if is_close { Icon::Close } else { Icon::Back }),
+            Close,
+            self.px(92),
+        );
+        push_top("", "F1", Some(Icon::Help), Help, self.px(54));
         if self.page == Page::Edit {
-            for (i, (label, action)) in [("색  V", InkColor), ("선  W", Weight), ("추출  C", Color)]
-                .into_iter()
-                .enumerate()
-            {
-                self.buttons.push(Button {
-                    area: Area::new(
-                        w - self.px(365 - i as i32 * 85),
-                        self.px(16),
-                        self.px(78),
-                        self.px(34),
-                    ),
-                    label,
-                    action,
-                });
-            }
+            push_top("추출", "C", Some(Icon::Pipette), Color, self.px(106));
+            push_top("선", "W", None, Weight, self.px(74));
+            push_top("색", "V", None, InkColor, self.px(74));
+            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, self.px(74));
         }
-        self.buttons.push(Button {
-            area: Area::new(w - self.px(108), self.px(16), self.px(84), self.px(34)),
-            label: if self.page == Page::Edit && self.shots.len() == 1 {
-                "닫기  Esc"
-            } else {
-                "뒤로  Esc"
-            },
-            action: Close,
-        });
-        let top = self.px(75);
+        let top = self.px(68);
         let mut space = Area::new(
             self.px(28),
             top,
             w - self.px(56),
-            bottom - top - self.px(26),
+            bottom - top - self.px(20),
         );
         if self.is_input() {
-            let entry_h = (space.h / 3).clamp(self.px(84), self.px(270));
-            self.entry = Area::new(space.x, space.bottom() - entry_h, space.w, entry_h);
-            space.h -= entry_h + self.px(18);
+            let entry_h = (space.h / 3).clamp(self.px(84), self.px(250));
+            let frame = Area::new(space.x, space.bottom() - entry_h, space.w, entry_h);
+            let pad = self.px(8).max(4);
+            self.entry_frame = frame;
+            self.entry = Area::new(
+                frame.x + pad,
+                frame.y + pad,
+                (frame.w - pad * 2).max(1),
+                (frame.h - pad * 2).max(1),
+            );
+            space.h -= entry_h + self.px(16);
+        } else {
+            self.entry_frame = Area::default();
         }
         let pic = self.preview.as_ref().unwrap();
         self.view = space.fit(pic.w, pic.h, 2.);

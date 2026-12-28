@@ -1,17 +1,33 @@
 use super::wide;
-use ici::image::{Area, Image, Point};
+use ici::{
+    canvas::Canvas,
+    image::{Area, Image, Point},
+};
 use std::ptr::{copy_nonoverlapping, null_mut};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
-pub const BG: u32 = 0x191c23;
+pub const BG: u32 = 0x14171e;
+pub const DOCK: u32 = 0x1c202a;
+pub const DOCK_BORDER: u32 = 0x2f3646;
+pub const BTN: u32 = 0x252b38;
+pub const BTN_HOVER: u32 = 0x343c4e;
+pub const BTN_ACTIVE: u32 = 0x5d4ce4;
+pub const BTN_DISABLED: u32 = 0x191d26;
+pub const KEYCAP_BG: u32 = 0x151821;
+pub const KEYCAP_FG: u32 = 0x8f98ab;
+pub const ENTRY_BG: u32 = 0x1b202b;
 pub const PAPER: u32 = 0xf4f5f1;
-pub const MUTED: u32 = 0xc7ccd6;
+pub const MUTED: u32 = 0x98a1b3;
+pub const DISABLED_FG: u32 = 0x565f72;
 pub const MINT: u32 = 0x92f1bf;
-pub const INK: u32 = 0x17251e;
+pub const MINT_HOVER: u32 = 0xa9f6ce;
+pub const INK: u32 = 0x13221b;
+pub const DANGER: u32 = 0xff5d52;
 pub const CENTER: u32 = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 pub const LEFT: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+pub const RIGHT: u32 = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 
-fn color(rgb: u32) -> u32 {
+pub fn colorref(rgb: u32) -> u32 {
     rgb.swap_bytes() >> 8
 }
 
@@ -43,7 +59,7 @@ pub fn font(px: i32, bold: bool) -> HFONT {
             DEFAULT_CHARSET as _,
             0,
             0,
-            ANTIALIASED_QUALITY as _,
+            CLEARTYPE_QUALITY as _,
             0,
             wide("Malgun Gothic").as_ptr(),
         )
@@ -115,6 +131,12 @@ impl Surface {
             f(pixels, self.w, self.h);
         }
     }
+    pub fn canvas(&self, f: impl FnOnce(&mut Canvas<'_>)) {
+        self.edit_pixels(|pixels, w, h| {
+            let mut c = Canvas::new(pixels, w, h);
+            f(&mut c);
+        });
+    }
     pub fn image(&self) -> Result<Image, String> {
         let mut img = Image::new(self.w, self.h, 0)?;
         unsafe {
@@ -127,35 +149,22 @@ impl Surface {
         Ok(img)
     }
     pub fn rect(&self, a: Area, rgb: u32, r: i32) {
+        if r > 0 {
+            self.canvas(|c| c.fill_rounded_rect(a, r as f32, rgb, 255));
+            return;
+        }
         unsafe {
-            let brush = CreateSolidBrush(color(rgb));
-            if r == 0 {
-                FillRect(
-                    self.dc,
-                    &RECT {
-                        left: a.x,
-                        top: a.y,
-                        right: a.right(),
-                        bottom: a.bottom(),
-                    },
-                    brush,
-                );
-                DeleteObject(brush);
-                return;
-            }
-            let old = SelectObject(self.dc, brush);
-            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
-            RoundRect(
+            let brush = CreateSolidBrush(colorref(rgb));
+            FillRect(
                 self.dc,
-                a.x,
-                a.y,
-                a.right() + 1,
-                a.bottom() + 1,
-                r * 2,
-                r * 2,
+                &RECT {
+                    left: a.x,
+                    top: a.y,
+                    right: a.right(),
+                    bottom: a.bottom(),
+                },
+                brush,
             );
-            SelectObject(self.dc, pen);
-            SelectObject(self.dc, old);
             DeleteObject(brush);
         }
     }
@@ -181,7 +190,7 @@ impl Surface {
                 handle
             };
             let old = SelectObject(self.dc, font);
-            SetTextColor(self.dc, color(rgb));
+            SetTextColor(self.dc, colorref(rgb));
             let mut rect = RECT {
                 left: a.x,
                 top: a.y,
@@ -293,7 +302,10 @@ pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String
             LEFT,
         );
         let frame = Area::new(x, 96, col, h);
-        surface.rect(frame, 0xffffff, 12);
+        surface.canvas(|c| {
+            c.fill_rounded_rect(frame, 14.0, 0xffffff, 255);
+            c.stroke_rounded_rect(frame, 14.0, 1.5, 0xd8dcd6, 255);
+        });
         surface.blit(img, frame.fit(img.w, img.h, 2.0));
     }
     surface.text(
@@ -308,184 +320,46 @@ pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String
     surface.image()
 }
 
+const HELP_LEFT: [(&str, &str); 10] = [
+    ("Tab / 1~4", "이번에만 복사 · 글자 · 고정으로 시작"),
+    ("L", "11×11 확대경과 좌표 · HEX 표시"),
+    ("C", "포인터 위치의 HEX 색상 복사"),
+    ("방향키", "1px 미세 이동 (Shift 10px)"),
+    ("Space", "선택 시작점 지정 및 확정"),
+    ("Enter", "현재 결과 복사 (선택 전 전체 영역)"),
+    ("S", "타임스탬프 이름으로 PNG 저장"),
+    ("P", "다른 창 위에 참고 이미지 고정"),
+    ("휠 / + −", "편집 보기 2× · 4× · 8× 확대"),
+    ("0 / 가운데", "전체 보기 복귀 / 확대 상태 이동"),
+];
+
+const HELP_RIGHT: [(&str, &str); 10] = [
+    ("A / B / R", "화살표 · 강조 상자 · 불투명 가림"),
+    ("N / X", "순번 배지 (1~99) · 다시 자르기"),
+    ("V / W", "잉크 색 전환 · 선 굵기 1~3단계"),
+    ("Z / Y", "실행 취소 · 다시 실행 (최대 300회)"),
+    ("M", "하단 메모 입력 (Ctrl+Enter 적용)"),
+    ("T", "로컬 Windows OCR 글자 읽기"),
+    ("Ctrl+1/2/3", "원문 · 한 줄 · 표(TSV) 전환"),
+    ("F / Q", "참고 화면 B 추가 · A와 같은 크기"),
+    ("D / Space", "A·B 분할 대조 · RGB 차이 강조"),
+    ("Esc / F1", "이전 단계 또는 닫기 · 단축키 안내"),
+];
+
 use super::session::{Action, Page, Session};
 impl Session {
     pub fn paint(&self, s: &Surface) {
         let px = |i| self.px(i);
         s.rect(Area::new(0, 0, s.w, s.h), BG, 0);
         if self.page == Page::Select {
-            let Some(img) = &self.input else { return };
-            let region = if self.match_size {
-                self.selection().map(|r| {
-                    let to_view = |x, y| {
-                        let p = img.bounds().map(Point::new(x, y), self.view.w, self.view.h);
-                        Point::new(p.x + self.view.x, p.y + self.view.y)
-                    };
-                    Area::span(to_view(r.x, r.y), to_view(r.right(), r.bottom()))
-                })
-            } else {
-                self.down.map(|p| Area::span(p, self.cursor))
-            };
-            // Cache a single dimmed backdrop only while selecting. The active
-            // region is always drawn from the immutable original.
-            if self.shade.get().is_none()
-                && let Some(base) = Surface::new(s.w, s.h)
-            {
-                base.rect(Area::new(0, 0, s.w, s.h), BG, 0);
-                base.blit(img, self.view);
-                if let Some(shade) = Surface::new(1, 1) {
-                    shade.rect(Area::new(0, 0, 1, 1), 0x101424, 0);
-                    unsafe {
-                        GdiAlphaBlend(
-                            base.dc,
-                            0,
-                            0,
-                            s.w,
-                            s.h,
-                            shade.dc,
-                            0,
-                            0,
-                            1,
-                            1,
-                            BLENDFUNCTION {
-                                SourceConstantAlpha: 90,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                let _ = self.shade.set(base);
-            }
-            if let Some(base) = self.shade.get() {
-                base.present(s.dc);
-                if let Some(r) = region {
-                    unsafe {
-                        let save = SaveDC(s.dc);
-                        if save != 0 {
-                            IntersectClipRect(s.dc, r.x, r.y, r.right(), r.bottom());
-                            s.blit(img, self.view);
-                            RestoreDC(s.dc, save);
-                        }
-                    }
-                }
-            } else {
-                s.blit(img, self.view);
-            }
-            let mut label = if !self.hint.is_empty() {
-                self.hint.clone()
-            } else if self.shots.is_empty() {
-                format!(
-                    "{}    ·    Tab 전환    ·    L 확대    ·    C 색상    ·    Enter 전체    ·    Esc 취소",
-                    self.quick.label()
-                )
-            } else {
-                "B 참고할 곳    ·    Q로 A 크기에 맞추기    ·    L 확대    ·    Esc 돌아가기"
-                    .to_string()
-            };
-            let mut panel = Area::new((s.w - px(620)) / 2, px(18), px(620), px(44));
-            if let Some(rect) = region {
-                s.frame(rect, MINT, px(2).max(1));
-                if let Some(r) = self.selection() {
-                    label = if self.match_size {
-                        format!("{} × {} px   ·   클릭 확정   ·   Q 해제", r.w, r.h)
-                    } else {
-                        format!("{} × {} px   ·   {}", r.w, r.h, self.quick.label())
-                    };
-                    panel.w = px(if self.match_size { 320 } else { 238 }).min(s.w);
-                    panel.x = self.cursor.x.clamp(0, s.w - panel.w);
-                    panel.y = if self.match_size {
-                        if rect.y > px(66) {
-                            rect.y - px(58)
-                        } else {
-                            (rect.bottom() + px(10)).min(s.h - px(56))
-                        }
-                    } else if self.cursor.y + px(63) < s.h {
-                        self.cursor.y + px(18)
-                    } else {
-                        self.cursor.y - px(57)
-                    };
-                }
-            } else if panel.contains(self.cursor) {
-                panel.y = s.h - px(65);
-            }
-            if self.lens && self.view.contains(self.cursor) {
-                let cell = px(10).max(3);
-                let side = cell * 11;
-                let gap = px(10);
-                let width = side + gap * 2;
-                let height = width + px(31);
-                let x = if self.cursor.x + width + px(28) < s.w {
-                    self.cursor.x + px(28)
-                } else {
-                    (self.cursor.x - width - px(28)).max(0)
-                };
-                let y = (self.cursor.y - height / 2).clamp(0, (s.h - height).max(0));
-                if panel.clip(Area::new(x, y, width, height)).is_some() {
-                    if x >= panel.w + gap {
-                        panel.x = x - panel.w - gap;
-                    } else if x + width + gap + panel.w <= s.w {
-                        panel.x = x + width + gap;
-                    } else if y >= panel.h + gap {
-                        panel.y = y - panel.h - gap;
-                    } else {
-                        panel.y = (y + height + gap).min(s.h - panel.h);
-                    }
-                }
-                let p = self.view.map(self.cursor, img.w, img.h);
-                s.rect(Area::new(x, y, width, height), BG, px(10));
-                let focus = Area::new(x + gap + 5 * cell, y + gap + 5 * cell, cell, cell);
-                s.edit_pixels(|pixels, sw, sh| {
-                    let bounds = Area::new(0, 0, sw, sh);
-                    let mut fill = |r: Area, rgb: u32| {
-                        if let Some(r) = bounds.clip(r) {
-                            let val = 0xff000000 | (rgb & 0xffffff);
-                            for yy in r.y..r.bottom() {
-                                let at = (yy * sw + r.x) as usize;
-                                pixels[at..at + r.w as usize].fill(val);
-                            }
-                        }
-                    };
-                    for row in 0..11 {
-                        for col in 0..11 {
-                            let sample = ici::image::Point::new(p.x + col - 5, p.y + row - 5);
-                            if let Some(color) = img.pixel(sample) {
-                                fill(
-                                    Area::new(
-                                        x + gap + col * cell,
-                                        y + gap + row * cell,
-                                        cell,
-                                        cell,
-                                    ),
-                                    color,
-                                );
-                            }
-                        }
-                    }
-                    let mut border = |a: Area, c: u32, t: i32| {
-                        fill(Area::new(a.x - t, a.y - t, a.w + 2 * t, t), c);
-                        fill(Area::new(a.x - t, a.bottom(), a.w + 2 * t, t), c);
-                        fill(Area::new(a.x - t, a.y, t, a.h), c);
-                        fill(Area::new(a.right(), a.y, t, a.h), c);
-                    };
-                    border(focus, 0xffffff, 3);
-                    border(focus, 0, 1);
-                });
-                if let Some(rgb) = img.pixel(p) {
-                    s.text(
-                        Area::new(x, y + side + gap, width, px(33)),
-                        &format!("#{rgb:06X}"),
-                        px(16),
-                        true,
-                        MINT,
-                        CENTER,
-                    );
-                }
-            }
-            s.rect(panel, INK, px(13));
-            s.text(panel, &label, px(15), true, MINT, CENTER);
+            self.paint_select(s);
             return;
         }
         let Some(img) = &self.preview else { return };
+        // Subtle elevation shadow under the working canvas before blitting.
+        s.canvas(|c| {
+            c.soft_shadow(self.view, px(4) as f32, px(16).max(6), px(5), 95);
+        });
         // Never allocate a full source-sized copy while the pointer moves.
         let source = self.zoom.source(img.bounds());
         if self.scaled.get().is_none() {
@@ -538,7 +412,7 @@ impl Session {
                 CENTER,
             );
         }
-        if let Some(state) = &self.inspect
+        let inspect_knob = if let Some(state) = &self.inspect
             && !state.highlights
         {
             let v = self.view;
@@ -556,90 +430,299 @@ impl Session {
                     RestoreDC(s.dc, saved);
                 }
             }
-            s.rect(Area::new(x - px(2), v.y, px(4), v.h), INK, 0);
-            s.rect(Area::new(x - px(1), v.y, px(2), v.h), MINT, 0);
-            let knob = Area::new(x - px(21), v.y + v.h / 2 - px(15), px(42), px(30));
-            s.rect(knob, MINT, px(15));
-            s.text(knob, "↔", px(19), true, INK, CENTER);
+            Some((
+                x,
+                Area::new(x - px(22), v.y + v.h / 2 - px(15), px(44), px(30)),
+            ))
+        } else {
+            None
+        };
+
+        let toast_box = self.toast.as_ref().map(|(msg, _)| {
+            let tw = ((msg.chars().count() as i32 * px(12) + px(52)).clamp(px(200), s.w - px(80)))
+                .min(px(560));
+            Area::new((s.w - tw) / 2, px(64), tw, px(36))
+        });
+        let help_card = self.show_help.then(|| {
+            let cw = px(720).min(s.w - px(40));
+            let ch = px(444).min(s.h - px(40));
+            Area::new((s.w - cw) / 2, (s.h - ch) / 2, cw, ch)
+        });
+
+        // Batched single-flush anti-aliased UI chrome pass.
+        s.canvas(|c| {
+            // Crisp hairline around the captured image so dark screenshots stand out from BG.
+            let frame = Area::new(
+                self.view.x - 1,
+                self.view.y - 1,
+                self.view.w + 2,
+                self.view.h + 2,
+            );
+            c.stroke_rounded_rect(frame, 2.0, 1.0, DOCK_BORDER, 220);
+
+            if let Some((x, knob)) = inspect_knob {
+                let v = self.view;
+                c.fill_rect(Area::new(x - px(2), v.y, px(4), v.h), INK, 220);
+                c.fill_rect(Area::new(x - px(1), v.y, px(2), v.h), MINT, 255);
+                c.soft_shadow(knob, px(15) as f32, px(8).max(4), px(2), 110);
+                c.fill_rounded_rect(knob, px(15) as f32, MINT, 255);
+                c.stroke_rounded_rect(knob, px(15) as f32, 1.0, 0xffffff, 90);
+            }
+
+            if self.is_input() && self.entry_frame.w > 0 {
+                let rad = px(12) as f32;
+                c.soft_shadow(self.entry_frame, rad, px(12).max(4), px(3), 85);
+                c.fill_rounded_rect(self.entry_frame, rad, ENTRY_BG, 255);
+                c.stroke_rounded_rect(self.entry_frame, rad, 1.5, MINT, 180);
+            }
+
+            // Floating docks behind bottom button rows.
+            for &dock in &self.docks {
+                let rad = px(14) as f32;
+                c.soft_shadow(dock, rad, px(12).max(5), px(4), 100);
+                c.fill_rounded_rect(dock, rad, DOCK, 255);
+                c.stroke_rounded_rect(dock, rad, 1.0, DOCK_BORDER, 255);
+            }
+
+            // Buttons with icons, swatches, weight preview, and keycaps.
+            for b in &self.buttons {
+                let enabled = self.is_enabled(b.action);
+                let on = self.is_active(b.action);
+                let primary = matches!(b.action, Action::Copy | Action::Accept);
+                let hovered = enabled && !self.show_help && b.area.contains(self.cursor);
+                let (bg, border, fg) = if !enabled {
+                    (BTN_DISABLED, DOCK_BORDER, DISABLED_FG)
+                } else if primary {
+                    (if hovered { MINT_HOVER } else { MINT }, MINT, INK)
+                } else if on {
+                    (BTN_ACTIVE, 0x8072f0, 0xffffff)
+                } else if hovered {
+                    (BTN_HOVER, 0x4b566e, 0xffffff)
+                } else {
+                    (BTN, DOCK_BORDER, PAPER)
+                };
+                let rad = px(9) as f32;
+                c.fill_rounded_rect(b.area, rad, bg, 255);
+                c.stroke_rounded_rect(b.area, rad, 1.0, border, if enabled { 220 } else { 110 });
+
+                match b.action {
+                    Action::InkColor => {
+                        let r = (px(6) as f32).max(4.0);
+                        let cx = b.area.x as f32 + px(15) as f32;
+                        let cy = b.area.y as f32 + b.area.h as f32 * 0.5;
+                        c.fill_circle(cx, cy, r + 1.5, 0xffffff, 220);
+                        c.fill_circle(cx, cy, r, self.ink.color, 255);
+                    }
+                    Action::Weight => {
+                        let ht = px(self.ink.weight * 2).max(2);
+                        let bar =
+                            Area::new(b.area.x + px(9), b.area.y + (b.area.h - ht) / 2, px(14), ht);
+                        c.fill_rounded_rect(bar, (ht as f32) * 0.5, MINT, 255);
+                    }
+                    Action::Color => {
+                        if let Some(rgb) = self.swatch {
+                            let r = (px(6) as f32).max(4.0);
+                            let cx = b.area.x as f32 + px(15) as f32;
+                            let cy = b.area.y as f32 + b.area.h as f32 * 0.5;
+                            c.fill_circle(cx, cy, r + 1.2, 0xffffff, 210);
+                            c.fill_circle(cx, cy, r, rgb, 255);
+                        } else if let Some(icon) = b.icon {
+                            let sz = px(15).max(10);
+                            let iy = b.area.y + (b.area.h - sz) / 2;
+                            c.draw_icon(icon, Area::new(b.area.x + px(9), iy, sz, sz), fg);
+                        }
+                    }
+                    _ => {
+                        if let Some(icon) = b.icon {
+                            let sz = px(15).max(10);
+                            let ix = if b.label.is_empty() {
+                                b.area.x + px(8)
+                            } else {
+                                b.area.x + px(9)
+                            };
+                            let iy = b.area.y + (b.area.h - sz) / 2;
+                            c.draw_icon(icon, Area::new(ix, iy, sz, sz), fg);
+                        }
+                    }
+                }
+
+                if !b.shortcut.is_empty() && b.area.w >= px(46) {
+                    let cap = keycap_rect(b.area, b.shortcut, self.scale);
+                    let cap_bg = if primary {
+                        0x76d6a4
+                    } else if on {
+                        0x4939c7
+                    } else {
+                        KEYCAP_BG
+                    };
+                    c.fill_rounded_rect(cap, px(5) as f32, cap_bg, 255);
+                    if !primary && !on {
+                        c.stroke_rounded_rect(cap, px(5) as f32, 1.0, DOCK_BORDER, 180);
+                    }
+                }
+            }
+
+            if let Some(tb) = toast_box
+                && let Some((_, is_err)) = &self.toast
+            {
+                let accent = if *is_err { DANGER } else { MINT };
+                let rad = px(18) as f32;
+                c.soft_shadow(tb, rad, px(12).max(4), px(4), 130);
+                c.fill_rounded_rect(tb, rad, DOCK, 255);
+                c.stroke_rounded_rect(tb, rad, 1.5, accent, 240);
+                let dot_r = (px(4) as f32).max(3.0);
+                c.fill_circle(
+                    tb.x as f32 + px(18) as f32,
+                    tb.y as f32 + tb.h as f32 * 0.5,
+                    dot_r,
+                    accent,
+                    255,
+                );
+            }
+
+            if let Some(card_r) = help_card {
+                c.fill_rect(Area::new(0, 0, s.w, s.h), 0x080a0f, 185);
+                let rad = px(16) as f32;
+                c.soft_shadow(card_r, rad, px(24).max(10), px(8), 165);
+                c.fill_rounded_rect(card_r, rad, DOCK, 255);
+                c.stroke_rounded_rect(card_r, rad, 1.5, DOCK_BORDER, 255);
+                c.fill_rect(
+                    Area::new(card_r.x + px(24), card_r.y + px(54), card_r.w - px(48), 1),
+                    DOCK_BORDER,
+                    255,
+                );
+                let col_w = (card_r.w - px(64)) / 2;
+                let row_h = ((card_r.h - px(82)) / 10).max(px(26));
+                for col in 0..2 {
+                    let gx = card_r.x + px(24) + col * (col_w + px(16));
+                    let items = if col == 0 { &HELP_LEFT } else { &HELP_RIGHT };
+                    for (i, _) in items.iter().enumerate() {
+                        let ry = card_r.y + px(68) + i as i32 * row_h;
+                        let cap = Area::new(gx, ry + px(3), px(82), row_h - px(7));
+                        c.fill_rounded_rect(cap, px(6) as f32, KEYCAP_BG, 255);
+                        c.stroke_rounded_rect(cap, px(6) as f32, 1.0, DOCK_BORDER, 200);
+                    }
+                }
+            }
+        });
+
+        // Crisp ClearType text pass.
+        if let Some((_, knob)) = inspect_knob {
+            s.text(knob, "↔", px(18), true, INK, CENTER);
         }
         s.text(
-            Area::new(px(25), px(9), px(55), px(46)),
+            Area::new(px(24), px(9), px(55), px(44)),
             "ici.",
-            px(30),
+            px(29),
             true,
             MINT,
             LEFT,
         );
         let title = match self.page {
             Page::Edit if self.shots.len() == 2 => {
-                "B    참고할 곳  /  필요하면 가린 다음 나란히 보세요."
+                "B  참고할 곳  ·  필요하면 가린 뒤 나란히 보세요"
             }
-            Page::Edit => "A    바꿀 곳  /  드래그해서 표시하세요.",
-            Page::Pair => "여기를, 이렇게.   /   전달할 한 장",
-            Page::Inspect => "A  /  B     ·     화면 대조",
-            Page::Ocr => "글자 복사   /   원본과 비교하고 아래에서 수정하세요.",
-            Page::Note => "메모   /   전달할 내용을 입력하세요.",
+            Page::Edit => "A  바꿀 곳  ·  드래그해서 표시하세요",
+            Page::Pair => "여기를, 이렇게.  ·  전달할 한 장",
+            Page::Inspect => "A / B  ·  화면 대조",
+            Page::Ocr => "글자 복사  ·  원본과 대조하고 아래에서 고치세요",
+            Page::Note => "메모  ·  전달할 내용을 입력하세요",
             _ => "",
         };
-        s.text(
-            Area::new(
-                px(85),
-                px(12),
-                s.w - px(if self.page == Page::Edit { 465 } else { 215 }),
-                px(44),
-            ),
-            title,
-            px(16),
-            true,
-            PAPER,
-            LEFT,
-        );
+        let title_right = self
+            .buttons
+            .iter()
+            .filter(|b| b.area.y < px(60))
+            .map(|b| b.area.x)
+            .min()
+            .unwrap_or(s.w - px(20));
+        if title_right > px(120) {
+            s.text(
+                Area::new(px(82), px(12), title_right - px(94), px(40)),
+                title,
+                px(15),
+                true,
+                PAPER,
+                LEFT,
+            );
+        }
         for b in &self.buttons {
-            let on = match b.action {
-                Action::Mark(tool) => self.tool == tool,
-                Action::Format(i) => self.ocr_format == i,
-                Action::Ocr(lang) => !lang.is_empty() && self.language == lang,
-                Action::Preset(intent) => self.intent == intent,
-                Action::Split => self.inspect.as_ref().is_some_and(|v| !v.highlights),
-                Action::Highlight => self.inspect.as_ref().is_some_and(|v| v.highlights),
-                _ => false,
-            };
+            let enabled = self.is_enabled(b.action);
+            let on = self.is_active(b.action);
             let primary = matches!(b.action, Action::Copy | Action::Accept);
-            let (bg, fg) = if primary {
-                (MINT, INK)
-            } else if on {
-                (0x6551df, 0xffffff)
-            } else if b.area.contains(self.cursor) {
-                (0x495265, 0xffffff)
+            let hovered = enabled && !self.show_help && b.area.contains(self.cursor);
+            let fg = if !enabled {
+                DISABLED_FG
+            } else if primary {
+                INK
+            } else if on || hovered {
+                0xffffff
             } else {
-                (0x2b303c, PAPER)
+                PAPER
             };
-            s.rect(b.area, bg, px(10));
-            match b.action {
-                Action::InkColor | Action::Weight => {
-                    let thick = b.action == Action::Weight;
-                    let ht = if thick {
-                        px(self.ink.weight * 2)
+            let left_pad = match b.action {
+                Action::InkColor | Action::Weight => px(26),
+                Action::Color if self.swatch.is_some() => px(25),
+                _ if b.icon.is_some() => px(27),
+                _ => px(8),
+            };
+            let right_pad = if !b.shortcut.is_empty() && b.area.w >= px(46) {
+                keycap_rect(b.area, b.shortcut, self.scale).w + px(10)
+            } else {
+                px(8)
+            };
+            let dynamic_label;
+            let text_str = match b.action {
+                Action::ZoomCycle => {
+                    dynamic_label = format!("{}%", 100 << self.zoom.level);
+                    dynamic_label.as_str()
+                }
+                Action::Color => {
+                    if let Some(rgb) = self.swatch {
+                        dynamic_label = format!("#{rgb:06X}");
+                        dynamic_label.as_str()
                     } else {
-                        px(13)
-                    };
-                    s.rect(
-                        Area::new(b.area.x + px(8), b.area.y + (b.area.h - ht) / 2, px(14), ht),
-                        if thick { MINT } else { self.ink.color },
-                        ht / 2,
-                    );
-                    s.text(
-                        Area::new(b.area.x + px(21), b.area.y, b.area.w - px(21), b.area.h),
-                        b.label,
-                        px(13),
-                        true,
-                        fg,
-                        CENTER,
-                    );
+                        b.label
+                    }
                 }
-                _ => {
-                    s.text(b.area, b.label, px(14), true, fg, CENTER);
-                }
+                _ => b.label,
+            };
+            if !text_str.is_empty() {
+                let text_area = Area::new(
+                    b.area.x + left_pad,
+                    b.area.y,
+                    (b.area.w - left_pad - right_pad).max(1),
+                    b.area.h,
+                );
+                let align = if b.icon.is_some()
+                    || matches!(b.action, Action::InkColor | Action::Weight)
+                    || (b.action == Action::Color && self.swatch.is_some())
+                {
+                    LEFT
+                } else {
+                    CENTER
+                };
+                s.text(
+                    text_area,
+                    text_str,
+                    px(if b.area.y < px(60) { 13 } else { 14 }),
+                    true,
+                    fg,
+                    align,
+                );
+            }
+            if !b.shortcut.is_empty() && b.area.w >= px(46) {
+                let cap = keycap_rect(b.area, b.shortcut, self.scale);
+                let cap_fg = if !enabled {
+                    DISABLED_FG
+                } else if primary {
+                    INK
+                } else if on {
+                    0xe7e4ff
+                } else {
+                    KEYCAP_FG
+                };
+                s.text(cap, b.shortcut, px(11), true, cap_fg, CENTER);
             }
         }
         let note = if !self.hint.is_empty() {
@@ -662,7 +745,7 @@ impl Session {
                 format!("메모   ·   {note}")
             } else {
                 format!(
-                    "{} × {} px    ·    휠 확대    ·    Ctrl + Z 되돌리기    ·    F1 사용법",
+                    "{} × {} px    ·    휠 확대    ·    Ctrl + Z 되돌리기    ·    F1 단축키 안내",
                     img.w, img.h
                 )
             }
@@ -672,14 +755,319 @@ impl Session {
             "A 바꿀 곳    /    B 참고할 곳    ·    이미지에 표시된 내용만 전달합니다.".into()
         };
         s.text(
-            Area::new(px(20), s.h - px(45), s.w - px(40), px(36)),
+            Area::new(px(20), s.h - px(40), s.w - px(40), px(32)),
             &note,
-            px(14),
+            px(13),
             false,
             if self.hint.is_empty() { MUTED } else { MINT },
             CENTER,
         );
+
+        if let Some(tb) = toast_box
+            && let Some((msg, is_err)) = &self.toast
+        {
+            s.text(
+                Area::new(tb.x + px(30), tb.y, tb.w - px(42), tb.h),
+                msg,
+                px(13),
+                true,
+                if *is_err { 0xffd7d4 } else { PAPER },
+                LEFT,
+            );
+        }
+
+        if let Some(card_r) = help_card {
+            s.text(
+                Area::new(card_r.x + px(24), card_r.y + px(14), px(280), px(32)),
+                "ici.  단축키 안내",
+                px(19),
+                true,
+                MINT,
+                LEFT,
+            );
+            s.text(
+                Area::new(card_r.right() - px(240), card_r.y + px(16), px(216), px(28)),
+                concat!("v", env!("CARGO_PKG_VERSION"), "   ·   Esc / F1 닫기"),
+                px(13),
+                false,
+                MUTED,
+                RIGHT,
+            );
+            let col_w = (card_r.w - px(64)) / 2;
+            let row_h = ((card_r.h - px(82)) / 10).max(px(26));
+            for col in 0..2 {
+                let gx = card_r.x + px(24) + col * (col_w + px(16));
+                let items = if col == 0 { &HELP_LEFT } else { &HELP_RIGHT };
+                for (i, &(keys, desc)) in items.iter().enumerate() {
+                    let ry = card_r.y + px(68) + i as i32 * row_h;
+                    let cap = Area::new(gx, ry + px(3), px(82), row_h - px(7));
+                    s.text(cap, keys, px(11), true, MINT, CENTER);
+                    s.text(
+                        Area::new(gx + px(92), ry, col_w - px(94), row_h),
+                        desc,
+                        px(13),
+                        false,
+                        PAPER,
+                        LEFT,
+                    );
+                }
+            }
+        }
     }
+
+    fn is_active(&self, action: Action) -> bool {
+        match action {
+            Action::Mark(tool) => self.tool == tool,
+            Action::Format(i) => self.ocr_format == i,
+            Action::Ocr(lang) => !lang.is_empty() && self.language == lang,
+            Action::Preset(intent) => self.intent == intent,
+            Action::Split => self.inspect.as_ref().is_some_and(|v| !v.highlights),
+            Action::Highlight => self.inspect.as_ref().is_some_and(|v| v.highlights),
+            Action::ZoomCycle => self.zoom.level > 0,
+            Action::Help => self.show_help,
+            _ => false,
+        }
+    }
+
+    fn paint_select(&self, s: &Surface) {
+        let px = |i| self.px(i);
+        let Some(img) = &self.input else { return };
+        let region = if self.match_size {
+            self.selection().map(|r| {
+                let to_view = |x, y| {
+                    let p = img.bounds().map(Point::new(x, y), self.view.w, self.view.h);
+                    Point::new(p.x + self.view.x, p.y + self.view.y)
+                };
+                Area::span(to_view(r.x, r.y), to_view(r.right(), r.bottom()))
+            })
+        } else {
+            self.down.map(|p| Area::span(p, self.cursor))
+        };
+        // Cache a single dimmed backdrop only while selecting. The active
+        // region is always drawn from the immutable original.
+        if self.shade.get().is_none()
+            && let Some(base) = Surface::new(s.w, s.h)
+        {
+            base.rect(Area::new(0, 0, s.w, s.h), BG, 0);
+            base.blit(img, self.view);
+            if let Some(shade) = Surface::new(1, 1) {
+                shade.rect(Area::new(0, 0, 1, 1), 0x0b0e18, 0);
+                unsafe {
+                    GdiAlphaBlend(
+                        base.dc,
+                        0,
+                        0,
+                        s.w,
+                        s.h,
+                        shade.dc,
+                        0,
+                        0,
+                        1,
+                        1,
+                        BLENDFUNCTION {
+                            SourceConstantAlpha: 105,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            let _ = self.shade.set(base);
+        }
+        if let Some(base) = self.shade.get() {
+            base.present(s.dc);
+            if let Some(r) = region {
+                unsafe {
+                    let save = SaveDC(s.dc);
+                    if save != 0 {
+                        IntersectClipRect(s.dc, r.x, r.y, r.right(), r.bottom());
+                        s.blit(img, self.view);
+                        RestoreDC(s.dc, save);
+                    }
+                }
+            }
+        } else {
+            s.blit(img, self.view);
+        }
+        let mut label = if !self.hint.is_empty() {
+            self.hint.clone()
+        } else if self.shots.is_empty() {
+            format!(
+                "{}    ·    Tab 전환    ·    L 확대    ·    C 색상    ·    Enter 전체    ·    Esc 취소",
+                self.quick.label()
+            )
+        } else {
+            "B 참고할 곳    ·    Q로 A 크기에 맞추기    ·    L 확대    ·    Esc 돌아가기"
+                .to_string()
+        };
+        let mut panel = Area::new((s.w - px(620)) / 2, px(18), px(620), px(42));
+        if let Some(rect) = region {
+            if let Some(r) = self.selection() {
+                label = if self.match_size {
+                    format!("{} × {} px   ·   클릭 확정   ·   Q 해제", r.w, r.h)
+                } else {
+                    format!("{} × {} px   ·   {}", r.w, r.h, self.quick.label())
+                };
+                panel.w = px(if self.match_size { 320 } else { 238 }).min(s.w);
+                panel.x = self.cursor.x.clamp(0, s.w - panel.w);
+                panel.y = if self.match_size {
+                    if rect.y > px(66) {
+                        rect.y - px(56)
+                    } else {
+                        (rect.bottom() + px(10)).min(s.h - px(54))
+                    }
+                } else if self.cursor.y + px(63) < s.h {
+                    self.cursor.y + px(18)
+                } else {
+                    self.cursor.y - px(56)
+                };
+            }
+        } else if panel.contains(self.cursor) {
+            panel.y = s.h - px(64);
+        }
+        let lens_box = if self.lens && self.view.contains(self.cursor) {
+            let cell = px(10).max(3);
+            let side = cell * 11;
+            let gap = px(10);
+            let width = side + gap * 2;
+            let height = width + px(42);
+            let x = if self.cursor.x + width + px(28) < s.w {
+                self.cursor.x + px(28)
+            } else {
+                (self.cursor.x - width - px(28)).max(0)
+            };
+            let y = (self.cursor.y - height / 2).clamp(0, (s.h - height).max(0));
+            let box_r = Area::new(x, y, width, height);
+            if panel.clip(box_r).is_some() {
+                if x >= panel.w + gap {
+                    panel.x = x - panel.w - gap;
+                } else if x + width + gap + panel.w <= s.w {
+                    panel.x = x + width + gap;
+                } else if y >= panel.h + gap {
+                    panel.y = y - panel.h - gap;
+                } else {
+                    panel.y = (y + height + gap).min(s.h - panel.h);
+                }
+            }
+            Some((box_r, cell, gap, side))
+        } else {
+            None
+        };
+
+        let sample_pt = lens_box.map(|_| self.view.map(self.cursor, img.w, img.h));
+        let sample_rgb = sample_pt.and_then(|p| img.pixel(p));
+
+        s.canvas(|c| {
+            if let Some(rect) = region {
+                let t = px(2).max(1);
+                let outer = Area::new(rect.x - t, rect.y - t, rect.w + t * 2, rect.h + t * 2);
+                c.stroke_rounded_rect(outer, 3.0, t as f32, MINT, 255);
+                let dot_r = (px(3) as f32).max(2.5);
+                for (cx, cy) in [
+                    (rect.x as f32, rect.y as f32),
+                    (rect.right() as f32, rect.y as f32),
+                    (rect.x as f32, rect.bottom() as f32),
+                    (rect.right() as f32, rect.bottom() as f32),
+                ] {
+                    c.fill_circle(cx, cy, dot_r + 1.0, INK, 220);
+                    c.fill_circle(cx, cy, dot_r, MINT, 255);
+                }
+            }
+            if let Some((box_r, cell, gap, side)) = lens_box
+                && let Some(p) = sample_pt
+            {
+                let rad = px(12) as f32;
+                c.soft_shadow(box_r, rad, px(12).max(4), px(4), 130);
+                c.fill_rounded_rect(box_r, rad, DOCK, 255);
+                c.stroke_rounded_rect(box_r, rad, 1.0, DOCK_BORDER, 255);
+                for row in 0..11 {
+                    for col in 0..11 {
+                        let sample = Point::new(p.x + col - 5, p.y + row - 5);
+                        if let Some(color) = img.pixel(sample) {
+                            c.fill_rect(
+                                Area::new(
+                                    box_r.x + gap + col * cell,
+                                    box_r.y + gap + row * cell,
+                                    cell,
+                                    cell,
+                                ),
+                                color,
+                                255,
+                            );
+                        }
+                    }
+                }
+                let focus = Area::new(
+                    box_r.x + gap + 5 * cell - 2,
+                    box_r.y + gap + 5 * cell - 2,
+                    cell + 4,
+                    cell + 4,
+                );
+                c.stroke_rounded_rect(focus, 2.0, 2.0, 0xffffff, 255);
+                c.stroke_rounded_rect(
+                    Area::new(focus.x + 1, focus.y + 1, focus.w - 2, focus.h - 2),
+                    1.0,
+                    1.0,
+                    0x000000,
+                    220,
+                );
+                if let Some(rgb) = sample_rgb {
+                    c.fill_circle(
+                        box_r.x as f32 + gap as f32 + px(8) as f32,
+                        box_r.y as f32 + (side + gap + px(14)) as f32,
+                        (px(5) as f32).max(3.5),
+                        rgb,
+                        255,
+                    );
+                }
+            }
+            let rad = px(14) as f32;
+            c.soft_shadow(panel, rad, px(10).max(4), px(3), 120);
+            c.fill_rounded_rect(panel, rad, DOCK, 245);
+            c.stroke_rounded_rect(panel, rad, 1.0, MINT, 185);
+        });
+
+        if let Some((box_r, _, gap, side)) = lens_box
+            && let Some(p) = sample_pt
+        {
+            if let Some(rgb) = sample_rgb {
+                s.text(
+                    Area::new(
+                        box_r.x + gap + px(18),
+                        box_r.y + side + gap + px(4),
+                        box_r.w - gap * 2 - px(18),
+                        px(20),
+                    ),
+                    &format!("#{rgb:06X}"),
+                    px(14),
+                    true,
+                    MINT,
+                    LEFT,
+                );
+            }
+            s.text(
+                Area::new(
+                    box_r.x + gap,
+                    box_r.y + side + gap + px(23),
+                    box_r.w - gap * 2,
+                    px(16),
+                ),
+                &format!("{}, {}", p.x, p.y),
+                px(11),
+                false,
+                MUTED,
+                CENTER,
+            );
+        }
+        s.text(panel, &label, px(14), true, PAPER, CENTER);
+    }
+}
+
+fn keycap_rect(btn: Area, shortcut: &str, scale: f64) -> Area {
+    let px = |n: i32| (n as f64 * scale).round() as i32;
+    let chars = shortcut.chars().count() as i32;
+    let kw = (chars * px(7) + px(10)).clamp(px(19), px(44));
+    let kh = px(19).min(btn.h - px(8)).max(12);
+    Area::new(btn.right() - kw - px(6), btn.y + (btn.h - kh) / 2, kw, kh)
 }
 
 #[cfg(test)]
