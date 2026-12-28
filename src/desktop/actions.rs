@@ -419,7 +419,7 @@ impl App {
         if self.text.is_some() {
             return Ok(());
         }
-        let Some(shot) = self.s.active_shot() else {
+        let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) else {
             return Ok(());
         };
         if !cfg!(test) {
@@ -428,14 +428,11 @@ impl App {
                 self.s.ocr_langs = langs;
             }
         }
-        if boost {
-            let (w, h) = shot.size();
-            if w > 2048 || h > 2048 {
-                self.s.hint =
-                    "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
-                        .into();
-                return Ok(());
-            }
+        if boost && (w > 2048 || h > 2048) {
+            self.s.hint =
+                "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
+                    .into();
+            return Ok(());
         }
         let existing = if self.s.page == Page::Ocr {
             self.read_entry()
@@ -675,8 +672,9 @@ impl App {
                     };
                     self.s.preview.take();
                     let mark = ici::edit::Mark::callout(pos, text.trim(), stamp);
+                    let ink = self.s.ink;
                     if let Some(shot) = self.s.active_shot_mut() {
-                        shot.commit(mark, self.s.ink);
+                        shot.commit(mark, ink);
                     }
                 }
                 self.s.show(Page::Edit)?;

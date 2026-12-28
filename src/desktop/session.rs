@@ -442,9 +442,10 @@ impl Session {
                 (mark.tool == Tool::Ruler).then(|| ici::edit::ruler_summary(mark.a, mark.b));
             // Release the view's Rc before editing for in-place changes.
             self.preview.take();
+            let ink = self.ink;
             let applied = self
                 .active_shot_mut()
-                .is_some_and(|shot| shot.commit(mark, self.ink));
+                .is_some_and(|shot| shot.commit(mark, ink));
             self.show(Page::Edit)?;
             if applied && self.tool == Tool::Trim {
                 self.tool = Tool::Arrow;
