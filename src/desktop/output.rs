@@ -6,7 +6,7 @@ use windows_sys::Win32::{
     System::{
         DataExchange::*,
         Memory::*,
-        Ole::{CF_DIB, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT},
         SystemInformation::GetLocalTime,
     },
     UI::Controls::Dialogs::*,
@@ -184,58 +184,9 @@ pub fn copy_image(hwnd: HWND, img: &Image) -> Result<(), String> {
     publish(hwnd, vec![(png, file), (CF_DIB.into(), bitmap)])
 }
 
-/// Parse an uncompressed 24-bit or 32-bit Windows CF_DIB payload into an opaque Image.
+/// Parse an uncompressed 24-bit or 32-bit Windows CF_DIB / CF_DIBV5 payload into an opaque Image.
 pub fn parse_dib(bytes: &[u8]) -> Result<Image, String> {
-    if bytes.len() < 40 {
-        return Err("클립보드 비트맵 형식이 올바르지 않습니다.".into());
-    }
-    let header_size = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    if header_size < 40 || header_size > bytes.len() {
-        return Err("지원하지 않는 비트맵 헤더입니다.".into());
-    }
-    let w = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    let raw_h = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let top_down = raw_h < 0;
-    let h = raw_h.checked_abs().ok_or("비트맵 크기 오류")?;
-    if w <= 0 || h <= 0 {
-        return Err("비트맵 크기 오류".into());
-    }
-    let bpp = u16::from_le_bytes(bytes[14..16].try_into().unwrap());
-    let compression = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    if !matches!(bpp, 24 | 32) || !matches!(compression, 0 | 3) {
-        return Err("지원하지 않는 클립보드 비트맵 형식입니다.".into());
-    }
-    let mask_extra = if compression == 3 && header_size == 40 {
-        12
-    } else {
-        0
-    };
-    let data_offset = header_size + mask_extra;
-    let stride = ((w as u64 * u64::from(bpp)).div_ceil(32) * 4) as usize;
-    let needed = stride
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_add(data_offset))
-        .ok_or("비트맵 크기 한도 초과")?;
-    if bytes.len() < needed {
-        return Err("잘린 클립보드 비트맵입니다.".into());
-    }
-    let mut out = Image::new(w, h, 0xffffff)?;
-    let pixel_bytes = &bytes[data_offset..];
-    for y in 0..h {
-        let src_y = if top_down { y } else { h - 1 - y } as usize;
-        let row = &pixel_bytes[src_y * stride..src_y * stride + stride];
-        let dest_row = &mut out.pixels[(y * w) as usize..((y + 1) * w) as usize];
-        if bpp == 32 {
-            for (dst, &[b, g, r, _]) in dest_row.iter_mut().zip(row.as_chunks::<4>().0) {
-                *dst = 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            }
-        } else {
-            for (dst, &[b, g, r]) in dest_row.iter_mut().zip(row.as_chunks::<3>().0) {
-                *dst = 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            }
-        }
-    }
-    Ok(out)
+    Image::read_dib(bytes)
 }
 
 /// Explicitly read an image from the Windows clipboard when requested by the user.
@@ -276,7 +227,7 @@ pub fn read_image(hwnd: HWND) -> Result<Image, String> {
         };
         let png_bytes = read_fmt(png_fmt);
         let dib_bytes = if png_bytes.is_none() {
-            read_fmt(CF_DIB as u32)
+            read_fmt(CF_DIBV5 as u32).or_else(|| read_fmt(CF_DIB as u32))
         } else {
             None
         };

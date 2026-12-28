@@ -307,7 +307,9 @@ impl App {
                 self.pressed = self.s.hit(p);
                 if self.pressed.is_none() && self.s.page == Page::Edit && self.s.view.contains(p) {
                     if self.s.tool == ici::edit::Tool::Callout {
-                        let (w, h) = self.s.shots.last().unwrap().size();
+                        let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) else {
+                            return Ok(true);
+                        };
                         self.s.callout_at =
                             Some(self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p));
                         self.entry_page(Page::Callout, "")?;
@@ -315,15 +317,19 @@ impl App {
                         return Ok(true);
                     }
                     if self.s.tool == ici::edit::Tool::Move {
-                        let (w, h) = self.s.shots.last().unwrap().size();
+                        let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) else {
+                            return Ok(true);
+                        };
                         let src_pt = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p);
                         let tol = ((w.max(h) as f64
                             / self.s.view.w.max(self.s.view.h).max(1) as f64)
                             * 10.0)
                             .round()
                             .clamp(6.0, 28.0) as i32;
-                        let hit = self.s.shots.last().unwrap().hit_mark(src_pt, tol);
-                        self.s.shots.last_mut().unwrap().select(hit);
+                        let hit = self.s.active_shot().and_then(|s| s.hit_mark(src_pt, tol));
+                        if let Some(shot) = self.s.active_shot_mut() {
+                            shot.select(hit);
+                        }
                         if hit.is_some() {
                             self.s.move_origin = Some(src_pt);
                             self.s.down = Some(p);
@@ -642,13 +648,14 @@ impl App {
                     return Ok(());
                 }
                 VK_SPACE | 0x44 => {
-                    let mode = self.s.inspect.as_ref().unwrap().mode;
-                    let next = match mode {
-                        inspect::InspectMode::Flicker => inspect::InspectMode::Flicker,
-                        inspect::InspectMode::Diff => inspect::InspectMode::Split,
-                        _ => inspect::InspectMode::Diff,
-                    };
-                    self.s.inspect_set_mode(next, false);
+                    if let Some(mode) = self.s.inspect.as_ref().map(|v| v.mode) {
+                        let next = match mode {
+                            inspect::InspectMode::Flicker => inspect::InspectMode::Flicker,
+                            inspect::InspectMode::Diff => inspect::InspectMode::Split,
+                            _ => inspect::InspectMode::Diff,
+                        };
+                        self.s.inspect_set_mode(next, false);
+                    }
                     return Ok(());
                 }
                 0x4f => {
@@ -663,39 +670,40 @@ impl App {
                 0x47 => return self.act(Action::AutoAlign),
                 0x48 => return self.act(Action::SplitAxis),
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
-                    let view = self.s.inspect.as_mut().unwrap();
-                    if view.mode == inspect::InspectMode::Onion {
-                        let cur = i32::from(view.onion_alpha);
-                        let delta = if shift { 32 } else { 12 };
-                        let next = match key {
-                            VK_LEFT | VK_UP => cur - delta,
-                            VK_RIGHT | VK_DOWN => cur + delta,
-                            VK_HOME => 0,
-                            _ => 255,
+                    let mut need_split = false;
+                    if let Some(view) = self.s.inspect.as_mut() {
+                        if view.mode == inspect::InspectMode::Onion {
+                            let cur = i32::from(view.onion_alpha);
+                            let delta = if shift { 32 } else { 12 };
+                            let next = match key {
+                                VK_LEFT | VK_UP => cur - delta,
+                                VK_RIGHT | VK_DOWN => cur + delta,
+                                VK_HOME => 0,
+                                _ => 255,
+                            }
+                            .clamp(0, 255) as u8;
+                            view.set_onion_alpha(next);
+                        } else {
+                            let max = view.axis_len();
+                            let pos = match key {
+                                VK_LEFT | VK_UP => view.split - step,
+                                VK_RIGHT | VK_DOWN => view.split + step,
+                                VK_HOME => 0,
+                                _ => max,
+                            };
+                            view.position(pos);
+                            need_split = !view.is_split();
                         }
-                        .clamp(0, 255) as u8;
-                        view.set_onion_alpha(next);
-                    } else {
-                        let max = view.axis_len();
-                        let pos = match key {
-                            VK_LEFT | VK_UP => view.split - step,
-                            VK_RIGHT | VK_DOWN => view.split + step,
-                            VK_HOME => 0,
-                            _ => max,
-                        };
-                        view.position(pos);
-                        if !view.is_split() {
-                            self.s.inspect_set_mode(inspect::InspectMode::Split, false);
-                        }
+                    }
+                    if need_split {
+                        self.s.inspect_set_mode(inspect::InspectMode::Split, false);
                     }
                     return Ok(());
                 }
                 _ => {}
             }
         }
-        if self.s.page == Page::Edit
-            && let Some(shot) = self.s.shots.last_mut()
-            && shot.selected().is_some()
+        if self.s.page == Page::Edit && self.s.active_shot().is_some_and(|s| s.selected().is_some())
         {
             let step = if unsafe { GetKeyState(VK_SHIFT as _) < 0 } {
                 10
@@ -705,7 +713,11 @@ impl App {
             match key {
                 VK_DELETE | VK_BACK => {
                     self.s.preview.take();
-                    if self.s.shots.last_mut().unwrap().delete_selected() {
+                    if self
+                        .s
+                        .active_shot_mut()
+                        .is_some_and(|s| s.delete_selected())
+                    {
                         self.s.show(Page::Edit)?;
                         self.show_toast("선택한 표시를 삭제했습니다.", false);
                     }
@@ -719,7 +731,11 @@ impl App {
                         _ => (0, step),
                     };
                     self.s.preview.take();
-                    if self.s.shots.last_mut().unwrap().move_selected(dx, dy) {
+                    if self
+                        .s
+                        .active_shot_mut()
+                        .is_some_and(|s| s.move_selected(dx, dy))
+                    {
                         self.s.refresh_edit_preview();
                     }
                     return Ok(());
@@ -1170,8 +1186,9 @@ fn launch(demo: bool) -> Result<(), String> {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        let app = APP.with(|s| s.take()).unwrap();
-        destroy_app(app);
+        if let Some(app) = APP.with(|s| s.take()) {
+            destroy_app(app);
+        }
         CloseHandle(lock);
     }
     Ok(())

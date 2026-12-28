@@ -100,7 +100,7 @@ impl Session {
                 mark.at_scale(
                     scratch,
                     self.ink,
-                    self.shots.last().unwrap().next_number(),
+                    self.active_shot().map_or(1, ici::edit::Shot::next_number),
                     img.w.max(img.h),
                     self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
                 );
@@ -196,7 +196,9 @@ impl Session {
 
             // Highlight selected non-destructive mark when Move tool is active.
             if self.page == Page::Edit
-                && let Some(bounds) = self.shots.last().and_then(|sh| sh.selected_bounds())
+                && let Some(bounds) = self
+                    .active_shot()
+                    .and_then(ici::edit::Shot::selected_bounds)
             {
                 let map_pt = |pt: Point| {
                     let p = source.map(pt, self.view.w, self.view.h);
@@ -557,8 +559,9 @@ impl Session {
             self.hint.clone()
         } else if let Some(view) = &self.inspect {
             view.caption()
-        } else if self.page == Page::Edit {
-            let shot = self.shots.last().unwrap();
+        } else if self.page == Page::Edit
+            && let Some(shot) = self.active_shot()
+        {
             let note = &shot.note;
             if self.zoom.level > 0 {
                 format!(

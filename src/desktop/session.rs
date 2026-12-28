@@ -214,6 +214,12 @@ impl Session {
     pub fn pending(&self) -> bool {
         self.page == Page::Hidden && !self.shots.is_empty()
     }
+    pub fn active_shot(&self) -> Option<&Shot> {
+        self.shots.last()
+    }
+    pub fn active_shot_mut(&mut self) -> Option<&mut Shot> {
+        self.shots.last_mut()
+    }
     pub fn begin(&mut self, img: Image, screen: Area, dpi: u32) {
         self.references = None;
         self.scaled.take();
@@ -317,8 +323,8 @@ impl Session {
         if let Some((a, b)) = &self.references {
             return recommend_vertical(a, b);
         }
-        if self.shots.len() == 2 {
-            return recommend_vertical(&self.shots[0].visible(), &self.shots[1].visible());
+        if let [a, b] = self.shots.as_slice() {
+            return recommend_vertical(&a.visible(), &b.visible());
         }
         false
     }
@@ -399,13 +405,18 @@ impl Session {
                     self.down = None;
                     return Ok(());
                 };
-                let (w, h) = self.shots.last().unwrap().size();
+                let Some((w, h)) = self.active_shot().map(Shot::size) else {
+                    self.down = None;
+                    return Ok(());
+                };
                 let end = self.zoom.map(self.view, Area::new(0, 0, w, h), self.cursor);
                 self.down = None;
                 let (dx, dy) = (end.x - origin.x, end.y - origin.y);
                 if dx != 0 || dy != 0 {
                     self.preview.take();
-                    let _ = self.shots.last_mut().unwrap().move_selected(dx, dy);
+                    if let Some(shot) = self.active_shot_mut() {
+                        let _ = shot.move_selected(dx, dy);
+                    }
                     self.show(Page::Edit)?;
                 }
                 return Ok(());
@@ -421,8 +432,8 @@ impl Session {
             if mark.tool == Tool::Ruler {
                 let r = Area::span(mark.a, mark.b);
                 if r.w.max(r.h) < 4
-                    && let Some((sa, sb)) =
-                        ici::edit::smart_measure_span(&self.shots.last().unwrap().visible(), mark.a)
+                    && let Some(vis) = self.active_shot().map(Shot::visible)
+                    && let Some((sa, sb)) = ici::edit::smart_measure_span(&vis, mark.a)
                 {
                     mark = Mark::simple(Tool::Ruler, sa, sb);
                 }
@@ -431,7 +442,10 @@ impl Session {
                 (mark.tool == Tool::Ruler).then(|| ici::edit::ruler_summary(mark.a, mark.b));
             // Release the view's Rc before editing for in-place changes.
             self.preview.take();
-            let applied = self.shots.last_mut().unwrap().commit(mark, self.ink);
+            let ink = self.ink;
+            let applied = self
+                .active_shot_mut()
+                .is_some_and(|shot| shot.commit(mark, ink));
             self.show(Page::Edit)?;
             if applied && self.tool == Tool::Trim {
                 self.tool = Tool::Arrow;
@@ -448,7 +462,7 @@ impl Session {
         if matches!(self.tool, Tool::Move | Tool::Callout) {
             return None;
         }
-        let (w, h) = self.shots.last()?.size();
+        let (w, h) = self.active_shot()?.size();
         let map = |p| self.zoom.map(self.view, Area::new(0, 0, w, h), p);
         let a = map(self.down?);
         let mut b = map(self.cursor);
@@ -459,7 +473,10 @@ impl Session {
         Some(Mark::simple(self.tool, a, b))
     }
     pub fn request(&self) -> String {
-        self.shots[0].request((self.shots.len() == 2).then_some(self.intent))
+        let Some(first) = self.shots.first() else {
+            return String::new();
+        };
+        first.request((self.shots.len() == 2).then_some(self.intent))
     }
     pub fn show(&mut self, page: Page) -> Result<(), String> {
         self.scaled.take();
@@ -470,20 +487,25 @@ impl Session {
         let preview = match page {
             Page::Hidden | Page::Select => None,
             Page::Inspect => {
-                let state = Inspect::new(self.shots[0].visible(), self.shots[1].visible())?;
+                let [a, b] = self.shots.as_slice() else {
+                    return Err("비교할 두 화면이 필요합니다.".into());
+                };
+                let state = Inspect::new(a.visible(), b.visible())?;
                 let view = state.view();
                 self.inspect = Some(state);
                 Some(view)
             }
             Page::Pair => {
                 if self.references.is_none() {
-                    self.references = Some((
-                        thumbnail(&self.shots[0].visible())?,
-                        thumbnail(&self.shots[1].visible())?,
-                    ));
+                    let [a, b] = self.shots.as_slice() else {
+                        return Err("비교할 두 화면이 필요합니다.".into());
+                    };
+                    self.references = Some((thumbnail(&a.visible())?, thumbnail(&b.visible())?));
                 }
                 let vertical = self.is_pair_vertical();
-                let (a, b) = self.references.as_ref().unwrap();
+                let Some((a, b)) = self.references.as_ref() else {
+                    return Err("미리보기 생성 오류".into());
+                };
                 Some(Rc::new(card_with_layout(
                     a,
                     Some(b),
@@ -491,7 +513,11 @@ impl Session {
                     vertical,
                 )?))
             }
-            _ => Some(self.shots.last().unwrap().visible()),
+            _ => Some(
+                self.active_shot()
+                    .ok_or("영역을 먼저 선택하세요.")?
+                    .visible(),
+            ),
         };
         if page != Page::Inspect {
             self.inspect = None;
@@ -515,7 +541,7 @@ impl Session {
     }
     /// Lightweight Edit refresh when mark coordinates changed without resizing the shot.
     pub fn refresh_edit_preview(&mut self) {
-        if let Some(shot) = self.shots.last() {
+        if let Some(shot) = self.active_shot() {
             self.preview = Some(shot.visible());
             self.scaled.take();
         }
@@ -527,12 +553,12 @@ impl Session {
         {
             return Ok(std::borrow::Cow::Owned(view.output()?));
         }
-        if self.page == Page::Edit && !self.shots.last().unwrap().note.trim().is_empty() {
+        if self.page == Page::Edit
+            && let Some(shot) = self.active_shot()
+            && !shot.note.trim().is_empty()
+        {
             Ok(std::borrow::Cow::Owned(card_with_layout(
-                img,
-                None,
-                &self.shots.last().unwrap().note,
-                false,
+                img, None, &shot.note, false,
             )?))
         } else {
             Ok(std::borrow::Cow::Borrowed(img))
@@ -540,8 +566,8 @@ impl Session {
     }
     pub fn is_enabled(&self, action: Action) -> bool {
         match action {
-            Action::Undo => self.shots.last().is_some_and(|s| s.count() > 0),
-            Action::Redo => self.shots.last().is_some_and(|s| s.can_redo()),
+            Action::Undo => self.active_shot().is_some_and(|s| s.count() > 0),
+            Action::Redo => self.active_shot().is_some_and(|s| s.can_redo()),
             Action::Format(2) | Action::Format(3) => !self.ocr_drafts[2].is_empty(),
             Action::Highlight | Action::Tolerance | Action::AutoAlign => {
                 self.inspect.as_ref().is_some_and(|i| i.exact)
@@ -572,7 +598,9 @@ impl Session {
         }
         if self.page == Page::Select {
             let full = Area::new(0, 0, w, h);
-            let img = self.input.as_ref().unwrap();
+            let Some(img) = self.input.as_ref() else {
+                return;
+            };
             self.view = if img.w == w && img.h == h {
                 full
             } else {
@@ -772,7 +800,9 @@ impl Session {
         } else {
             self.entry_frame = Area::default();
         }
-        let pic = self.preview.as_ref().unwrap();
+        let Some(pic) = self.preview.as_ref() else {
+            return;
+        };
         self.view = space.fit(pic.w, pic.h, 2.);
     }
 }

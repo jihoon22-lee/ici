@@ -419,7 +419,7 @@ impl App {
         if self.text.is_some() {
             return Ok(());
         }
-        let Some(shot) = self.s.shots.last() else {
+        let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) else {
             return Ok(());
         };
         if !cfg!(test) {
@@ -428,14 +428,11 @@ impl App {
                 self.s.ocr_langs = langs;
             }
         }
-        if boost {
-            let (w, h) = shot.size();
-            if w > 2048 || h > 2048 {
-                self.s.hint =
-                    "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
-                        .into();
-                return Ok(());
-            }
+        if boost && (w > 2048 || h > 2048) {
+            self.s.hint =
+                "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
+                    .into();
+            return Ok(());
         }
         let existing = if self.s.page == Page::Ocr {
             self.read_entry()
@@ -453,7 +450,7 @@ impl App {
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag.clone();
         self.ocr_boosted = boost;
-        let Some(shot) = self.s.shots.last() else {
+        let Some(shot) = self.s.active_shot() else {
             return Ok(());
         };
         let image = shot.render(None);
@@ -594,7 +591,7 @@ impl App {
             Mark(tool) => {
                 self.s.tool = tool;
                 if tool != ici::edit::Tool::Move
-                    && let Some(shot) = self.s.shots.last_mut()
+                    && let Some(shot) = self.s.active_shot_mut()
                 {
                     shot.select(None);
                 }
@@ -623,7 +620,9 @@ impl App {
             Undo | Redo => {
                 self.swatch = None;
                 self.s.preview.take();
-                let shot = self.s.shots.last_mut().unwrap();
+                let Some(shot) = self.s.active_shot_mut() else {
+                    return Ok(());
+                };
                 let changed = if action == Undo {
                     shot.undo()
                 } else {
@@ -658,8 +657,9 @@ impl App {
                 let text = self.read_entry();
                 let at = self.s.callout_at.take().unwrap_or(Point::new(24, 24));
                 self.hide_entry();
-                if !text.trim().is_empty() {
-                    let (w, h) = self.s.shots.last().unwrap().size();
+                if !text.trim().is_empty()
+                    && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
+                {
                     let stamp = draw::render_callout_stamp(&text, self.s.ink, w.max(h))
                         .map(std::rc::Rc::new);
                     let pos = if let Some(st) = &stamp {
@@ -672,13 +672,18 @@ impl App {
                     };
                     self.s.preview.take();
                     let mark = ici::edit::Mark::callout(pos, text.trim(), stamp);
-                    self.s.shots.last_mut().unwrap().commit(mark, self.s.ink);
+                    let ink = self.s.ink;
+                    if let Some(shot) = self.s.active_shot_mut() {
+                        shot.commit(mark, ink);
+                    }
                 }
                 self.s.show(Page::Edit)?;
             }
             Accept if self.s.page == Page::Note => {
                 let text = self.read_entry();
-                self.s.shots[0].note = text;
+                if let Some(first) = self.s.shots.first_mut() {
+                    first.note = text;
+                }
                 self.hide_entry();
                 self.s.show(self.back)?;
             }
@@ -706,7 +711,15 @@ impl App {
                     self.act(Action::Note)?;
                 }
             }
-            Note => self.entry_page(Page::Note, &self.s.shots[0].note.clone())?,
+            Note => {
+                let current = self
+                    .s
+                    .shots
+                    .first()
+                    .map(|s| s.note.clone())
+                    .unwrap_or_default();
+                self.entry_page(Page::Note, &current)?
+            }
             Ocr => {
                 let lang = self.s.language.clone();
                 self.start_ocr(lang, false, false)?
