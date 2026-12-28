@@ -225,6 +225,54 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
     result
 }
 
+pub fn available_ocr_languages() -> Vec<(String, String)> {
+    let Ok(_rt) = Runtime::start() else {
+        return vec![];
+    };
+    let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() else {
+        return vec![];
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for lang in langs {
+        let Ok(tag_h) = lang.LanguageTag() else {
+            continue;
+        };
+        let tag = tag_h.to_string();
+        let lower = tag.to_ascii_lowercase();
+        let label = if lower.starts_with("ko") {
+            "한국어".to_string()
+        } else if lower.starts_with("en") {
+            "English".to_string()
+        } else if lower.starts_with("ja") {
+            "日本語".to_string()
+        } else if lower.starts_with("zh") {
+            "中文".to_string()
+        } else {
+            lang.NativeName()
+                .or_else(|_| lang.DisplayName())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| tag.clone())
+        };
+        if !out.iter().any(|(_, existing)| *existing == label) {
+            out.push((tag, label));
+        }
+    }
+    out.sort_by_key(|(tag, _)| {
+        let l = tag.to_ascii_lowercase();
+        if l.starts_with("ko") {
+            0
+        } else if l.starts_with("en") {
+            1
+        } else if l.starts_with("ja") {
+            2
+        } else {
+            3
+        }
+    });
+    out.truncate(3);
+    out
+}
+
 pub fn recognize(image: &Image, tag: &str) -> std::result::Result<String, String> {
     recognize_layout(image, tag, &AtomicBool::new(false)).map(|r| r.text)
 }
@@ -252,17 +300,18 @@ fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
         }
         OcrEngine::TryCreateFromLanguage(&lang)?
     };
+    let (padded, pad) = ici::ocr::pad_for_ocr(image, limit)?;
     let writer = DataWriter::new()?;
     // u32 BGRA is contiguous on Windows x64; WriteBytes takes a copy.
     let bytes = unsafe {
-        std::slice::from_raw_parts(image.pixels.as_ptr().cast::<u8>(), image.pixels.len() * 4)
+        std::slice::from_raw_parts(padded.pixels.as_ptr().cast::<u8>(), padded.pixels.len() * 4)
     };
     writer.WriteBytes(bytes)?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &writer.DetachBuffer()?,
         BitmapPixelFormat::Bgra8,
-        image.w,
-        image.h,
+        padded.w,
+        padded.h,
     )?;
     if cancel.load(Ordering::Relaxed) {
         return Err("인식 취소".into());
@@ -294,6 +343,7 @@ fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
             })
         }
     }
+    ici::ocr::unpad_words(&mut words, pad, image.bounds());
     Ok(Reading::from_lines(lines, words))
 }
 

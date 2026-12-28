@@ -19,6 +19,7 @@ pub enum Page {
     Inspect,
     Ocr,
     Note,
+    Callout,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -26,7 +27,8 @@ pub enum Action {
     Save,
     Pin,
     Color,
-    Ocr(&'static str),
+    Ocr,
+    OcrLang(usize),
     Format(usize),
     Boost,
     Mark(Tool),
@@ -87,7 +89,7 @@ impl Quick {
         match self {
             Self::Edit => None,
             Self::Copy => Some(Action::Copy),
-            Self::Text => Some(Action::Ocr("")),
+            Self::Text => Some(Action::Ocr),
             Self::Pin => Some(Action::Pin),
         }
     }
@@ -98,8 +100,10 @@ pub struct Session {
     pub shots: Vec<Shot>,
     pub preview: Option<Rc<Image>>,
     pub ocr_format: usize,
-    pub ocr_drafts: [String; 3],
-    pub language: &'static str,
+    pub ocr_drafts: [String; 4],
+    pub ocr_words: Vec<ici::ocr::Word>,
+    pub ocr_langs: Vec<(String, String)>,
+    pub language: String,
     pub quick: Quick,
     pub lens: bool,
     pub zoom: super::zoom::Zoom,
@@ -111,6 +115,9 @@ pub struct Session {
     pub ink: Ink,
     pub references: Option<(Image, Image)>,
     pub tool: Tool,
+    pub shift_held: bool,
+    pub move_origin: Option<Point>,
+    pub callout_at: Option<Point>,
     pub intent: Intent,
     pub cursor: Point,
     pub down: Option<Point>,
@@ -134,8 +141,13 @@ impl Default for Session {
             shots: vec![],
             preview: None,
             ocr_drafts: Default::default(),
+            ocr_words: vec![],
+            ocr_langs: vec![
+                ("ko".into(), "한국어".into()),
+                ("en-US".into(), "English".into()),
+            ],
             ocr_format: 0,
-            language: "",
+            language: String::new(),
             quick: Quick::Edit,
             lens: false,
             zoom: Default::default(),
@@ -147,6 +159,9 @@ impl Default for Session {
             ink: Ink::default(),
             references: None,
             tool: Tool::Arrow,
+            shift_held: false,
+            move_origin: None,
+            callout_at: None,
             intent: Intent::default(),
             cursor: Point::default(),
             down: None,
@@ -278,7 +293,41 @@ impl Session {
             self.move_split();
             self.down = None;
         } else if self.page == Page::Edit {
-            let mark = self.drag_mark().unwrap();
+            if self.tool == Tool::Move {
+                let Some(origin) = self.move_origin.take() else {
+                    self.down = None;
+                    return Ok(());
+                };
+                let (w, h) = self.shots.last().unwrap().size();
+                let end = self.zoom.map(self.view, Area::new(0, 0, w, h), self.cursor);
+                self.down = None;
+                let (dx, dy) = (end.x - origin.x, end.y - origin.y);
+                if dx != 0 || dy != 0 {
+                    self.preview.take();
+                    let _ = self.shots.last_mut().unwrap().move_selected(dx, dy);
+                    self.show(Page::Edit)?;
+                }
+                return Ok(());
+            }
+            if self.tool == Tool::Callout {
+                self.down = None;
+                return Ok(());
+            }
+            let Some(mut mark) = self.drag_mark() else {
+                self.down = None;
+                return Ok(());
+            };
+            if mark.tool == Tool::Ruler {
+                let r = Area::span(mark.a, mark.b);
+                if r.w.max(r.h) < 4
+                    && let Some((sa, sb)) =
+                        ici::edit::smart_measure_span(&self.shots.last().unwrap().visible(), mark.a)
+                {
+                    mark = Mark::simple(Tool::Ruler, sa, sb);
+                }
+            }
+            let summary =
+                (mark.tool == Tool::Ruler).then(|| ici::edit::ruler_summary(mark.a, mark.b));
             // Release the view's Rc before editing for in-place changes.
             self.preview.take();
             let applied = self.shots.last_mut().unwrap().commit(mark, self.ink);
@@ -286,20 +335,27 @@ impl Session {
             if applied && self.tool == Tool::Trim {
                 self.tool = Tool::Arrow;
             }
-            if !applied {
+            if applied && let Some(msg) = summary {
+                self.hint = msg;
+            } else if !applied {
                 self.hint = "변경이 없습니다. 영역 크기 또는 표시 수 한도를 확인하세요.".into()
             }
         }
         Ok(())
     }
     pub fn drag_mark(&self) -> Option<Mark> {
+        if matches!(self.tool, Tool::Move | Tool::Callout) {
+            return None;
+        }
         let (w, h) = self.shots.last()?.size();
         let map = |p| self.zoom.map(self.view, Area::new(0, 0, w, h), p);
-        Some(Mark {
-            tool: self.tool,
-            a: map(self.down?),
-            b: map(self.cursor),
-        })
+        let a = map(self.down?);
+        let mut b = map(self.cursor);
+        if self.shift_held {
+            b = ici::edit::constrain_drag(self.tool, a, b);
+            b = Point::new(b.x.clamp(0, w), b.y.clamp(0, h));
+        }
+        Some(Mark::simple(self.tool, a, b))
     }
     pub fn request(&self) -> String {
         self.shots[0].request((self.shots.len() == 2).then_some(self.intent))
@@ -371,7 +427,7 @@ impl Session {
         match action {
             Action::Undo => self.shots.last().is_some_and(|s| s.count() > 0),
             Action::Redo => self.shots.last().is_some_and(|s| s.can_redo()),
-            Action::Format(2) => !self.ocr_drafts[2].is_empty(),
+            Action::Format(2) | Action::Format(3) => !self.ocr_drafts[2].is_empty(),
             Action::Highlight | Action::Tolerance => self.inspect.as_ref().is_some_and(|i| i.exact),
             _ => true,
         }
@@ -386,7 +442,7 @@ impl Session {
             .map(|b| b.action)
     }
     pub fn is_input(&self) -> bool {
-        matches!(self.page, Page::Ocr | Page::Note)
+        matches!(self.page, Page::Ocr | Page::Note | Page::Callout)
     }
     pub fn layout(&mut self) {
         use Action::*;
@@ -412,27 +468,33 @@ impl Session {
         match self.page {
             Page::Edit => {
                 groups.push(vec![
+                    ("선택", "E", Some(Icon::Move), Mark(Tool::Move)),
                     ("화살표", "A", Some(Icon::Arrow), Mark(Tool::Arrow)),
                     ("강조", "B", Some(Icon::Highlight), Mark(Tool::Highlight)),
+                    ("형광펜", "H", Some(Icon::Marker), Mark(Tool::Marker)),
                     ("가림", "R", Some(Icon::Mask), Mark(Tool::Mask)),
                     ("번호", "N", Some(Icon::Number), Mark(Tool::Number)),
+                    ("말풍선", "K", Some(Icon::Callout), Mark(Tool::Callout)),
+                    ("측정", "G", Some(Icon::Ruler), Mark(Tool::Ruler)),
                     ("자르기", "X", Some(Icon::Trim), Mark(Tool::Trim)),
-                    ("취소", "Z", Some(Icon::Undo), Undo),
-                    ("다시", "Y", Some(Icon::Redo), Redo),
                 ]);
                 groups.push(if self.shots.len() == 2 {
                     vec![
                         ("나란히 보기", "↵", Some(Icon::Accept), Accept),
                         ("참고 취소", "", Some(Icon::Back), Back),
+                        ("취소", "Z", Some(Icon::Undo), Undo),
+                        ("다시", "Y", Some(Icon::Redo), Redo),
                     ]
                 } else {
                     vec![
                         ("복사", "↵", Some(Icon::Copy), Copy),
-                        ("글자", "T", Some(Icon::Ocr), Ocr("")),
+                        ("글자", "T", Some(Icon::Ocr), Ocr),
                         ("고정", "P", Some(Icon::Pin), Pin),
                         ("메모", "M", Some(Icon::Note), Note),
                         ("참고 +", "F", Some(Icon::Reference), Reference),
                         ("PNG", "S", Some(Icon::Save), Save),
+                        ("취소", "Z", Some(Icon::Undo), Undo),
+                        ("다시", "Y", Some(Icon::Redo), Redo),
                     ]
                 })
             }
@@ -476,17 +538,22 @@ impl Session {
                     ("원문", "1", None, Format(0)),
                     ("한 줄", "2", None, Format(1)),
                     ("표 · TSV", "3", None, Format(2)),
+                    ("Markdown", "4", None, Format(3)),
                     ("작은 글씨 2×", "", Some(Icon::Boost), Boost),
                 ]);
-                groups.push(vec![
-                    ("글자 복사", "↵", Some(Icon::Copy), Copy),
-                    ("한국어", "", None, Ocr("ko")),
-                    ("English", "", None, Ocr("en-US")),
-                    ("돌아가기", "", Some(Icon::Back), Back),
-                ])
+                let mut row2: Vec<Spec> = vec![("글자 복사", "↵", Some(Icon::Copy), Copy)];
+                for i in 0..self.ocr_langs.len().min(3) {
+                    row2.push(("", "", None, OcrLang(i)));
+                }
+                row2.push(("돌아가기", "", Some(Icon::Back), Back));
+                groups.push(row2)
             }
             Page::Note => groups.push(vec![
                 ("메모 적용", "↵", Some(Icon::Accept), Accept),
+                ("취소", "", Some(Icon::Back), Back),
+            ]),
+            Page::Callout => groups.push(vec![
+                ("말풍선 배치", "↵", Some(Icon::Accept), Accept),
                 ("취소", "", Some(Icon::Back), Back),
             ]),
             _ => {}
@@ -634,7 +701,14 @@ mod layout_tests {
                 s.down = Some(Point::new(s.view.x, s.view.y));
                 s.cursor = Point::new(s.view.right(), s.view.bottom());
                 s.finish_drag().unwrap();
-                for page in [Page::Edit, Page::Ocr, Page::Note, Page::Pair, Page::Inspect] {
+                for page in [
+                    Page::Edit,
+                    Page::Ocr,
+                    Page::Note,
+                    Page::Callout,
+                    Page::Pair,
+                    Page::Inspect,
+                ] {
                     if matches!(page, Page::Pair | Page::Inspect) && i == 0 {
                         continue;
                     }
@@ -707,7 +781,7 @@ mod precision {
         s.begin(Image::new(800, 500, 0).unwrap(), r, 120);
         for action in [
             Some(Action::Copy),
-            Some(Action::Ocr("")),
+            Some(Action::Ocr),
             Some(Action::Pin),
             None,
         ] {

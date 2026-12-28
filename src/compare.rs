@@ -118,11 +118,7 @@ mod tests {
         let mut left = Shot::new(Image::new(5, 2, 0).unwrap());
         let mut right = Shot::new(Image::new(5, 2, 0xffffff).unwrap());
         for shot in [&mut left, &mut right] {
-            shot.add(Mark {
-                tool: Tool::Mask,
-                a: Point::new(0, 0),
-                b: Point::new(2, 2),
-            });
+            shot.add(Mark::simple(Tool::Mask, Point::new(0, 0), Point::new(2, 2)));
         }
         let (a, b) = (left.visible(), right.visible());
         let (_, diff) = highlight(&a, &b, 0).unwrap();
