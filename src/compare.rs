@@ -41,34 +41,42 @@ pub fn highlight_offset(
     same_size(a, b)?;
     let (dx, dy) = offset;
     let mut img = Image::new(a.w, a.h, 0x161a24)?;
+    let x0 = dx.max(0);
+    let x1 = (a.w + dx).min(a.w);
+    let y0 = dy.max(0);
+    let y1 = (a.h + dy).min(a.h);
+    if x1 <= x0 || y1 <= y0 {
+        return Ok((
+            img,
+            Difference {
+                changed: 0,
+                total: 0,
+                bounds: None,
+            },
+        ));
+    }
+    let span = (x1 - x0) as usize;
+    let x0u = x0 as usize;
+    let bx0 = (x0 - dx) as usize;
     let (mut left, mut right, mut top, mut bottom) = (a.w, 0, a.h, 0);
     let mut changed = 0usize;
-    let mut total = 0usize;
-    for y in 0..a.h {
+    let total = span * (y1 - y0) as usize;
+    for y in y0..y1 {
         let by = y - dy;
-        if !(0..b.h).contains(&by) {
-            continue;
-        }
-        let row_a = &a.pixels[(y * a.w) as usize..((y + 1) * a.w) as usize];
-        let row_b = &b.pixels[(by * b.w) as usize..((by + 1) * b.w) as usize];
-        let dest = &mut img.pixels[(y * a.w) as usize..((y + 1) * a.w) as usize];
-        for x in 0..a.w {
-            let bx = x - dx;
-            if !(0..b.w).contains(&bx) {
-                continue;
-            }
-            total += 1;
-            let av = row_a[x as usize];
-            let bv = row_b[bx as usize];
+        let row_a = &a.pixels[(y * a.w) as usize + x0u..(y * a.w) as usize + x0u + span];
+        let row_b = &b.pixels[(by * b.w) as usize + bx0..(by * b.w) as usize + bx0 + span];
+        let dest = &mut img.pixels[(y * a.w) as usize + x0u..(y * a.w) as usize + x0u + span];
+        let mut row_left = a.w;
+        let mut row_right = 0;
+        for (i, ((&av, &bv), dst)) in row_a.iter().zip(row_b).zip(dest.iter_mut()).enumerate() {
             let [_, ar, ag, ab] = av.to_be_bytes();
             let [_, br, bg, bb] = bv.to_be_bytes();
             let delta = ar.abs_diff(br).max(ag.abs_diff(bg)).max(ab.abs_diff(bb));
             if delta > tolerance {
+                let x = x0 + i as i32;
                 changed += 1;
-                left = left.min(x);
-                right = right.max(x + 1);
-                top = top.min(y);
-                bottom = bottom.max(y + 1);
+                row_left = row_left.min(x);
+                row_right = row_right.max(x + 1);
                 // Blend vivid coral/amber with local luminance so text inside diffs remains legible.
                 let luma_a = (u32::from(ar) + u32::from(ag) * 2 + u32::from(ab)) >> 2;
                 let luma_b = (u32::from(br) + u32::from(bg) * 2 + u32::from(bb)) >> 2;
@@ -78,14 +86,20 @@ pub fn highlight_offset(
                 } else {
                     (255, 138, 56)
                 };
-                let r = (hr * 72 + lum * 28) / 100;
-                let g = (hg * 72 + lum * 28) / 100;
-                let bl = (hb * 72 + lum * 28) / 100;
-                dest[x as usize] = 0xff000000 | (r << 16) | (g << 8) | bl;
+                let r = (hr * 184 + lum * 72) >> 8;
+                let g = (hg * 184 + lum * 72) >> 8;
+                let bl = (hb * 184 + lum * 72) >> 8;
+                *dst = 0xff000000 | (r << 16) | (g << 8) | bl;
             } else {
                 let v = 24 + ((u32::from(ar) + u32::from(ag) * 2 + u32::from(ab)) >> 3);
-                dest[x as usize] = 0xff000000 | (v * 0x010101);
+                *dst = 0xff000000 | (v * 0x010101);
             }
+        }
+        if row_right > 0 {
+            left = left.min(row_left);
+            right = right.max(row_right);
+            top = top.min(y);
+            bottom = bottom.max(y + 1);
         }
     }
     let bounds = (changed != 0).then(|| Area::new(left, top, right - left, bottom - top));
@@ -122,35 +136,59 @@ pub fn shifted(src: &Image, offset: (i32, i32), bg: u32) -> Result<Image, String
     Ok(out)
 }
 
+#[inline(always)]
+fn blend_slice(dst: &mut [u32], sa: &[u32], sb: &[u32], alpha_b: u8) {
+    let ab = u32::from(alpha_b);
+    let aa = 255 - ab;
+    for ((d, &pa), &pb) in dst.iter_mut().zip(sa).zip(sb) {
+        let tr = ((pa >> 16) & 0xff) * aa + ((pb >> 16) & 0xff) * ab + 128;
+        let tg = ((pa >> 8) & 0xff) * aa + ((pb >> 8) & 0xff) * ab + 128;
+        let tb = (pa & 0xff) * aa + (pb & 0xff) * ab + 128;
+        let r = (tr + (tr >> 8)) >> 8;
+        let g = (tg + (tg >> 8)) >> 8;
+        let bl = (tb + (tb >> 8)) >> 8;
+        *d = 0xff000000 | (r << 16) | (g << 8) | bl;
+    }
+}
+
+/// Fast zero-allocation onion-skin blend between two equal-sized buffers (live viewport).
+pub fn blend_into(a: &Image, b: &Image, alpha_b: u8, out: &mut Image) {
+    if a.w != b.w || a.h != b.h || out.w != a.w || out.h != a.h {
+        return;
+    }
+    blend_slice(&mut out.pixels, &a.pixels, &b.pixels, alpha_b);
+}
+
 /// Onion-skin blend between A (`alpha_b == 0`) and offset-aligned B (`alpha_b == 255`).
 pub fn blend(a: &Image, b: &Image, alpha_b: u8, offset: (i32, i32)) -> Result<Image, String> {
     same_size(a, b)?;
     let (dx, dy) = offset;
     let mut out = Image::new(a.w, a.h, 0x161a24)?;
-    let ab = u32::from(alpha_b);
-    let aa = 255 - ab;
+    if offset == (0, 0) {
+        blend_slice(&mut out.pixels, &a.pixels, &b.pixels, alpha_b);
+        return Ok(out);
+    }
+    let w = a.w as usize;
+    let x0 = dx.max(0) as usize;
+    let x1 = (a.w + dx).min(a.w).max(0) as usize;
+    let bx0 = (x0 as i32 - dx) as usize;
     for y in 0..a.h {
         let by = y - dy;
-        let row_a = &a.pixels[(y * a.w) as usize..((y + 1) * a.w) as usize];
-        let dest = &mut out.pixels[(y * a.w) as usize..((y + 1) * a.w) as usize];
-        if !(0..b.h).contains(&by) {
+        let row_a = &a.pixels[y as usize * w..(y as usize + 1) * w];
+        let dest = &mut out.pixels[y as usize * w..(y as usize + 1) * w];
+        if !(0..b.h).contains(&by) || x1 <= x0 {
             dest.copy_from_slice(row_a);
             continue;
         }
-        let row_b = &b.pixels[(by * b.w) as usize..((by + 1) * b.w) as usize];
-        for x in 0..a.w {
-            let bx = x - dx;
-            let pa = row_a[x as usize];
-            if !(0..b.w).contains(&bx) {
-                dest[x as usize] = pa;
-                continue;
-            }
-            let pb = row_b[bx as usize];
-            let r = (((pa >> 16) & 0xff) * aa + ((pb >> 16) & 0xff) * ab + 127) / 255;
-            let g = (((pa >> 8) & 0xff) * aa + ((pb >> 8) & 0xff) * ab + 127) / 255;
-            let bl = ((pa & 0xff) * aa + (pb & 0xff) * ab + 127) / 255;
-            dest[x as usize] = 0xff000000 | (r << 16) | (g << 8) | bl;
+        if x0 > 0 {
+            dest[..x0].copy_from_slice(&row_a[..x0]);
         }
+        if x1 < w {
+            dest[x1..].copy_from_slice(&row_a[x1..]);
+        }
+        let span = x1 - x0;
+        let row_b = &b.pixels[by as usize * w + bx0..by as usize * w + bx0 + span];
+        blend_slice(&mut dest[x0..x1], &row_a[x0..x1], row_b, alpha_b);
     }
     Ok(out)
 }

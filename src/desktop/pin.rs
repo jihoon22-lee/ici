@@ -259,51 +259,51 @@ impl Pin {
         self.image
             .pixel(view.map(local, self.image.w, self.image.h))
     }
+}
 
-    fn popup_menu(&self, total_pins: usize) -> u32 {
-        if cfg!(test) {
-            return 0;
+pub fn popup_menu(hwnd: HWND, collapsed: bool, total_pins: usize) -> u32 {
+    if cfg!(test) {
+        return 0;
+    }
+    unsafe {
+        let h = CreatePopupMenu();
+        let append = |id: u32, s: &str, flags: u32| {
+            AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
+        };
+        append(PIN_COPY, "원본 해상도로 복사   (Ctrl+클릭)", 0);
+        append(PIN_SAVE, "PNG 저장…   (Ctrl+S)", 0);
+        append(PIN_OCR, "글자 읽기 (OCR)   (T)", 0);
+        append(PIN_EDIT, "다시 편집   (E)", 0);
+        append(0, "", MF_SEPARATOR);
+        append(PIN_THROUGH, "클릭 투과 켜기   (트레이에서 해제)", 0);
+        append(
+            PIN_COLLAPSE,
+            if collapsed {
+                "펼치기   (더블클릭)"
+            } else {
+                "접기   (더블클릭)"
+            },
+            0,
+        );
+        append(0, "", MF_SEPARATOR);
+        append(PIN_CLOSE, "이 고정 창 닫기   (Esc)", 0);
+        if total_pins > 1 {
+            append(PIN_CLOSE_ALL, &format!("모두 닫기  ({total_pins})"), 0);
         }
-        unsafe {
-            let h = CreatePopupMenu();
-            let append = |id: u32, s: &str, flags: u32| {
-                AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
-            };
-            append(PIN_COPY, "원본 해상도로 복사   (Ctrl+클릭)", 0);
-            append(PIN_SAVE, "PNG 저장…   (Ctrl+S)", 0);
-            append(PIN_OCR, "글자 읽기 (OCR)   (T)", 0);
-            append(PIN_EDIT, "다시 편집   (E)", 0);
-            append(0, "", MF_SEPARATOR);
-            append(PIN_THROUGH, "클릭 투과 켜기   (트레이에서 해제)", 0);
-            append(
-                PIN_COLLAPSE,
-                if self.collapsed {
-                    "펼치기   (더블클릭)"
-                } else {
-                    "접기   (더블클릭)"
-                },
-                0,
-            );
-            append(0, "", MF_SEPARATOR);
-            append(PIN_CLOSE, "이 고정 창 닫기   (Esc)", 0);
-            if total_pins > 1 {
-                append(PIN_CLOSE_ALL, &format!("모두 닫기  ({total_pins})"), 0);
-            }
-            let pos = cursor();
-            SetForegroundWindow(self.hwnd);
-            let id = TrackPopupMenu(
-                h,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pos.x,
-                pos.y,
-                0,
-                self.hwnd,
-                null_mut(),
-            );
-            DestroyMenu(h);
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            id as _
-        }
+        let pos = cursor();
+        SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(
+            h,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pos.x,
+            pos.y,
+            0,
+            hwnd,
+            null_mut(),
+        );
+        DestroyMenu(h);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        id as _
     }
 }
 
@@ -369,7 +369,10 @@ impl App {
         Ok(())
     }
 
-    fn pin_action(&mut self, idx: usize, cmd: u32) -> Result<(), String> {
+    pub(super) fn pin_action_by_hwnd(&mut self, hwnd: HWND, cmd: u32) -> Result<(), String> {
+        let Some(idx) = self.pins.iter().position(|p| p.hwnd == hwnd) else {
+            return Ok(());
+        };
         match cmd {
             PIN_COPY => {
                 output::copy_image(self.hwnd, &self.pins[idx].image)?;
@@ -377,20 +380,19 @@ impl App {
                     .update(false, self.s.pending(), "고정 이미지를 복사했습니다.");
             }
             PIN_SAVE => {
-                let img = self.pins[idx].image.clone();
-                if let Some(name) = output::choose(self.hwnd, true, "ici-pin")? {
-                    ici::save::save_png(&name, &img)?;
-                    self.tray
-                        .update(false, self.s.pending(), "고정 이미지를 PNG로 저장했습니다.");
-                }
+                self.pending_modal = Some(Modal::SaveFile {
+                    owner: self.hwnd,
+                    prefix: "ici-pin",
+                    pin_hwnd: Some(hwnd),
+                });
             }
             PIN_OCR => {
                 let img = self.pins[idx].image.clone();
-                self.open_image_directly(img, true)?;
+                self.open_image_directly(img, true, true)?;
             }
             PIN_EDIT => {
                 let img = self.pins[idx].image.clone();
-                self.open_image_directly(img, false)?;
+                self.open_image_directly(img, false, true)?;
             }
             PIN_THROUGH => {
                 self.pins[idx].set_click_through(true);
@@ -424,10 +426,11 @@ impl App {
                 self.pins.remove(idx);
             }
             WM_RBUTTONUP => {
-                let cmd = self.pins[idx].popup_menu(self.pins.len());
-                if cmd != 0 {
-                    self.pin_action(idx, cmd)?;
-                }
+                self.pending_modal = Some(Modal::PinMenu {
+                    hwnd,
+                    collapsed: self.pins[idx].collapsed,
+                    total_pins: self.pins.len(),
+                });
             }
             WM_LBUTTONDBLCLK => {
                 self.pins[idx].toggle_collapse()?;
@@ -436,9 +439,9 @@ impl App {
                 VK_ESCAPE => {
                     self.pins.remove(idx);
                 }
-                0x53 if control => self.pin_action(idx, PIN_SAVE)?,
-                0x54 => self.pin_action(idx, PIN_OCR)?,
-                0x45 => self.pin_action(idx, PIN_EDIT)?,
+                0x53 if control => self.pin_action_by_hwnd(hwnd, PIN_SAVE)?,
+                0x54 => self.pin_action_by_hwnd(hwnd, PIN_OCR)?,
+                0x45 => self.pin_action_by_hwnd(hwnd, PIN_EDIT)?,
                 0x43 => {
                     if let Some(rgb) = self.pins[idx].sample_cursor_rgb() {
                         let hex = format!("#{rgb:06X}");
@@ -453,7 +456,7 @@ impl App {
                 _ => return Ok(false),
             },
             WM_LBUTTONDOWN if control => {
-                self.pin_action(idx, PIN_COPY)?;
+                self.pin_action_by_hwnd(hwnd, PIN_COPY)?;
             }
             WM_LBUTTONDOWN => unsafe {
                 let p = cursor();

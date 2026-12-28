@@ -369,7 +369,7 @@ enum HistoryOp {
     Delete { idx: usize, edit: Edit },
 }
 
-const CHECKPOINT_STRIDE: usize = 32;
+const CHECKPOINT_STRIDE: usize = 16;
 
 pub struct Shot {
     src: Rc<Image>,
@@ -377,7 +377,7 @@ pub struct Shot {
     history: Vec<HistoryOp>,
     redo: Vec<HistoryOp>,
     visible: Option<Rc<Image>>,
-    checkpoint: Option<(usize, Rc<Image>)>,
+    checkpoints: Vec<(usize, Rc<Image>)>,
     selected: Option<usize>,
     pub note: String,
 }
@@ -390,10 +390,33 @@ impl Shot {
             history: Vec::new(),
             redo: Vec::new(),
             visible: None,
-            checkpoint: None,
+            checkpoints: Vec::new(),
             selected: None,
             note: String::new(),
         }
+    }
+
+    fn max_checkpoints(&self) -> usize {
+        if self.src.pixels.len() > 2_500_000 {
+            2
+        } else {
+            6
+        }
+    }
+
+    fn record_checkpoint(&mut self, len: usize, img: Rc<Image>) {
+        if len == 0 || !len.is_multiple_of(CHECKPOINT_STRIDE) {
+            return;
+        }
+        if let Some(existing) = self.checkpoints.iter_mut().find(|(l, _)| *l == len) {
+            existing.1 = img;
+            return;
+        }
+        let max = self.max_checkpoints();
+        if self.checkpoints.len() >= max {
+            self.checkpoints.remove(0);
+        }
+        self.checkpoints.push((len, img));
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -481,7 +504,12 @@ impl Shot {
         let Some(idx) = self.selected() else {
             return false;
         };
-        if idx < self.editable_start() || self.history.len() >= 300 {
+        let can_coalesce = self.redo.is_empty()
+            && matches!(
+                self.history.last(),
+                Some(HistoryOp::Move { idx: last, .. }) if *last == idx
+            );
+        if idx < self.editable_start() || (!can_coalesce && self.history.len() >= 300) {
             return false;
         }
         self.marks[idx].mark.translate(dx, dy);
@@ -489,8 +517,22 @@ impl Shot {
             self.marks[idx].mark.translate(-dx, -dy);
             return false;
         }
-        self.history.push(HistoryOp::Move { idx, dx, dy });
-        self.redo.clear();
+        if can_coalesce
+            && let Some(HistoryOp::Move {
+                dx: prev_dx,
+                dy: prev_dy,
+                ..
+            }) = self.history.last_mut()
+        {
+            *prev_dx += dx;
+            *prev_dy += dy;
+            if *prev_dx == 0 && *prev_dy == 0 {
+                self.history.pop();
+            }
+        } else {
+            self.history.push(HistoryOp::Move { idx, dx, dy });
+            self.redo.clear();
+        }
         true
     }
 
@@ -534,18 +576,18 @@ impl Shot {
             edit.mark.styled(Rc::make_mut(&mut next), edit.ink, number);
         }
         self.marks.push(edit);
-        if self.marks.len().is_multiple_of(CHECKPOINT_STRIDE) {
-            self.checkpoint = Some((self.marks.len(), next.clone()));
-        }
+        let len = self.marks.len();
+        self.record_checkpoint(len, next.clone());
         self.visible = Some(next);
         true
     }
 
     fn rebuild_from(&mut self, changed_idx: usize) -> Result<(), ()> {
         let use_cp = self
-            .checkpoint
-            .as_ref()
-            .filter(|(len, _)| *len <= changed_idx && *len <= self.marks.len())
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|(len, _)| *len <= changed_idx && *len <= self.marks.len())
             .cloned();
         let (start, base_img) = match use_cp {
             Some((len, img)) => (len, img),
@@ -556,7 +598,9 @@ impl Shot {
             .filter(|e| e.mark.tool == Tool::Number)
             .count();
         let mut current = base_img;
-        for edit in &self.marks[start..] {
+        let save_cps = self.marks.len() - start >= CHECKPOINT_STRIDE * 2;
+        let mut rebuilt_cps: Vec<(usize, Rc<Image>)> = Vec::new();
+        for (offset, edit) in self.marks[start..].iter().enumerate() {
             if edit.mark.tool == Tool::Trim {
                 let Some(crop) = current.crop(Area::span(edit.mark.a, edit.mark.b)) else {
                     return Err(());
@@ -575,16 +619,19 @@ impl Shot {
                 edit.mark
                     .styled(Rc::make_mut(&mut current), edit.ink, number_count);
             }
+            let len = start + offset + 1;
+            if save_cps && len.is_multiple_of(CHECKPOINT_STRIDE) && len < self.marks.len() {
+                rebuilt_cps.push((len, current.clone()));
+            }
         }
         self.visible = if self.marks.is_empty() {
             None
         } else {
             Some(current)
         };
-        if let Some((len, _)) = &self.checkpoint
-            && *len > changed_idx
-        {
-            self.checkpoint = None;
+        self.checkpoints.retain(|(len, _)| *len <= changed_idx);
+        for (len, img) in rebuilt_cps {
+            self.record_checkpoint(len, img);
         }
         Ok(())
     }
@@ -826,9 +873,21 @@ mod history_tests {
         assert_eq!(s.visible().pixel(Point::new(20, 20)), Some(0x151925));
         assert_eq!(s.visible().pixel(Point::new(60, 20)), Some(0xf0f0f0));
 
+        // Consecutive 1px nudges coalesce into a single undoable move.
+        s.select(Some(0));
+        let before = s.count();
+        for _ in 0..10 {
+            assert!(s.move_selected(2, 0));
+        }
+        assert_eq!(s.count(), before + 1);
+        assert_eq!(s.visible().pixel(Point::new(40, 20)), Some(0x151925));
+        assert!(s.undo());
+        assert_eq!(s.visible().pixel(Point::new(20, 20)), Some(0x151925));
+        assert_eq!(s.visible().pixel(Point::new(40, 20)), Some(0xf0f0f0));
+
         // Redo moves it again, then delete only the number badge.
         assert!(s.redo());
-        assert_eq!(s.visible().pixel(Point::new(60, 20)), Some(0x151925));
+        assert_eq!(s.visible().pixel(Point::new(40, 20)), Some(0x151925));
         s.select(Some(1));
         assert!(s.delete_selected());
         assert_eq!(s.next_number(), 1);

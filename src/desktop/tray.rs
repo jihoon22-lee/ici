@@ -107,6 +107,9 @@ impl Tray {
     pub fn shortcut(&self) -> &'static str {
         self.key.map(|k| KEYS[k].0).unwrap_or("트레이 아이콘 클릭")
     }
+    pub fn active_key(&self) -> Option<usize> {
+        self.key
+    }
     pub fn set_key(&mut self, index: usize) -> bool {
         if self.key == Some(index) {
             return true;
@@ -154,79 +157,85 @@ impl Tray {
         }
         unsafe { Shell_NotifyIconW(if first { NIM_ADD } else { NIM_MODIFY }, &self.data) != 0 }
     }
-    pub fn menu(
-        &self,
-        pending: bool,
-        waiting: bool,
-        pins: usize,
-        has_through_pins: bool,
-        has_last_region: bool,
-    ) -> u32 {
-        unsafe {
-            let h = CreatePopupMenu();
-            let append = |id: u32, s: &str, flags: u32| {
-                AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
-            };
-            if waiting {
-                append(STOP, "화면 선택 취소", 0);
-            } else {
-                append(
-                    CALL,
-                    if pending {
-                        "B 참고 화면 선택"
-                    } else {
-                        "화면 선택"
-                    },
-                    0,
-                );
-                if has_last_region {
-                    append(REPEAT, "같은 위치 다시 선택", 0);
-                }
-                append(DELAY, "3초 뒤 화면 선택", 0);
-                append(PASTE, "클립보드 이미지 열기", 0);
-                append(OPEN, "이미지 파일 열기…", 0);
-                if pending {
-                    append(CANCEL, "참고 선택 취소 · A로 돌아가기", 0)
-                } else {
-                    append(SAMPLE, "샘플로 연습", 0)
-                }
-            }
-            if has_through_pins {
-                append(RESTORE_PINS, "고정 창 클릭 투과 해제", 0);
-            }
-            if pins > 0 {
-                append(CLEAR_PINS, &format!("고정 창 모두 닫기  ({pins})"), 0);
-            }
-            append(0, "", MF_SEPARATOR);
-            for (i, (s, _, _)) in KEYS.iter().enumerate() {
-                append(
-                    KEY + i as u32,
-                    s,
-                    if self.key == Some(i) { MF_CHECKED } else { 0 },
-                );
-            }
-            append(0, "", MF_SEPARATOR);
+}
+
+pub struct MenuState {
+    pub pending: bool,
+    pub waiting: bool,
+    pub pins: usize,
+    pub has_through_pins: bool,
+    pub has_last_region: bool,
+}
+
+pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u32 {
+    unsafe {
+        let h = CreatePopupMenu();
+        let append = |id: u32, s: &str, flags: u32| {
+            AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
+        };
+        if state.waiting {
+            append(STOP, "화면 선택 취소", 0);
+        } else {
             append(
-                HELP,
-                concat!("사용법   ·   ici ", env!("CARGO_PKG_VERSION")),
+                CALL,
+                if state.pending {
+                    "B 참고 화면 선택"
+                } else {
+                    "화면 선택"
+                },
                 0,
             );
-            append(EXIT, "ici 종료", 0);
-            let pos = cursor();
-            SetForegroundWindow(self.data.hWnd);
-            let id = TrackPopupMenu(
-                h,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pos.x,
-                pos.y,
-                0,
-                self.data.hWnd,
-                null_mut(),
-            );
-            DestroyMenu(h);
-            PostMessageW(self.data.hWnd, WM_NULL, 0, 0);
-            id as _
+            if state.has_last_region {
+                append(REPEAT, "같은 위치 다시 선택", 0);
+            }
+            append(DELAY, "3초 뒤 화면 선택", 0);
+            append(PASTE, "클립보드 이미지 열기", 0);
+            append(OPEN, "이미지 파일 열기…", 0);
+            if state.pending {
+                append(CANCEL, "참고 선택 취소 · A로 돌아가기", 0)
+            } else {
+                append(SAMPLE, "샘플로 연습", 0)
+            }
         }
+        if state.has_through_pins {
+            append(RESTORE_PINS, "고정 창 클릭 투과 해제", 0);
+        }
+        if state.pins > 0 {
+            append(
+                CLEAR_PINS,
+                &format!("고정 창 모두 닫기  ({})", state.pins),
+                0,
+            );
+        }
+        append(0, "", MF_SEPARATOR);
+        for (i, (s, _, _)) in KEYS.iter().enumerate() {
+            append(
+                KEY + i as u32,
+                s,
+                if active_key == Some(i) { MF_CHECKED } else { 0 },
+            );
+        }
+        append(0, "", MF_SEPARATOR);
+        append(
+            HELP,
+            concat!("사용법   ·   ici ", env!("CARGO_PKG_VERSION")),
+            0,
+        );
+        append(EXIT, "ici 종료", 0);
+        let pos = cursor();
+        SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(
+            h,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pos.x,
+            pos.y,
+            0,
+            hwnd,
+            null_mut(),
+        );
+        DestroyMenu(h);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        id as _
     }
 }
 impl Drop for Tray {

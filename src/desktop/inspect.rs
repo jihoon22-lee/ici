@@ -30,7 +30,6 @@ pub struct Inspect {
     pub offset: (i32, i32),
     pub tolerance: u8,
     diff: Option<(Rc<Image>, Difference)>,
-    onion_cache: Option<Rc<Image>>,
 }
 
 impl Inspect {
@@ -61,7 +60,6 @@ impl Inspect {
             flicker_b: false,
             offset: (0, 0),
             diff: None,
-            onion_cache: None,
             tolerance: 0,
             right_preview: OnceCell::new(),
         })
@@ -93,11 +91,6 @@ impl Inspect {
                 .diff
                 .as_ref()
                 .map_or_else(|| self.left.clone(), |(img, _)| img.clone()),
-            InspectMode::Onion => self
-                .onion_cache
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| self.left.clone()),
             InspectMode::Flicker => {
                 if self.flicker_b {
                     self.right_aligned.clone()
@@ -105,7 +98,7 @@ impl Inspect {
                     self.left.clone()
                 }
             }
-            InspectMode::Split => self.left.clone(),
+            InspectMode::Split | InspectMode::Onion => self.left.clone(),
         }
     }
 
@@ -131,13 +124,6 @@ impl Inspect {
                     self.tolerance = tolerance;
                 }
             }
-            InspectMode::Onion => {
-                if self.onion_cache.is_none() {
-                    let img =
-                        compare::blend(&self.left, &self.right, self.onion_alpha, self.offset)?;
-                    self.onion_cache = Some(Rc::new(img));
-                }
-            }
             InspectMode::Flicker => {
                 if self.mode == InspectMode::Flicker {
                     self.flicker_b = !self.flicker_b;
@@ -145,7 +131,7 @@ impl Inspect {
                     self.flicker_b = true;
                 }
             }
-            InspectMode::Split => {}
+            InspectMode::Split | InspectMode::Onion => {}
         }
         self.mode = mode;
         Ok(())
@@ -157,12 +143,9 @@ impl Inspect {
         self.mode = InspectMode::Split;
     }
 
-    pub fn set_onion_alpha(&mut self, alpha: u8) -> Result<(), String> {
+    pub fn set_onion_alpha(&mut self, alpha: u8) {
         self.onion_alpha = alpha;
-        let img = compare::blend(&self.left, &self.right, self.onion_alpha, self.offset)?;
-        self.onion_cache = Some(Rc::new(img));
         self.mode = InspectMode::Onion;
-        Ok(())
     }
 
     pub fn set_offset(&mut self, offset: (i32, i32)) -> Result<(), String> {
@@ -177,10 +160,8 @@ impl Inspect {
         self.right_aligned = Rc::new(compare::shifted(&self.right, clamped, BG)?);
         self.right_preview.take();
         self.diff = None;
-        self.onion_cache = None;
-        let current = self.mode;
-        if matches!(current, InspectMode::Diff | InspectMode::Onion) {
-            self.set_mode(current, false)?;
+        if self.mode == InspectMode::Diff {
+            self.set_mode(InspectMode::Diff, false)?;
         }
         Ok(())
     }
@@ -199,16 +180,18 @@ impl Inspect {
     }
 
     pub fn output(&self) -> Result<Image, String> {
-        if self.mode == InspectMode::Split {
-            compare::wipe_oriented(
+        match self.mode {
+            InspectMode::Split => compare::wipe_oriented(
                 &self.left,
                 &self.right,
                 self.split,
                 self.horizontal,
                 self.offset,
-            )
-        } else {
-            Ok((*self.view()).clone())
+            ),
+            InspectMode::Onion => {
+                compare::blend(&self.left, &self.right, self.onion_alpha, self.offset)
+            }
+            _ => Ok((*self.view()).clone()),
         }
     }
 

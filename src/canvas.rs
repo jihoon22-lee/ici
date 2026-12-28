@@ -105,11 +105,16 @@ fn cov_alpha(dist: f32, max_alpha: u8) -> u8 {
     }
 }
 
+#[inline(always)]
+fn len2d(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
 #[inline]
 fn rrect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    len2d(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
 impl<'a> Canvas<'a> {
@@ -254,33 +259,62 @@ impl<'a> Canvas<'a> {
         let hy = (a.h as f32 * 0.5 - half_t).max(0.0);
         let inner_r = (r - half_t).max(0.0);
         let pad = (thickness.ceil() as i32 + 2).max(2);
-        let hole_x0 = a.x + pad;
-        let hole_x1 = a.right() - pad;
-        let hole_y0 = a.y + pad;
-        let hole_y1 = a.bottom() - pad;
+        let corner = (r.ceil() as i32 + 1).max(pad);
+        let side_x0 = (a.x + pad).min(clip.right());
+        let side_x1 = (a.right() - pad).max(clip.x);
+        let corner_x0 = (a.x + corner).min(clip.right());
+        let corner_x1 = (a.right() - corner).max(clip.x);
+        let inner_y0 = a.y + pad;
+        let inner_y1 = a.bottom() - pad;
+        let mid_y0 = a.y + corner;
+        let mid_y1 = a.bottom() - corner;
+        let solid = 0xff000000 | (rgb & 0xffffff);
 
         for y in clip.y..clip.bottom() {
             let py = y as f32 + 0.5;
             let row = (y * self.w) as usize;
-            let in_mid_y = y >= hole_y0 && y < hole_y1 && hole_x0 < hole_x1;
-            let mut paint_x = |x: i32| {
+            let row_px = &mut self.pixels[row..row + self.w as usize];
+            let paint_x = |row_px: &mut [u32], x: i32| {
                 let d = rrect_sdf(x as f32 + 0.5, py, cx, cy, hx, hy, inner_r).abs() - half_t;
                 let a_px = cov_alpha(d, alpha);
                 if a_px != 0 {
-                    self.pixels[row + x as usize] =
-                        blend_px(self.pixels[row + x as usize], rgb, a_px);
+                    row_px[x as usize] = blend_px(row_px[x as usize], rgb, a_px);
                 }
             };
-            if in_mid_y {
-                for x in clip.x..hole_x0.min(clip.right()) {
-                    paint_x(x);
+            if y >= mid_y0 && y < mid_y1 && side_x0 < side_x1 {
+                for x in clip.x..side_x0 {
+                    paint_x(row_px, x);
                 }
-                for x in hole_x1.max(clip.x)..clip.right() {
-                    paint_x(x);
+                for x in side_x1..clip.right() {
+                    paint_x(row_px, x);
+                }
+            } else if y >= inner_y0 && y < inner_y1 && corner_x0 < corner_x1 {
+                for x in clip.x..corner_x0 {
+                    paint_x(row_px, x);
+                }
+                for x in corner_x1..clip.right() {
+                    paint_x(row_px, x);
                 }
             } else {
-                for x in clip.x..clip.right() {
-                    paint_x(x);
+                let span_x0 = corner_x0.max(clip.x);
+                let span_x1 = corner_x1.min(clip.right());
+                for x in clip.x..span_x0 {
+                    paint_x(row_px, x);
+                }
+                if span_x0 < span_x1 {
+                    let d_row = ((py - cy).abs() - hy).abs() - half_t;
+                    let a_row = cov_alpha(d_row, alpha);
+                    if a_row == 255 {
+                        row_px[span_x0 as usize..span_x1 as usize].fill(solid);
+                    } else if a_row != 0 {
+                        for p in &mut row_px[span_x0 as usize..span_x1 as usize] {
+                            *p = blend_px(*p, rgb, a_row);
+                        }
+                    }
+                }
+                let right_start = span_x1.max(span_x0);
+                for x in right_start..clip.right() {
+                    paint_x(row_px, x);
                 }
             }
         }
@@ -308,36 +342,56 @@ impl<'a> Canvas<'a> {
         let hy = target.h as f32 * 0.5;
         let inv = 1.0 / spread as f32;
         let ri = r.ceil() as i32 + 1;
-        let occ_x0 = a.x + ri;
-        let occ_x1 = a.right() - ri;
+        let occ_x0 = (a.x + ri).max(clip.x);
+        let occ_x1 = (a.right() - ri).min(clip.right());
         let occ_y0 = a.y + ri;
         let occ_y1 = a.bottom() - ri;
+        let spread_f = spread as f32;
+        let max_a = f32::from(max_alpha);
 
         for y in clip.y..clip.bottom() {
             let py = y as f32 + 0.5;
             let row = (y * self.w) as usize;
+            let row_px = &mut self.pixels[row..row + self.w as usize];
             let skip_mid = y >= occ_y0 && y < occ_y1 && occ_x0 < occ_x1;
-            let mut paint_x = |x: i32| {
+            let paint_x = |row_px: &mut [u32], x: i32| {
                 let d = rrect_sdf(x as f32 + 0.5, py, cx, cy, hx, hy, r);
-                if d < spread as f32 {
+                if d < spread_f {
                     let t = (1.0 - (d.max(0.0) * inv)).clamp(0.0, 1.0);
-                    let alpha = (t * t * f32::from(max_alpha) + 0.5) as u8;
+                    let alpha = (t * t * max_a + 0.5) as u8;
                     if alpha != 0 {
-                        self.pixels[row + x as usize] =
-                            blend_px(self.pixels[row + x as usize], 0x05070c, alpha);
+                        row_px[x as usize] = blend_px(row_px[x as usize], 0x05070c, alpha);
                     }
                 }
             };
             if skip_mid {
-                for x in clip.x..occ_x0.min(clip.right()) {
-                    paint_x(x);
+                for x in clip.x..occ_x0 {
+                    paint_x(row_px, x);
                 }
-                for x in occ_x1.max(clip.x)..clip.right() {
-                    paint_x(x);
+                for x in occ_x1..clip.right() {
+                    paint_x(row_px, x);
+                }
+            } else if occ_x0 < occ_x1 {
+                for x in clip.x..occ_x0 {
+                    paint_x(row_px, x);
+                }
+                // Straight horizontal shadow band: distance depends only on `py`.
+                let d_row = (py - cy).abs() - hy;
+                if d_row < spread_f {
+                    let t = (1.0 - (d_row.max(0.0) * inv)).clamp(0.0, 1.0);
+                    let alpha = (t * t * max_a + 0.5) as u8;
+                    if alpha != 0 {
+                        for p in &mut row_px[occ_x0 as usize..occ_x1 as usize] {
+                            *p = blend_px(*p, 0x05070c, alpha);
+                        }
+                    }
+                }
+                for x in occ_x1..clip.right() {
+                    paint_x(row_px, x);
                 }
             } else {
                 for x in clip.x..clip.right() {
-                    paint_x(x);
+                    paint_x(row_px, x);
                 }
             }
         }
@@ -356,7 +410,7 @@ impl<'a> Canvas<'a> {
             let row = (y * self.w) as usize;
             for x in x0..x1 {
                 let dx = (x as f32 + 0.5) - cx;
-                let d = dx.hypot(dy) - radius;
+                let d = len2d(dx, dy) - radius;
                 let a_px = cov_alpha(d, alpha);
                 if a_px != 0 {
                     self.pixels[row + x as usize] =
@@ -389,7 +443,7 @@ impl<'a> Canvas<'a> {
             let row = (y * self.w) as usize;
             for x in x0..x1 {
                 let dx = (x as f32 + 0.5) - cx;
-                let d = (dx.hypot(dy) - radius).abs() - half_t;
+                let d = (len2d(dx, dy) - radius).abs() - half_t;
                 let a_px = cov_alpha(d, alpha);
                 if a_px != 0 {
                     self.pixels[row + x as usize] =
@@ -399,7 +453,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Anti-aliased line segment with rounded caps via exact point-to-segment SDF.
+    /// Anti-aliased line segment with rounded caps via exact scanline-clipped SDF.
     pub fn stroke_capsule(
         &mut self,
         a: (f32, f32),
@@ -419,25 +473,49 @@ impl<'a> Canvas<'a> {
         let abx = b.0 - a.0;
         let aby = b.1 - a.1;
         let ab_len2 = abx * abx + aby * aby;
+        let inv_len2 = if ab_len2 > 1e-6 { 1.0 / ab_len2 } else { 0.0 };
+        let inv_aby = (aby.abs() > 1e-3).then(|| 1.0 / aby);
+        let outer2 = (radius + 0.5) * (radius + 0.5);
+        let inner = (radius - 0.5).max(0.0);
+        let inner2 = inner * inner;
+        let solid = 0xff000000 | (rgb & 0xffffff);
         for y in y0..y1 {
             let py = y as f32 + 0.5;
+            let (rx0, rx1) = if let Some(inv_y) = inv_aby {
+                let t0 = ((py - pad - a.1) * inv_y).clamp(0.0, 1.0);
+                let t1 = ((py + pad - a.1) * inv_y).clamp(0.0, 1.0);
+                let xa = a.0 + abx * t0;
+                let xb = a.0 + abx * t1;
+                (
+                    ((xa.min(xb) - pad).floor() as i32).max(x0),
+                    ((xa.max(xb) + pad).ceil() as i32).min(x1),
+                )
+            } else {
+                (x0, x1)
+            };
+            let apy = py - a.1;
             let row = (y * self.w) as usize;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let apx = px - a.0;
-                let apy = py - a.1;
-                let t = if ab_len2 > 1e-6 {
-                    ((apx * abx + apy * aby) / ab_len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+            let row_px = &mut self.pixels[row..row + self.w as usize];
+            for x in rx0..rx1 {
+                let apx = (x as f32 + 0.5) - a.0;
+                let t = ((apx * abx + apy * aby) * inv_len2).clamp(0.0, 1.0);
                 let dx = apx - abx * t;
                 let dy = apy - aby * t;
-                let d = dx.hypot(dy) - radius;
-                let a_px = cov_alpha(d, alpha);
-                if a_px != 0 {
-                    self.pixels[row + x as usize] =
-                        blend_px(self.pixels[row + x as usize], rgb, a_px);
+                let d2 = dx * dx + dy * dy;
+                if d2 >= outer2 {
+                    continue;
+                }
+                if d2 <= inner2 {
+                    row_px[x as usize] = if alpha == 255 {
+                        solid
+                    } else {
+                        blend_px(row_px[x as usize], rgb, alpha)
+                    };
+                } else {
+                    let a_px = cov_alpha(d2.sqrt() - radius, alpha);
+                    if a_px != 0 {
+                        row_px[x as usize] = blend_px(row_px[x as usize], rgb, a_px);
+                    }
                 }
             }
         }
@@ -456,25 +534,45 @@ impl<'a> Canvas<'a> {
         let abx = b.0 - a.0;
         let aby = b.1 - a.1;
         let ab_len2 = abx * abx + aby * aby;
+        let inv_len2 = if ab_len2 > 1e-6 { 1.0 / ab_len2 } else { 0.0 };
+        let inv_aby = (aby.abs() > 1e-3).then(|| 1.0 / aby);
+        let outer2 = (radius + 0.5) * (radius + 0.5);
+        let inner = (radius - 0.5).max(0.0);
+        let inner2 = inner * inner;
         for y in y0..y1 {
             let py = y as f32 + 0.5;
+            let (rx0, rx1) = if let Some(inv_y) = inv_aby {
+                let t0 = ((py - pad - a.1) * inv_y).clamp(0.0, 1.0);
+                let t1 = ((py + pad - a.1) * inv_y).clamp(0.0, 1.0);
+                let xa = a.0 + abx * t0;
+                let xb = a.0 + abx * t1;
+                (
+                    ((xa.min(xb) - pad).floor() as i32).max(x0),
+                    ((xa.max(xb) + pad).ceil() as i32).min(x1),
+                )
+            } else {
+                (x0, x1)
+            };
+            let apy = py - a.1;
             let row = (y * self.w) as usize;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let apx = px - a.0;
-                let apy = py - a.1;
-                let t = if ab_len2 > 1e-6 {
-                    ((apx * abx + apy * aby) / ab_len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+            let row_px = &mut self.pixels[row..row + self.w as usize];
+            for x in rx0..rx1 {
+                let apx = (x as f32 + 0.5) - a.0;
+                let t = ((apx * abx + apy * aby) * inv_len2).clamp(0.0, 1.0);
                 let dx = apx - abx * t;
                 let dy = apy - aby * t;
-                let d = dx.hypot(dy) - radius;
-                let strength = cov_alpha(d, 190);
+                let d2 = dx * dx + dy * dy;
+                if d2 >= outer2 {
+                    continue;
+                }
+                let strength = if d2 <= inner2 {
+                    190
+                } else {
+                    cov_alpha(d2.sqrt() - radius, 190)
+                };
                 if strength != 0 {
-                    let dst = self.pixels[row + x as usize];
-                    self.pixels[row + x as usize] = multiply_tint_px(dst, rgb, strength);
+                    let dst = row_px[x as usize];
+                    row_px[x as usize] = multiply_tint_px(dst, rgb, strength);
                 }
             }
         }
@@ -1140,6 +1238,68 @@ mod tests {
             // Corner pixel is transparent; center is opaque.
             assert_eq!(icon[0] >> 24, 0);
             assert_eq!(icon[(size * size / 2 + size / 2) as usize] >> 24, 255);
+        }
+    }
+
+    #[test]
+    fn stroke_rounded_rect_covers_large_radius_corners_cleanly() {
+        let mut img = Image::new(160, 44, 0x14171e).unwrap();
+        let mut c = Canvas::from_image(&mut img);
+        c.stroke_rounded_rect(Area::new(4, 4, 152, 36), 18.0, 1.2, 0x92f1bf, 255);
+        // All four 45-degree corner arc points on a radius-18 pill must be painted.
+        for pt in [
+            Point::new(9, 9),
+            Point::new(150, 9),
+            Point::new(9, 34),
+            Point::new(150, 34),
+            Point::new(80, 4),
+            Point::new(80, 39),
+        ] {
+            assert_ne!(
+                img.pixel(pt),
+                Some(0x14171e),
+                "corner/edge pixel {:?} was clipped",
+                pt
+            );
+        }
+        // Center remains untouched background.
+        assert_eq!(img.pixel(Point::new(80, 22)), Some(0x14171e));
+    }
+
+    #[test]
+    fn scanline_capsule_matches_exact_sdf_across_orientations() {
+        let cases = [
+            ((8.5, 8.5), (54.5, 52.5), 4.0),
+            ((54.5, 10.5), (10.5, 50.5), 3.5),
+            ((12.0, 30.0), (52.0, 30.0), 3.0),
+            ((30.0, 10.0), (30.0, 54.0), 3.0),
+            ((32.0, 32.0), (32.0, 32.0), 5.0),
+        ];
+        for (a, b, r) in cases {
+            let mut fast = Image::new(64, 64, 0x14171e).unwrap();
+            Canvas::from_image(&mut fast).stroke_capsule(a, b, r, 0xff4d20, 255);
+            let mut brute = Image::new(64, 64, 0x14171e).unwrap();
+            let abx = b.0 - a.0;
+            let aby = b.1 - a.1;
+            let len2 = abx * abx + aby * aby;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let apx = x as f32 + 0.5 - a.0;
+                    let apy = y as f32 + 0.5 - a.1;
+                    let t = if len2 > 1e-6 {
+                        ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let d = len2d(apx - abx * t, apy - aby * t) - r;
+                    let alpha = cov_alpha(d, 255);
+                    if alpha != 0 {
+                        let idx = (y * 64 + x) as usize;
+                        brute.pixels[idx] = blend_px(brute.pixels[idx], 0xff4d20, alpha);
+                    }
+                }
+            }
+            assert_eq!(fast.pixels, brute.pixels, "mismatch for {a:?}->{b:?}");
         }
     }
 }

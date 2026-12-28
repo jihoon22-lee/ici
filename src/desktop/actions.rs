@@ -71,14 +71,14 @@ impl App {
         self.practice = matches!(source, Source::Sample);
         match source {
             Source::Png => {
-                if let Some(path) = output::choose(self.hwnd, false, "")? {
-                    let img = native::read_image_file(&path)?;
-                    self.open(img, display, vec![], None)?
-                }
+                self.pending_modal = Some(Modal::OpenFile {
+                    owner: self.hwnd,
+                    display,
+                });
             }
             Source::Clipboard => {
                 let img = output::read_image(self.hwnd)?;
-                self.open_image_directly(img, false)?
+                self.open_image_directly(img, false, false)?
             }
             Source::Sample => self.open(smoke::sample()?, display, vec![], None)?,
             Source::Monitor | Source::Repeat => {
@@ -206,8 +206,85 @@ impl App {
         let _ = self.sync_timer();
         Ok(())
     }
-    pub(super) fn open_image_directly(&mut self, img: Image, ocr: bool) -> Result<(), String> {
-        if self.s.page != Page::Hidden {
+    pub(super) fn tray_action(&mut self, action: u32) -> Result<(), String> {
+        match action {
+            tray::EXIT => unsafe { PostQuitMessage(0) },
+            tray::CANCEL => self.resume()?,
+            tray::CALL => self.call(Source::Monitor)?,
+            tray::REPEAT => self.call(Source::Repeat)?,
+            tray::PASTE => self.call(Source::Clipboard)?,
+            tray::OPEN => self.call(Source::Png)?,
+            tray::SAMPLE => self.call(Source::Sample)?,
+            tray::DELAY => self.delayed()?,
+            tray::STOP => self.stop_capture(),
+            tray::HELP => self.help(),
+            tray::RESTORE_PINS => {
+                for pin in &mut self.pins {
+                    pin.set_click_through(false);
+                }
+                self.tray
+                    .update(false, self.s.pending(), "고정 창 클릭 투과를 해제했습니다.");
+            }
+            tray::CLEAR_PINS => self.pins.clear(),
+            i if i >= tray::KEY => {
+                let idx = (i - tray::KEY) as usize;
+                if !self.tray.set_key(idx) {
+                    return Err("이미 사용 중인 단축키입니다.".into());
+                }
+                self.config.shortcut = Some(idx);
+                self.save_config();
+                self.tray.update(
+                    false,
+                    self.s.pending(),
+                    &format!("화면 선택   {}", self.tray.shortcut()),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_modal(&mut self, outcome: ModalResult) -> Result<(), String> {
+        match outcome {
+            ModalResult::TrayMenu(action) if action != 0 => self.tray_action(action)?,
+            ModalResult::PinMenu(hwnd, cmd) if cmd != 0 => self.pin_action_by_hwnd(hwnd, cmd)?,
+            ModalResult::OpenFile(display, Some(path)) => {
+                let img = native::read_image_file(&path)?;
+                self.open(img, display, vec![], None)?;
+            }
+            ModalResult::SaveFile(Some(pin_hwnd), Some(name)) => {
+                if let Some(pin) = self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
+                    ici::save::save_png(&name, &pin.image)?;
+                    self.tray
+                        .update(false, self.s.pending(), "고정 이미지를 PNG로 저장했습니다.");
+                }
+            }
+            ModalResult::SaveFile(None, Some(name)) => {
+                ici::save::save_png(&name, self.s.output()?.as_ref()).map_err(|e| {
+                    format!("PNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
+                })?;
+                self.finish();
+                self.tray.update(false, false, "PNG로 저장했습니다.");
+            }
+            ModalResult::ConfirmOcr(true, tag, boost) => {
+                self.start_ocr(tag, boost, true)?;
+            }
+            _ => {}
+        }
+        invalidate(self.hwnd);
+        Ok(())
+    }
+
+    pub(super) fn open_image_directly(
+        &mut self,
+        img: Image,
+        ocr: bool,
+        replace_session: bool,
+    ) -> Result<(), String> {
+        if self.s.page != Page::Hidden
+            || (replace_session && !self.s.shots.is_empty())
+            || self.s.shots.len() >= 2
+        {
             self.finish();
         }
         self.previous = unsafe { GetForegroundWindow() };
@@ -338,10 +415,13 @@ impl App {
         }
         Ok(())
     }
-    fn start_ocr(&mut self, tag: String, boost: bool) -> Result<(), String> {
+    fn start_ocr(&mut self, tag: String, boost: bool, confirmed: bool) -> Result<(), String> {
         if self.text.is_some() {
             return Ok(());
         }
+        let Some(shot) = self.s.shots.last() else {
+            return Ok(());
+        };
         if !cfg!(test) {
             let langs = native::available_ocr_languages();
             if !langs.is_empty() {
@@ -349,7 +429,7 @@ impl App {
             }
         }
         if boost {
-            let (w, h) = self.s.shots[0].size();
+            let (w, h) = shot.size();
             if w > 2048 || h > 2048 {
                 self.s.hint =
                     "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
@@ -362,22 +442,21 @@ impl App {
         } else {
             String::new()
         };
-        if (!existing.is_empty() || self.s.ocr_drafts.iter().any(|v| !v.is_empty()))
-            && unsafe {
-                MessageBoxW(
-                    self.hwnd,
-                    wide("다시 읽으면 모든 형식의 편집 내용이 바뀝니다. 계속할까요?").as_ptr(),
-                    wide("ici").as_ptr(),
-                    MB_OKCANCEL | MB_ICONQUESTION,
-                )
-            } != IDOK
-        {
+        if !confirmed && (!existing.is_empty() || self.s.ocr_drafts.iter().any(|v| !v.is_empty())) {
+            self.pending_modal = Some(Modal::ConfirmOcr {
+                owner: self.hwnd,
+                tag,
+                boost,
+            });
             return Ok(());
         }
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag.clone();
         self.ocr_boosted = boost;
-        let image = self.s.shots[0].render(None);
+        let Some(shot) = self.s.shots.last() else {
+            return Ok(());
+        };
+        let image = shot.render(None);
         self.text = Some(task::Task::start(16, move |cancel| {
             let input = if boost {
                 ici::ocr::enhance(&image)?
@@ -414,6 +493,8 @@ impl App {
         self.stop_capture();
         self.toast_until = None;
         self.practice = false;
+        self.mouse_select_drag = false;
+        self.select_pan_mouse = None;
         self.hidden();
         self.s = Session::default();
         self.apply_preferences();
@@ -440,6 +521,8 @@ impl App {
         }
         if self.s.down.take().is_some() || self.s.zoom.pan.take().is_some() {
             self.s.move_origin = None;
+            self.mouse_select_drag = false;
+            self.select_pan_mouse = None;
             unsafe {
                 ReleaseCapture();
             }
@@ -626,18 +709,18 @@ impl App {
             Note => self.entry_page(Page::Note, &self.s.shots[0].note.clone())?,
             Ocr => {
                 let lang = self.s.language.clone();
-                self.start_ocr(lang, false)?
+                self.start_ocr(lang, false, false)?
             }
             OcrLang(idx) => {
                 if let Some((tag, _)) = self.s.ocr_langs.get(idx).cloned() {
                     self.config.ocr_lang = Some(tag.clone());
                     self.save_config();
-                    self.start_ocr(tag, false)?
+                    self.start_ocr(tag, false, false)?
                 }
             }
             Boost => {
                 let lang = self.s.language.clone();
-                self.start_ocr(lang, true)?
+                self.start_ocr(lang, true, false)?
             }
             Format(index) => {
                 if self.text.is_some() || index == self.s.ocr_format || index >= 4 {
@@ -661,14 +744,11 @@ impl App {
                 .into()
             }
             Save => {
-                let prefix = self.s.save_prefix();
-                if let Some(name) = output::choose(self.hwnd, true, prefix)? {
-                    ici::save::save_png(&name, self.s.output()?.as_ref()).map_err(|e| {
-                        format!("PNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
-                    })?;
-                    self.finish();
-                    self.tray.update(false, false, "PNG로 저장했습니다.");
-                }
+                self.pending_modal = Some(Modal::SaveFile {
+                    owner: self.hwnd,
+                    prefix: self.s.save_prefix(),
+                    pin_hwnd: None,
+                });
             }
             Pin => self.add_pin()?,
             Color => {
