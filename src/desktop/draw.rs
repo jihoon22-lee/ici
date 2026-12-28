@@ -614,6 +614,27 @@ impl Session {
                 let _ = self.scaled.set(scaled);
             }
         }
+        if let Some(state) = &self.inspect
+            && matches!(
+                state.mode,
+                super::inspect::InspectMode::Split | super::inspect::InspectMode::Onion
+            )
+            && state.right_preview.get().is_none()
+        {
+            let v = self.view;
+            let rhs = if source == state.right_aligned.bounds() {
+                resize(&state.right_aligned, v.w, v.h)
+            } else {
+                state
+                    .right_aligned
+                    .crop(source)
+                    .ok_or_else(|| "확대 메모리 부족".to_string())
+                    .and_then(|area| resize(&area, v.w, v.h))
+            };
+            if let Ok(img) = rhs {
+                let _ = state.right_preview.set(img);
+            }
+        }
         if let Some(display) = self.scaled.get() {
             if self.page == Page::Edit
                 && let Some(mut mark) = self.drag_mark()
@@ -637,6 +658,19 @@ impl Session {
                     self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
                 );
                 s.blit(scratch, self.view)
+            } else if let Some(state) = &self.inspect
+                && state.mode == super::inspect::InspectMode::Onion
+                && let Some(rhs) = state.right_preview.get()
+                && rhs.w == display.w
+                && rhs.h == display.h
+            {
+                let mut slot = self.drag_buf.borrow_mut();
+                let scratch = match slot.as_mut() {
+                    Some(buf) if buf.w == display.w && buf.h == display.h => buf,
+                    _ => slot.insert(display.clone()),
+                };
+                ici::compare::blend_into(display, rhs, state.onion_alpha, scratch);
+                s.blit(scratch, self.view);
             } else {
                 s.blit(display, self.view)
             }
@@ -656,20 +690,6 @@ impl Session {
             && state.is_split()
         {
             let v = self.view;
-            if state.right_preview.get().is_none() {
-                let rhs = if source == state.right_aligned.bounds() {
-                    resize(&state.right_aligned, v.w, v.h)
-                } else {
-                    state
-                        .right_aligned
-                        .crop(source)
-                        .ok_or_else(|| "확대 메모리 부족".to_string())
-                        .and_then(|area| resize(&area, v.w, v.h))
-                };
-                if let Ok(img) = rhs {
-                    let _ = state.right_preview.set(img);
-                }
-            }
             if let Some(pos) = state.boundary(v, source) {
                 unsafe {
                     let saved = SaveDC(s.dc);

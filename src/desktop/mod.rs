@@ -20,7 +20,8 @@ use ici::{
 };
 use session::{Action, Page, Quick, Session};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    path::PathBuf,
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -99,6 +100,45 @@ struct CaptureFrame {
     windows: Vec<Area>,
     auto_crop: Option<Area>,
 }
+enum Modal {
+    TrayMenu {
+        hwnd: HWND,
+        active_key: Option<usize>,
+        state: tray::MenuState,
+    },
+    PinMenu {
+        hwnd: HWND,
+        collapsed: bool,
+        total_pins: usize,
+    },
+    OpenFile {
+        owner: HWND,
+        display: Monitor,
+    },
+    SaveFile {
+        owner: HWND,
+        prefix: &'static str,
+        pin_hwnd: Option<HWND>,
+    },
+    ConfirmOcr {
+        owner: HWND,
+        tag: String,
+        boost: bool,
+    },
+    HelpBox {
+        text: String,
+    },
+}
+
+enum ModalResult {
+    TrayMenu(u32),
+    PinMenu(HWND, u32),
+    OpenFile(Monitor, Option<PathBuf>),
+    SaveFile(Option<HWND>, Option<PathBuf>),
+    ConfirmOcr(bool, String, bool),
+    Done,
+}
+
 struct App {
     hwnd: HWND,
     pins: Vec<pin::Pin>,
@@ -121,6 +161,10 @@ struct App {
     back: Page,
     swatch: Option<u32>,
     pressed: Option<Action>,
+    mouse_select_drag: bool,
+    select_pan_mouse: Option<Point>,
+    in_modal: bool,
+    pending_modal: Option<Modal>,
     current_monitor: isize,
     last_region: Option<(isize, Area)>,
 }
@@ -158,11 +202,13 @@ impl App {
             self.set_help(!self.s.show_help);
             return;
         }
-        tell(&format!(
-            "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nTab    이번에만 복사 · 글자 · 고정으로 시작\nL 확대경    방향키 미세 이동    Space 시작과 확정\n\nEnter 이미지 복사    S PNG 저장    P 고정\nT 글자 읽기    Ctrl+1 / 2 / 3 원문 · 한 줄 · 표\n휠 확대    가운데 드래그 이동    0 전체 보기\nA 화살표    B 강조    R 가림    N 번호    X 자르기\nV 색    W 굵기    Z 되돌리기    Y 다시 실행\nM 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Q 같은 크기    D 대조    Space 차이 강조\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
-            env!("CARGO_PKG_VERSION"),
-            self.tray.shortcut()
-        ));
+        self.pending_modal = Some(Modal::HelpBox {
+            text: format!(
+                "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nW 창 자동 스냅    Tab / 1~4 즉시 복사 · 글자 · 고정\n드래그 중 Space 상자 이동    Shift 정사각형    L 확대경    C 색상\n\nEnter 복사    S PNG 저장    P 고정(우클릭 메뉴 · 더블클릭 접기)\nT 글자 읽기    Ctrl+1 / 2 / 3 / 4 원문 · 한 줄 · TSV · Markdown\n휠 확대    가운데 드래그 이동    0 전체 보기    F1 인라인 단축키\nE 선택·이동·삭제    A 화살표    B 강조    H 형광펜    R 가림\nN 번호    K 말풍선    G 픽셀 측정    X 자르기    V 색    W 굵기\nZ 되돌리기    Y 다시 실행    M 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Ctrl+V 클립보드 B    G 같은 위치    Q 같은 크기\nL 가로/세로 카드    D 대조(분할 · O 겹침 · F 번갈아 · G 자동맞춤 · Space 차이)\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
+                env!("CARGO_PKG_VERSION"),
+                self.tray.shortcut()
+            ),
+        });
     }
     fn present(&self, hwnd: HWND, dc: HDC) {
         let mut r = RECT::default();
@@ -190,56 +236,23 @@ impl App {
         let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
             WM_HOTKEY => self.call(Source::Monitor)?,
-            tray::EVENT => {
-                let action = match lp as u32 {
-                    WM_LBUTTONUP => tray::CALL,
-                    WM_RBUTTONUP => self.tray.menu(
-                        self.s.pending(),
-                        self.waiting(),
-                        self.pins.len(),
-                        self.pins.iter().any(|p| p.click_through),
-                        self.last_region.is_some(),
-                    ),
-                    _ => return Ok(true),
-                };
-                match action {
-                    tray::EXIT => unsafe { PostQuitMessage(0) },
-                    tray::CANCEL => self.resume()?,
-                    tray::CALL => self.call(Source::Monitor)?,
-                    tray::REPEAT => self.call(Source::Repeat)?,
-                    tray::PASTE => self.call(Source::Clipboard)?,
-                    tray::OPEN => self.call(Source::Png)?,
-                    tray::SAMPLE => self.call(Source::Sample)?,
-                    tray::DELAY => self.delayed()?,
-                    tray::STOP => self.stop_capture(),
-                    tray::HELP => self.help(),
-                    tray::RESTORE_PINS => {
-                        for pin in &mut self.pins {
-                            pin.set_click_through(false);
-                        }
-                        self.tray.update(
-                            false,
-                            self.s.pending(),
-                            "고정 창 클릭 투과를 해제했습니다.",
-                        );
-                    }
-                    tray::CLEAR_PINS => self.pins.clear(),
-                    i if i >= tray::KEY => {
-                        let idx = (i - tray::KEY) as usize;
-                        if !self.tray.set_key(idx) {
-                            return Err("이미 사용 중인 단축키입니다.".into());
-                        }
-                        self.config.shortcut = Some(idx);
-                        self.save_config();
-                        self.tray.update(
-                            false,
-                            self.s.pending(),
-                            &format!("화면 선택   {}", self.tray.shortcut()),
-                        );
-                    }
-                    _ => {}
+            tray::EVENT => match lp as u32 {
+                WM_LBUTTONUP => self.tray_action(tray::CALL)?,
+                WM_RBUTTONUP => {
+                    self.pending_modal = Some(Modal::TrayMenu {
+                        hwnd: self.hwnd,
+                        active_key: self.tray.active_key(),
+                        state: tray::MenuState {
+                            pending: self.s.pending(),
+                            waiting: self.waiting(),
+                            pins: self.pins.len(),
+                            has_through_pins: self.pins.iter().any(|p| p.click_through),
+                            has_last_region: self.last_region.is_some(),
+                        },
+                    });
                 }
-            }
+                _ => return Ok(true),
+            },
             WM_TIMER => self.poll()?,
             WM_DISPLAYCHANGE | WM_POWERBROADCAST
                 if msg == WM_DISPLAYCHANGE || wp == PBT_APMSUSPEND as usize =>
@@ -348,6 +361,8 @@ impl App {
                 {
                     self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                     self.s.down = Some(p);
+                    self.mouse_select_drag = self.s.page == Page::Select;
+                    self.select_pan_mouse = None;
                     self.s.move_split()
                 }
                 unsafe {
@@ -356,7 +371,13 @@ impl App {
             }
             WM_LBUTTONUP => {
                 let pressed = self.pressed.take();
-                self.s.cursor = p;
+                let was_panning = self.select_pan_mouse.take().is_some()
+                    && self.mouse_select_drag
+                    && unsafe { GetKeyState(VK_SPACE as _) < 0 };
+                self.mouse_select_drag = false;
+                if !was_panning {
+                    self.s.cursor = p;
+                }
                 self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                 unsafe {
                     ReleaseCapture();
@@ -376,18 +397,31 @@ impl App {
                 let prev_swatch = self.swatch;
                 let prev_win = self.s.hovered_window();
                 self.s.pan_to(p);
-                // Holding Space while dragging in Select pans the entire selection box.
+                // Holding Space while mouse-dragging in Select pans the entire selection box.
+                let mut panned_select = false;
                 if self.s.page == Page::Select
+                    && self.mouse_select_drag
                     && !self.s.match_size
-                    && let Some(down) = &mut self.s.down
+                    && let Some(down) = self.s.down
                     && unsafe { GetKeyState(VK_SPACE as _) < 0 }
                 {
-                    let dx = p.x - prev.x;
-                    let dy = p.y - prev.y;
-                    down.x = (down.x + dx).clamp(self.s.view.x, self.s.view.right());
-                    down.y = (down.y + dy).clamp(self.s.view.y, self.s.view.bottom());
+                    let anchor = self.select_pan_mouse.replace(p).unwrap_or(prev);
+                    let min_x = down.x.min(prev.x);
+                    let max_x = down.x.max(prev.x);
+                    let min_y = down.y.min(prev.y);
+                    let max_y = down.y.max(prev.y);
+                    let dx =
+                        (p.x - anchor.x).clamp(self.s.view.x - min_x, self.s.view.right() - max_x);
+                    let dy =
+                        (p.y - anchor.y).clamp(self.s.view.y - min_y, self.s.view.bottom() - max_y);
+                    self.s.down = Some(Point::new(down.x + dx, down.y + dy));
+                    self.s.cursor = Point::new(prev.x + dx, prev.y + dy);
+                    panned_select = true;
                 }
-                self.s.cursor = p;
+                if !panned_select {
+                    self.select_pan_mouse = None;
+                    self.s.cursor = p;
+                }
                 if self.s.down.is_some() {
                     self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                     self.s.move_split()
@@ -422,21 +456,27 @@ impl App {
                 self.s.zoom.pan = None;
                 self.s.down = None;
                 self.s.move_origin = None;
+                self.mouse_select_drag = false;
+                self.select_pan_mouse = None;
                 self.pressed = None;
             }
             WM_RBUTTONUP => self.escape()?,
             WM_SETCURSOR => {
-                let cross = matches!(self.s.page, Page::Select | Page::Edit)
+                let cross = !self.s.show_help
+                    && matches!(self.s.page, Page::Select | Page::Edit)
                     && self.s.view.contains(self.s.cursor);
-                let slide_h = self
-                    .s
-                    .inspect
-                    .as_ref()
-                    .is_some_and(|v| v.is_split() && v.horizontal)
+                let slide_h = !self.s.show_help
+                    && self
+                        .s
+                        .inspect
+                        .as_ref()
+                        .is_some_and(|v| v.is_split() && v.horizontal)
                     && self.s.view.contains(self.s.cursor);
-                let slide_w = self.s.inspect.as_ref().is_some_and(|v| {
-                    (v.is_split() && !v.horizontal) || v.mode == inspect::InspectMode::Onion
-                }) && self.s.view.contains(self.s.cursor);
+                let slide_w = !self.s.show_help
+                    && self.s.inspect.as_ref().is_some_and(|v| {
+                        (v.is_split() && !v.horizontal) || v.mode == inspect::InspectMode::Onion
+                    })
+                    && self.s.view.contains(self.s.cursor);
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
@@ -465,6 +505,8 @@ impl App {
     }
     fn end_drag(&mut self) -> Result<(), String> {
         let selecting = self.s.page == Page::Select;
+        self.mouse_select_drag = false;
+        self.select_pan_mouse = None;
         self.swatch = None;
         self.s.swatch = None;
         self.s.finish_drag()?;
@@ -496,6 +538,7 @@ impl App {
             VK_RIGHT => s.nudge(n, 0),
             VK_UP => s.nudge(0, -n),
             VK_DOWN => s.nudge(0, n),
+            VK_SPACE if self.mouse_select_drag => return Ok(()),
             VK_SPACE if s.down.is_none() && !s.match_size => {
                 s.nudge(0, 0);
                 s.down = Some(s.cursor)
@@ -631,10 +674,7 @@ impl App {
                             _ => 255,
                         }
                         .clamp(0, 255) as u8;
-                        if view.set_onion_alpha(next).is_ok() {
-                            self.s.preview = Some(view.view());
-                            self.s.scaled.take();
-                        }
+                        view.set_onion_alpha(next);
                     } else {
                         let max = view.axis_len();
                         let pos = match key {
@@ -680,7 +720,7 @@ impl App {
                     };
                     self.s.preview.take();
                     if self.s.shots.last_mut().unwrap().move_selected(dx, dy) {
-                        self.s.show(Page::Edit)?;
+                        self.s.refresh_edit_preview();
                     }
                     return Ok(());
                 }
@@ -755,21 +795,100 @@ impl App {
         Ok(())
     }
 }
-thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static ENTRY_BRUSH: Cell<HBRUSH> = const { Cell::new(null_mut()) };
+}
 
-// Modal Windows calls may dispatch messages recursively. Never reborrow a
-// mutable editor or let DefWindowProc destroy one of its windows on reentry.
+fn run_modal(modal: Modal) -> Result<ModalResult, String> {
+    match modal {
+        Modal::TrayMenu {
+            hwnd,
+            active_key,
+            state,
+        } => Ok(ModalResult::TrayMenu(tray::popup_menu(
+            hwnd, active_key, state,
+        ))),
+        Modal::PinMenu {
+            hwnd,
+            collapsed,
+            total_pins,
+        } => Ok(ModalResult::PinMenu(
+            hwnd,
+            pin::popup_menu(hwnd, collapsed, total_pins),
+        )),
+        Modal::OpenFile { owner, display } => Ok(ModalResult::OpenFile(
+            display,
+            output::choose(owner, false, "")?,
+        )),
+        Modal::SaveFile {
+            owner,
+            prefix,
+            pin_hwnd,
+        } => Ok(ModalResult::SaveFile(
+            pin_hwnd,
+            output::choose(owner, true, prefix)?,
+        )),
+        Modal::ConfirmOcr { owner, tag, boost } => {
+            let ok = cfg!(test)
+                || unsafe {
+                    MessageBoxW(
+                        owner,
+                        wide("다시 읽으면 모든 형식의 편집 내용이 바뀝니다. 계속할까요?").as_ptr(),
+                        wide("ici").as_ptr(),
+                        MB_OKCANCEL | MB_ICONQUESTION,
+                    ) == IDOK
+                };
+            Ok(ModalResult::ConfirmOcr(ok, tag, boost))
+        }
+        Modal::HelpBox { text } => {
+            tell(&text);
+            Ok(ModalResult::Done)
+        }
+    }
+}
+
+fn report_window_error(hwnd: HWND, e: String) {
+    let shown_in_overlay = !cfg!(test)
+        && APP.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(app) = state.as_mut()
+                && app.s.page != Page::Hidden
+            {
+                app.show_toast(e.clone(), true);
+                return true;
+            }
+            false
+        });
+    if !shown_in_overlay {
+        APP.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(app) = state.as_mut()
+            {
+                app.in_modal = true;
+            }
+        });
+        tell(&e);
+        APP.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(app) = state.as_mut()
+            {
+                app.in_modal = false;
+            }
+        });
+    }
+    invalidate(hwnd);
+}
+
+// Modal Windows calls run outside the APP RefCell borrow so WM_PAINT and
+// WM_CTLCOLOREDIT stay live while menus, file pickers, or confirmations open.
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     if msg == WM_ERASEBKGND {
         return 1;
     }
     if msg == WM_CTLCOLOREDIT {
-        let brush = APP.with(|slot| {
-            slot.try_borrow()
-                .ok()
-                .and_then(|state| state.as_ref().map(|a| a.entry_bg_brush))
-        });
-        if let Some(brush) = brush.filter(|b| !b.is_null()) {
+        let brush = ENTRY_BRUSH.with(Cell::get);
+        if !brush.is_null() {
             unsafe {
                 let hdc = wp as HDC;
                 SetTextColor(hdc, draw::colorref(draw::PAPER));
@@ -793,46 +912,79 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         return 0;
     }
-    let result = APP.with(|slot| {
+    let (result, mut pending_modal) = APP.with(|slot| {
         let Ok(mut state) = slot.try_borrow_mut() else {
-            return Ok(false);
+            return (Ok(false), None);
         };
         let Some(app) = state.as_mut() else {
-            return Ok(false);
+            return (Ok(false), None);
         };
-        if hwnd != app.hwnd {
-            return app.pin_event(hwnd, msg, wp);
+        if app.in_modal {
+            let swallow = matches!(
+                msg,
+                WM_CLOSE
+                    | WM_HOTKEY
+                    | WM_TIMER
+                    | tray::EVENT
+                    | WM_KEYDOWN
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_RBUTTONUP
+                    | WM_MOUSEWHEEL
+                    | WM_MBUTTONDOWN
+                    | WM_MBUTTONUP
+                    | WM_LBUTTONDBLCLK
+            );
+            return (Ok(swallow), None);
         }
-        app.handle(msg, wp, lp)
+        let res = if hwnd != app.hwnd {
+            app.pin_event(hwnd, msg, wp)
+        } else {
+            app.handle(msg, wp, lp)
+        };
+        let modal = app.pending_modal.take();
+        (res, modal)
     });
-    match result {
-        Ok(true) => {
-            if msg == WM_SETCURSOR {
-                1
-            } else {
-                0
-            }
-        }
-        Ok(false) if msg == WM_CLOSE => 0,
-        Ok(false) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    let handled = match result {
+        Ok(v) => v,
         Err(e) => {
-            let shown_in_overlay = !cfg!(test)
-                && APP.with(|slot| {
-                    if let Ok(mut state) = slot.try_borrow_mut()
-                        && let Some(app) = state.as_mut()
-                        && app.s.page != Page::Hidden
-                    {
-                        app.show_toast(e.clone(), true);
-                        return true;
-                    }
-                    false
-                });
-            if !shown_in_overlay {
-                tell(&e);
-            }
-            invalidate(hwnd);
-            0
+            report_window_error(hwnd, e);
+            return 0;
         }
+    };
+    while let Some(modal) = pending_modal {
+        APP.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(app) = state.as_mut()
+            {
+                app.in_modal = true;
+            }
+        });
+        let modal_res = run_modal(modal);
+        let (finish_res, next) = APP.with(|slot| {
+            let Ok(mut state) = slot.try_borrow_mut() else {
+                return (Ok(()), None);
+            };
+            let Some(app) = state.as_mut() else {
+                return (Ok(()), None);
+            };
+            app.in_modal = false;
+            let res = modal_res.and_then(|outcome| app.finish_modal(outcome));
+            let next = app.pending_modal.take();
+            (res, next)
+        });
+        pending_modal = next;
+        if let Err(e) = finish_res {
+            report_window_error(hwnd, e);
+            break;
+        }
+    }
+    if handled {
+        if msg == WM_SETCURSOR { 1 } else { 0 }
+    } else if msg == WM_CLOSE {
+        0
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 }
 
@@ -908,6 +1060,7 @@ fn create_app() -> Result<App, String> {
             return Err("창 생성 오류".into());
         }
         let entry_bg_brush = CreateSolidBrush(draw::colorref(draw::ENTRY_BG));
+        ENTRY_BRUSH.with(|c| c.set(entry_bg_brush));
         let config = if cfg!(test) {
             ici::config::Config::default()
         } else {
@@ -945,6 +1098,10 @@ fn create_app() -> Result<App, String> {
             back: Page::Edit,
             swatch: None,
             pressed: None,
+            mouse_select_drag: false,
+            select_pan_mouse: None,
+            in_modal: false,
+            pending_modal: None,
             current_monitor: 0,
             last_region: None,
         };
@@ -961,6 +1118,7 @@ fn destroy_app(app: App) {
             DeleteObject(app.entry_font);
         }
         if !app.entry_bg_brush.is_null() {
+            ENTRY_BRUSH.with(|c| c.set(null_mut()));
             DeleteObject(app.entry_bg_brush);
         }
         drop(app);

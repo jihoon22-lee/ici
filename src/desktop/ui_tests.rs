@@ -62,6 +62,27 @@ fn isolated_editor_messages() {
         });
         sample();
         assert_eq!(page(), Page::Select);
+        // Holding Space during a mouse drag in Select must not commit the selection early.
+        let sv = with_app(|a| a.s.view);
+        let sa = Point::new(sv.x + 20, sv.y + 20);
+        let sb = Point::new(sv.x + 180, sv.y + 120);
+        message(hwnd, WM_LBUTTONDOWN, 1, point(sa));
+        message(hwnd, WM_MOUSEMOVE, 1, point(sb));
+        key(VK_SPACE);
+        assert_eq!(page(), Page::Select);
+        key(VK_ESCAPE);
+        assert_eq!(page(), Page::Select);
+        // Keyboard-only Space -> arrows -> Space still selects cleanly.
+        key(VK_SPACE);
+        key(VK_RIGHT);
+        key(VK_DOWN);
+        key(VK_SPACE);
+        assert_eq!(page(), Page::Edit);
+        key(VK_ESCAPE);
+        assert_eq!(page(), Page::Hidden);
+
+        sample();
+        assert_eq!(page(), Page::Select);
         key(VK_RETURN);
         assert_eq!(page(), Page::Edit);
         key(VK_F1);
@@ -141,6 +162,21 @@ fn isolated_editor_messages() {
                 inspect::InspectMode::Onion
             )
         });
+        UpdateWindow(hwnd);
+        key(VK_RIGHT);
+        UpdateWindow(hwnd);
+        with_app(|a| {
+            assert!(a.s.output().unwrap().w > 0);
+        });
+        // WM_PAINT and WM_CTLCOLOREDIT must stay responsive while a modal is active.
+        with_app(|a| a.in_modal = true);
+        invalidate(hwnd);
+        UpdateWindow(hwnd);
+        let dc = GetDC(hwnd);
+        let brush = SendMessageW(hwnd, WM_CTLCOLOREDIT, dc as usize, entry as isize);
+        ReleaseDC(hwnd, dc);
+        assert_ne!(brush, 0);
+        with_app(|a| a.in_modal = false);
         key(b'F' as u16);
         with_app(|a| {
             assert_eq!(
@@ -186,6 +222,18 @@ fn isolated_editor_messages() {
         message(handles[0], WM_KEYDOWN, VK_ESCAPE as usize, 0);
         assert_eq!(IsWindow(handles[0]), 0);
         assert_ne!(IsWindow(handles[1]), 0);
+        // Opening a Pin directly while A is pending must replace pending A rather than appending as B.
+        with_app(|a| {
+            a.s.shots
+                .push(ici::edit::Shot::new(Image::new(64, 48, 0x112233).unwrap()));
+            a.s.page = Page::Hidden;
+            let pin_img = Image::new(32, 24, 0x44aa88).unwrap();
+            a.open_image_directly(pin_img, false, true).unwrap();
+            assert_eq!(a.s.shots.len(), 1);
+            assert_eq!(a.s.shots[0].size(), (32, 24));
+        });
+        key(VK_ESCAPE);
+        assert_eq!(page(), Page::Hidden);
         message(handles[1], WM_CLOSE, 0, 0);
         with_app(|a| assert!(a.pins.is_empty()));
         destroy_app(APP.with(|slot| slot.take().unwrap()));

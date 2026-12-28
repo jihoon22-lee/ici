@@ -332,10 +332,7 @@ impl Session {
                 InspectMode::Onion => {
                     let frac = ((self.cursor.x - self.view.x).clamp(0, self.view.w) as i64 * 255)
                         / self.view.w.max(1) as i64;
-                    if state.set_onion_alpha(frac as u8).is_ok() {
-                        self.preview = Some(state.view());
-                        self.scaled.take();
-                    }
+                    state.set_onion_alpha(frac as u8);
                 }
                 _ => {}
             }
@@ -516,10 +513,17 @@ impl Session {
         self.layout();
         Ok(())
     }
+    /// Lightweight Edit refresh when mark coordinates changed without resizing the shot.
+    pub fn refresh_edit_preview(&mut self) {
+        if let Some(shot) = self.shots.last() {
+            self.preview = Some(shot.visible());
+            self.scaled.take();
+        }
+    }
     pub fn output(&self) -> Result<std::borrow::Cow<'_, Image>, String> {
         let img = self.preview.as_deref().ok_or("영역을 먼저 선택하세요.")?;
         if let Some(view) = &self.inspect
-            && view.is_split()
+            && matches!(view.mode, InspectMode::Split | InspectMode::Onion)
         {
             return Ok(std::borrow::Cow::Owned(view.output()?));
         }

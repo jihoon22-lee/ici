@@ -379,7 +379,27 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
     result
 }
 
+/// Query installed Windows OCR languages on a dedicated MTA worker thread
+/// so the Win32 UI thread's STA apartment never conflicts with `RoInitialize`,
+/// and cache the result for the rest of the session.
 pub fn available_ocr_languages() -> Vec<(String, String)> {
+    if cfg!(test) {
+        return vec![];
+    }
+    static CACHE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    if let Some(langs) = CACHE.get() {
+        return langs.clone();
+    }
+    let langs = std::thread::spawn(query_ocr_languages)
+        .join()
+        .unwrap_or_default();
+    if !langs.is_empty() {
+        let _ = CACHE.set(langs.clone());
+    }
+    langs
+}
+
+fn query_ocr_languages() -> Vec<(String, String)> {
     let Ok(_rt) = Runtime::start() else {
         return vec![];
     };
