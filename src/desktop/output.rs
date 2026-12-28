@@ -226,18 +226,12 @@ pub fn parse_dib(bytes: &[u8]) -> Result<Image, String> {
         let row = &pixel_bytes[src_y * stride..src_y * stride + stride];
         let dest_row = &mut out.pixels[(y * w) as usize..((y + 1) * w) as usize];
         if bpp == 32 {
-            for (dst, bgra) in dest_row.iter_mut().zip(row.chunks_exact(4)) {
-                *dst = 0xff000000
-                    | (u32::from(bgra[2]) << 16)
-                    | (u32::from(bgra[1]) << 8)
-                    | u32::from(bgra[0]);
+            for (dst, &[b, g, r, _]) in dest_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                *dst = 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
             }
         } else {
-            for (dst, bgr) in dest_row.iter_mut().zip(row.chunks_exact(3)) {
-                *dst = 0xff000000
-                    | (u32::from(bgr[2]) << 16)
-                    | (u32::from(bgr[1]) << 8)
-                    | u32::from(bgr[0]);
+            for (dst, &[b, g, r]) in dest_row.iter_mut().zip(row.as_chunks::<3>().0) {
+                *dst = 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
             }
         }
     }

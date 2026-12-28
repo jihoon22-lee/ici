@@ -93,6 +93,12 @@ enum Source {
     Clipboard,
     Sample,
 }
+struct CaptureFrame {
+    image: Image,
+    monitor: Monitor,
+    windows: Vec<Area>,
+    auto_crop: Option<Area>,
+}
 struct App {
     hwnd: HWND,
     pins: Vec<pin::Pin>,
@@ -105,7 +111,7 @@ struct App {
     previous: HWND,
     paint_buffer: RefCell<Option<draw::Surface>>,
 
-    frame: Option<task::Task<(Image, Monitor, Vec<Area>, Option<Area>)>>,
+    frame: Option<task::Task<CaptureFrame>>,
     text: Option<task::Task<ici::ocr::Reading>>,
     ocr_boosted: bool,
     delay: Option<Instant>,

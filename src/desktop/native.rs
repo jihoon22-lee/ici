@@ -213,8 +213,7 @@ fn decode_winrt(bytes: &[u8]) -> Result<Image> {
     if raw.len() != out.pixels.len() * 4 {
         return Err("이미지 픽셀 크기가 일치하지 않습니다.".into());
     }
-    for (dest, bgra) in out.pixels.iter_mut().zip(raw.chunks_exact(4)) {
-        let (b, g, r, a) = (bgra[0], bgra[1], bgra[2], bgra[3]);
+    for (dest, &[b, g, r, a]) in out.pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
         // Composite against white so invisible RGB can never resurface on export.
         let mix = |v: u8| 255 - (255 - u32::from(v)) * u32::from(a) / 255;
         *dest = 0xff000000 | (mix(r) << 16) | (mix(g) << 8) | mix(b);

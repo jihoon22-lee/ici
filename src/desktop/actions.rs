@@ -101,8 +101,12 @@ impl App {
                     vec![]
                 };
                 self.frame = Some(task::Task::start(7, move |cancel| {
-                    native::capture(display.handle, cancel)
-                        .map(|img| (img, display, windows, auto_crop))
+                    native::capture(display.handle, cancel).map(|image| CaptureFrame {
+                        image,
+                        monitor: display,
+                        windows,
+                        auto_crop,
+                    })
                 })?);
                 if let Err(e) = self.sync_timer() {
                     self.frame = None;
@@ -139,7 +143,12 @@ impl App {
             };
             self.frame = None;
             let _ = self.sync_timer();
-            let (img, m, windows, auto_crop) = result?;
+            let CaptureFrame {
+                image: img,
+                monitor: m,
+                windows,
+                auto_crop,
+            } = result?;
             if img.w != m.area.w || img.h != m.area.h {
                 return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
             }
