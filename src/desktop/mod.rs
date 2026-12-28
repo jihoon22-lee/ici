@@ -126,6 +126,7 @@ impl App {
         if let Some(lang) = &self.config.ocr_lang {
             self.s.language = lang.clone();
         }
+        self.s.pair_vertical = self.config.pair_vertical;
     }
     fn save_config(&self) {
         if !cfg!(test) {
@@ -236,7 +237,9 @@ impl App {
             {
                 self.key(wp as u16)?
             }
-            WM_MOUSEWHEEL if self.s.page == Page::Edit && !self.s.show_help => {
+            WM_MOUSEWHEEL
+                if matches!(self.s.page, Page::Edit | Page::Inspect) && !self.s.show_help =>
+            {
                 let r = self.s.screen;
                 let local = Point::new(p.x - r.x, p.y - r.y);
                 if self.s.view.contains(local) {
@@ -295,8 +298,27 @@ impl App {
                     }
                 }
                 if self.pressed.is_none()
+                    && self.s.page == Page::Inspect
+                    && self.s.view.contains(p)
+                    && self
+                        .s
+                        .inspect
+                        .as_ref()
+                        .is_some_and(|i| i.mode == inspect::InspectMode::Flicker)
+                {
+                    self.s
+                        .inspect_set_mode(inspect::InspectMode::Flicker, false);
+                    invalidate(self.hwnd);
+                    return Ok(true);
+                }
+                if self.pressed.is_none()
                     && (matches!(self.s.page, Page::Select | Page::Edit)
-                        || self.s.inspect.as_ref().is_some_and(|i| !i.highlights))
+                        || self.s.inspect.as_ref().is_some_and(|i| {
+                            matches!(
+                                i.mode,
+                                inspect::InspectMode::Split | inspect::InspectMode::Onion
+                            )
+                        }))
                     && self.s.view.contains(p)
                 {
                     self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
@@ -368,8 +390,15 @@ impl App {
             WM_SETCURSOR => {
                 let cross = matches!(self.s.page, Page::Select | Page::Edit)
                     && self.s.view.contains(self.s.cursor);
-                let slide = self.s.inspect.as_ref().is_some_and(|v| !v.highlights)
+                let slide_h = self
+                    .s
+                    .inspect
+                    .as_ref()
+                    .is_some_and(|v| v.is_split() && v.horizontal)
                     && self.s.view.contains(self.s.cursor);
+                let slide_w = self.s.inspect.as_ref().is_some_and(|v| {
+                    (v.is_split() && !v.horizontal) || v.mode == inspect::InspectMode::Onion
+                }) && self.s.view.contains(self.s.cursor);
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
@@ -377,7 +406,9 @@ impl App {
                             IDC_SIZEALL
                         } else if cross {
                             IDC_CROSS
-                        } else if slide {
+                        } else if slide_h {
+                            IDC_SIZENS
+                        } else if slide_w {
                             IDC_SIZEWE
                         } else {
                             IDC_ARROW
@@ -471,7 +502,7 @@ impl App {
         if (self.s.down.is_some() || self.s.zoom.pan.is_some()) && key != VK_ESCAPE {
             return Ok(());
         }
-        if self.s.page == Page::Edit
+        if matches!(self.s.page, Page::Edit | Page::Inspect)
             && matches!(
                 key,
                 VK_OEM_PLUS | VK_OEM_MINUS | VK_ADD | VK_SUBTRACT | 0x30 | VK_NUMPAD0
@@ -484,30 +515,81 @@ impl App {
             };
             self.s.magnify(delta, self.s.cursor);
             self.swatch = None;
+            self.s.swatch = None;
             return Ok(());
         }
-        if let Some(view) = &mut self.s.inspect {
-            let step = if unsafe { GetKeyState(VK_SHIFT as _) < 0 } {
-                10
-            } else {
-                1
-            };
+        if self.s.inspect.is_some() {
+            let alt = unsafe { GetKeyState(VK_MENU as _) < 0 };
+            let shift = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+            let step = if shift { 10 } else { 1 };
             match key {
-                VK_SPACE | 0x44 => {
-                    let show = !view.highlights;
-                    self.s.inspect_mode(show, false);
+                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if alt => {
+                    let d = if shift { 4 } else { 1 };
+                    let (dx, dy) = match key {
+                        VK_LEFT => (-d, 0),
+                        VK_RIGHT => (d, 0),
+                        VK_UP => (0, -d),
+                        _ => (0, d),
+                    };
+                    if let Some(view) = &mut self.s.inspect {
+                        if let Err(e) = view.nudge_offset(dx, dy) {
+                            self.show_toast(e, true);
+                        } else {
+                            self.s.preview = Some(view.view());
+                            self.s.scaled.take();
+                        }
+                    }
                     return Ok(());
                 }
-                VK_LEFT | VK_RIGHT | VK_HOME | VK_END => {
-                    let pos = match key {
-                        VK_LEFT => view.split - step,
-                        VK_RIGHT => view.split + step,
-                        VK_HOME => 0,
-                        _ => view.right.w,
+                VK_SPACE | 0x44 => {
+                    let mode = self.s.inspect.as_ref().unwrap().mode;
+                    let next = match mode {
+                        inspect::InspectMode::Flicker => inspect::InspectMode::Flicker,
+                        inspect::InspectMode::Diff => inspect::InspectMode::Split,
+                        _ => inspect::InspectMode::Diff,
                     };
-                    view.position(pos);
-                    if view.highlights {
-                        self.s.inspect_mode(false, false);
+                    self.s.inspect_set_mode(next, false);
+                    return Ok(());
+                }
+                0x4f => {
+                    self.s.inspect_set_mode(inspect::InspectMode::Onion, false);
+                    return Ok(());
+                }
+                0x46 => {
+                    self.s
+                        .inspect_set_mode(inspect::InspectMode::Flicker, false);
+                    return Ok(());
+                }
+                0x47 => return self.act(Action::AutoAlign),
+                0x48 => return self.act(Action::SplitAxis),
+                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+                    let view = self.s.inspect.as_mut().unwrap();
+                    if view.mode == inspect::InspectMode::Onion {
+                        let cur = i32::from(view.onion_alpha);
+                        let delta = if shift { 32 } else { 12 };
+                        let next = match key {
+                            VK_LEFT | VK_UP => cur - delta,
+                            VK_RIGHT | VK_DOWN => cur + delta,
+                            VK_HOME => 0,
+                            _ => 255,
+                        }
+                        .clamp(0, 255) as u8;
+                        if view.set_onion_alpha(next).is_ok() {
+                            self.s.preview = Some(view.view());
+                            self.s.scaled.take();
+                        }
+                    } else {
+                        let max = view.axis_len();
+                        let pos = match key {
+                            VK_LEFT | VK_UP => view.split - step,
+                            VK_RIGHT | VK_DOWN => view.split + step,
+                            VK_HOME => 0,
+                            _ => max,
+                        };
+                        view.position(pos);
+                        if !view.is_split() {
+                            self.s.inspect_set_mode(inspect::InspectMode::Split, false);
+                        }
                     }
                     return Ok(());
                 }
@@ -585,6 +667,7 @@ impl App {
             0x50 => Action::Pin,
             0x46 => Action::Reference,
             0x44 => Action::Inspect,
+            0x4c if self.s.page == Page::Pair => Action::PairLayout,
             0x4d => Action::Note,
             0x43 => {
                 if let Some(img) = self.s.preview.as_deref()

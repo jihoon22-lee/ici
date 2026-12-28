@@ -399,9 +399,39 @@ impl App {
                 self.s.swatch = None;
             }
             Inspect => self.s.show(Page::Inspect)?,
-            Split => self.s.inspect_mode(false, false),
-            Highlight => self.s.inspect_mode(true, false),
-            Tolerance => self.s.inspect_mode(true, true),
+            Split => self.s.inspect_set_mode(inspect::InspectMode::Split, false),
+            Onion => self.s.inspect_set_mode(inspect::InspectMode::Onion, false),
+            Flicker => self
+                .s
+                .inspect_set_mode(inspect::InspectMode::Flicker, false),
+            SplitAxis => {
+                if let Some(view) = &mut self.s.inspect {
+                    view.toggle_axis();
+                    self.s.preview = Some(view.view());
+                    self.s.scaled.take();
+                }
+            }
+            AutoAlign => {
+                if let Some(view) = &mut self.s.inspect {
+                    match view.auto_align() {
+                        Ok((dx, dy)) => {
+                            self.s.preview = Some(view.view());
+                            self.s.scaled.take();
+                            if (dx, dy) == (0, 0) {
+                                self.show_toast("이미 픽셀 위치가 일치합니다.", false);
+                            } else {
+                                self.show_toast(
+                                    format!("자동 맞춤 완료 ({dx:+}, {dy:+} px)"),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => self.show_toast(e, true),
+                    }
+                }
+            }
+            Highlight => self.s.inspect_set_mode(inspect::InspectMode::Diff, false),
+            Tolerance => self.s.inspect_set_mode(inspect::InspectMode::Diff, true),
             Mark(tool) => {
                 self.s.tool = tool;
                 if tool != ici::edit::Tool::Move
@@ -500,6 +530,13 @@ impl App {
                 self.s.shots.swap(0, 1);
                 self.s.references = None;
                 self.s.show(Page::Pair)?
+            }
+            PairLayout => {
+                let next = !self.s.is_pair_vertical();
+                self.s.pair_vertical = Some(next);
+                self.config.pair_vertical = Some(next);
+                self.save_config();
+                self.s.show(Page::Pair)?;
             }
             Preset(intent) => {
                 self.s.intent = intent;

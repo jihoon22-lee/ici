@@ -27,6 +27,10 @@ pub enum Icon {
     Back,
     Accept,
     Split,
+    Onion,
+    Flicker,
+    Align,
+    StackLayout,
     Diff,
     Tolerance,
     Text,
@@ -800,6 +804,42 @@ impl<'a> Canvas<'a> {
             Icon::Accept => {
                 seg(self, 0.22, 0.52, 0.42, 0.72);
                 seg(self, 0.42, 0.72, 0.78, 0.28);
+            }
+            Icon::Onion => {
+                let c1 = pt(0.38, 0.44);
+                let c2 = pt(0.62, 0.56);
+                self.stroke_circle(c1.0, c1.1, s * 0.24, (r * 1.8).max(1.4), rgb, 255);
+                self.stroke_circle(c2.0, c2.1, s * 0.24, (r * 1.8).max(1.4), rgb, 255);
+            }
+            Icon::Flicker => {
+                seg(self, 0.20, 0.30, 0.62, 0.30);
+                seg(self, 0.20, 0.30, 0.20, 0.72);
+                seg(self, 0.20, 0.72, 0.62, 0.72);
+                seg(self, 0.62, 0.30, 0.62, 0.72);
+                seg(self, 0.40, 0.18, 0.82, 0.18);
+                seg(self, 0.82, 0.18, 0.82, 0.60);
+            }
+            Icon::Align => {
+                seg(self, 0.50, 0.14, 0.50, 0.86);
+                seg(self, 0.14, 0.50, 0.86, 0.50);
+                let c = pt(0.50, 0.50);
+                self.stroke_circle(c.0, c.1, s * 0.20, (r * 1.8).max(1.4), rgb, 255);
+            }
+            Icon::StackLayout => {
+                let b1 = Area::new(
+                    (ox + s * 0.16).round() as i32,
+                    (oy + s * 0.16).round() as i32,
+                    (s * 0.68).round().max(4.0) as i32,
+                    (s * 0.28).round().max(4.0) as i32,
+                );
+                let b2 = Area::new(
+                    (ox + s * 0.16).round() as i32,
+                    (oy + s * 0.56).round() as i32,
+                    (s * 0.68).round().max(4.0) as i32,
+                    (s * 0.28).round().max(4.0) as i32,
+                );
+                self.stroke_rounded_rect(b1, s * 0.08, (r * 1.7).max(1.3), rgb, 255);
+                self.stroke_rounded_rect(b2, s * 0.08, (r * 1.7).max(1.3), rgb, 255);
             }
             Icon::Diff => {
                 let c = pt(0.50, 0.50);

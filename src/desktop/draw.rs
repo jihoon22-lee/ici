@@ -288,71 +288,214 @@ fn resize(img: &Image, w: i32, h: i32) -> Result<Image, String> {
     surface.image()
 }
 
-// Scale each large reference once. A preset change never resamples a 4K capture.
+// Scale each large reference once while keeping wide banners crisp for vertical layout.
 pub fn thumbnail(img: &Image) -> Result<Image, String> {
-    let fit = Area::new(0, 0, 720, 1250).fit(img.w, img.h, 1.);
+    let fit = Area::new(0, 0, 1320, 1250).fit(img.w, img.h, 1.);
     if (fit.w, fit.h) == (img.w, img.h) {
         return Ok(img.clone());
     }
     resize(img, fit.w, fit.h)
 }
 
+pub fn recommend_vertical(a: &Image, b: &Image) -> bool {
+    let ra = a.w as f64 / a.h.max(1) as f64;
+    let rb = b.w as f64 / b.h.max(1) as f64;
+    (ra >= 1.8 && rb >= 1.8) || (ra + rb) >= 4.2
+}
+
 /// The preview, clipboard and file all consume the same flattened image.
 pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String> {
+    card_with_layout(a, b, request, false)
+}
+
+pub fn card_with_layout(
+    a: &Image,
+    b: Option<&Image>,
+    request: &str,
+    vertical: bool,
+) -> Result<Image, String> {
     let pair = b.is_some();
-    let col = if pair { 720 } else { 1440 };
-    let w = if pair { 1560 } else { 1520 };
-    let media_h = |i: &Image| (i.h as f64 * col as f64 / i.w as f64).round() as i32;
-    let h = media_h(a).max(b.map_or(0, media_h)).clamp(210, 1250);
-    let style = DT_WORDBREAK | DT_EDITCONTROL;
-    let text_box = Area::new(40, h + 126, w - 80, 5000);
+    let max_scale = |img: &Image| if img.w.max(img.h) < 320 { 1.5 } else { 1.0 };
+    let pad = 36;
     let err = "이미지 생성에 필요한 메모리가 부족합니다.";
-    let text_h =
+    let style = DT_WORDBREAK | DT_EDITCONTROL;
+
+    if let Some(b_img) = b
+        && vertical
+    {
+        let col = a.w.max(b_img.w).clamp(640, 1320);
+        let w = col + pad * 2;
+        let fit_h = |i: &Image| {
+            let s = (col as f64 / i.w.max(1) as f64).min(max_scale(i));
+            ((i.h as f64 * s).round() as i32).clamp(110, 620)
+        };
+        let ha = fit_h(a);
+        let hb = fit_h(b_img);
+        let y_a = 88;
+        let y_b_header = y_a + ha + 28;
+        let y_b = y_b_header + 54;
+        let text_top = y_b + hb + 36;
+        let text_box = Area::new(pad, text_top, w - pad * 2, 5000);
+        let text_h = if request.trim().is_empty() {
+            0
+        } else {
+            Surface::new(1, 1).ok_or(err)?.text(
+                text_box,
+                request,
+                30,
+                true,
+                INK,
+                style | DT_CALCRECT,
+            )
+        };
+        let total_h = if text_h > 0 {
+            text_top + text_h + 34
+        } else {
+            y_b + hb + 36
+        };
+        let surface = Surface::new(w, total_h).ok_or(err)?;
+        surface.rect(Area::new(0, 0, w, surface.h), PAPER, 0);
+        surface.canvas(|c| {
+            c.stroke_rounded_rect(Area::new(0, 0, w, surface.h), 0.0, 2.0, 0xd8ddd5, 255);
+            for (y_hdr, y_frame, h_frame, idx) in [(24, y_a, ha, 0), (y_b_header, y_b, hb, 1)] {
+                let badge = Area::new(pad, y_hdr, 40, 40);
+                c.fill_rounded_rect(badge, 10.0, if idx == 0 { 0x5943dd } else { 0x00775e }, 255);
+                let frame = Area::new(pad, y_frame, col, h_frame);
+                c.fill_rounded_rect(frame, 12.0, 0xffffff, 255);
+                c.stroke_rounded_rect(frame, 12.0, 1.5, 0xd8ddd5, 255);
+            }
+            if text_h > 0 {
+                c.fill_rect(Area::new(pad, text_top - 16, w - pad * 2, 1), 0xd8ddd5, 255);
+            }
+        });
+        for (y_hdr, y_frame, h_frame, idx, img) in
+            [(24, y_a, ha, 0, a), (y_b_header, y_b, hb, 1, b_img)]
+        {
+            let badge = Area::new(pad, y_hdr, 40, 40);
+            surface.text(
+                badge,
+                if idx == 0 { "A" } else { "B" },
+                24,
+                true,
+                0xffffff,
+                CENTER,
+            );
+            surface.text(
+                Area::new(pad + 54, y_hdr, col - 140, 40),
+                if idx == 0 {
+                    "대상 화면"
+                } else {
+                    "참고 화면"
+                },
+                24,
+                true,
+                INK,
+                LEFT,
+            );
+            let frame = Area::new(pad + 8, y_frame + 8, col - 16, (h_frame - 16).max(16));
+            surface.blit(img, frame.fit(img.w, img.h, max_scale(img)));
+        }
+        surface.text(
+            Area::new(w - pad - 76, 22, 76, 42),
+            "ici.",
+            28,
+            true,
+            0x4b5c53,
+            RIGHT,
+        );
+        if text_h > 0 {
+            surface.text(text_box, request, 30, true, INK, style);
+        }
+        return surface.image();
+    }
+
+    let col = match b {
+        Some(b_img) => a.w.max(b_img.w).clamp(460, 740),
+        None => a.w.clamp(640, 1440),
+    };
+    let gap = 36;
+    let w = if pair {
+        col * 2 + pad * 2 + gap
+    } else {
+        col + pad * 2
+    };
+    let media_h = |i: &Image| {
+        let s = (col as f64 / i.w.max(1) as f64).min(max_scale(i));
+        (i.h as f64 * s).round() as i32
+    };
+    let h = media_h(a).max(b.map_or(0, media_h)).clamp(180, 1080);
+    let text_top = 88 + h + 36;
+    let text_box = Area::new(pad, text_top, w - pad * 2, 5000);
+    let text_h = if request.trim().is_empty() {
+        0
+    } else {
         Surface::new(1, 1)
             .ok_or(err)?
-            .text(text_box, request, 35, true, INK, style | DT_CALCRECT);
-    let surface = Surface::new(w, h + 162 + text_h).ok_or(err)?;
+            .text(text_box, request, 31, true, INK, style | DT_CALCRECT)
+    };
+    let total_h = if text_h > 0 {
+        text_top + text_h + 34
+    } else {
+        88 + h + 36
+    };
+    let surface = Surface::new(w, total_h).ok_or(err)?;
     surface.rect(Area::new(0, 0, w, surface.h), PAPER, 0);
+    surface.canvas(|c| {
+        c.stroke_rounded_rect(Area::new(0, 0, w, surface.h), 0.0, 2.0, 0xd8ddd5, 255);
+        for index in 0..if pair { 2 } else { 1 } {
+            let x = pad + index * (col + gap);
+            let badge = Area::new(x, 24, 42, 42);
+            c.fill_rounded_rect(
+                badge,
+                11.0,
+                if index == 0 { 0x5943dd } else { 0x00775e },
+                255,
+            );
+            let frame = Area::new(x, 86, col, h);
+            c.fill_rounded_rect(frame, 13.0, 0xffffff, 255);
+            c.stroke_rounded_rect(frame, 13.0, 1.5, 0xd8ddd5, 255);
+        }
+        if text_h > 0 {
+            c.fill_rect(Area::new(pad, text_top - 16, w - pad * 2, 1), 0xd8ddd5, 255);
+        }
+    });
     for (index, img) in std::iter::once(a).chain(b).enumerate() {
-        let x = 40 + index as i32 * (col + 40);
-        let badge = Area::new(x, 25, 48, 48);
-        surface.rect(badge, if index == 0 { 0x5943dd } else { 0x00775e }, 12);
+        let x = pad + index as i32 * (col + gap);
+        let badge = Area::new(x, 24, 42, 42);
         surface.text(
             badge,
             if index == 0 { "A" } else { "B" },
-            28,
+            25,
             true,
             0xffffff,
             CENTER,
         );
         surface.text(
-            Area::new(x + 64, 25, col - 170, 48),
+            Area::new(x + 56, 24, col - 140, 42),
             if index == 0 {
                 "대상 화면"
             } else {
                 "참고 화면"
             },
-            27,
+            25,
             true,
             INK,
             LEFT,
         );
-        let frame = Area::new(x, 96, col, h);
-        surface.canvas(|c| {
-            c.fill_rounded_rect(frame, 14.0, 0xffffff, 255);
-            c.stroke_rounded_rect(frame, 14.0, 1.5, 0xd8dcd6, 255);
-        });
-        surface.blit(img, frame.fit(img.w, img.h, 2.0));
+        let frame = Area::new(x + 8, 94, col - 16, (h - 16).max(16));
+        surface.blit(img, frame.fit(img.w, img.h, max_scale(img)));
     }
     surface.text(
-        Area::new(w - 128, 20, 88, 51),
+        Area::new(w - pad - 76, 22, 76, 42),
         "ici.",
-        38,
+        29,
         true,
-        INK,
-        CENTER,
+        0x4b5c53,
+        RIGHT,
     );
-    surface.text(text_box, request, 35, true, INK, style);
+    if text_h > 0 {
+        surface.text(text_box, request, 31, true, INK, style);
+    }
     surface.image()
 }
 
@@ -440,7 +583,10 @@ const HELP_RIGHT: [(&str, &str); 10] = [
     ("M", "하단 메모 입력 (Ctrl+Enter 적용)"),
     ("T", "로컬 Windows OCR 글자 읽기"),
     ("Ctrl+1~4", "원문 · 한 줄 · 표(TSV) · Markdown 표"),
-    ("F / Q / D", "참고 B 추가 · 같은 크기 · A·B 대조"),
+    (
+        "F / Q / D",
+        "참고 B · 같은 크기 · 대조(O겹침/F번갈아/G맞춤)",
+    ),
 ];
 
 use super::session::{Action, Page, Session};
@@ -510,27 +656,54 @@ impl Session {
             );
         }
         let inspect_knob = if let Some(state) = &self.inspect
-            && !state.highlights
+            && state.is_split()
         {
             let v = self.view;
-            if state.right_preview.get().is_none()
-                && let Ok(img) = resize(&state.right, v.w, v.h)
-            {
-                let _ = state.right_preview.set(img);
-            }
-            let x = state.boundary(v);
-            unsafe {
-                let saved = SaveDC(s.dc);
-                if saved != 0 {
-                    IntersectClipRect(s.dc, x, v.y, v.right(), v.bottom());
-                    s.blit(state.right_preview.get().unwrap_or(&state.right), v);
-                    RestoreDC(s.dc, saved);
+            if state.right_preview.get().is_none() {
+                let rhs = if source == state.right_aligned.bounds() {
+                    resize(&state.right_aligned, v.w, v.h)
+                } else {
+                    state
+                        .right_aligned
+                        .crop(source)
+                        .ok_or_else(|| "확대 메모리 부족".to_string())
+                        .and_then(|area| resize(&area, v.w, v.h))
+                };
+                if let Ok(img) = rhs {
+                    let _ = state.right_preview.set(img);
                 }
             }
-            Some((
-                x,
-                Area::new(x - px(22), v.y + v.h / 2 - px(15), px(44), px(30)),
-            ))
+            if let Some(pos) = state.boundary(v, source) {
+                unsafe {
+                    let saved = SaveDC(s.dc);
+                    if saved != 0 {
+                        if state.horizontal {
+                            IntersectClipRect(s.dc, v.x, pos, v.right(), v.bottom());
+                        } else {
+                            IntersectClipRect(s.dc, pos, v.y, v.right(), v.bottom());
+                        }
+                        s.blit(state.right_preview.get().unwrap_or(&state.right_aligned), v);
+                        RestoreDC(s.dc, saved);
+                    }
+                }
+                let knob = if state.horizontal {
+                    Area::new(v.x + v.w / 2 - px(22), pos - px(15), px(44), px(30))
+                } else {
+                    Area::new(pos - px(22), v.y + v.h / 2 - px(15), px(44), px(30))
+                };
+                Some((pos, state.horizontal, knob))
+            } else {
+                // Entire zoomed viewport lies on the B side of the split line.
+                let on_b_side = if state.horizontal {
+                    source.y >= state.split
+                } else {
+                    source.x >= state.split
+                };
+                if on_b_side {
+                    s.blit(state.right_preview.get().unwrap_or(&state.right_aligned), v);
+                }
+                None
+            }
         } else {
             None
         };
@@ -610,13 +783,38 @@ impl Session {
                 }
             }
 
-            if let Some((x, knob)) = inspect_knob {
+            if let Some((pos, horizontal, knob)) = inspect_knob {
                 let v = self.view;
-                c.fill_rect(Area::new(x - px(2), v.y, px(4), v.h), INK, 220);
-                c.fill_rect(Area::new(x - px(1), v.y, px(2), v.h), MINT, 255);
+                if horizontal {
+                    c.fill_rect(Area::new(v.x, pos - px(2), v.w, px(4)), INK, 220);
+                    c.fill_rect(Area::new(v.x, pos - px(1), v.w, px(2)), MINT, 255);
+                } else {
+                    c.fill_rect(Area::new(pos - px(2), v.y, px(4), v.h), INK, 220);
+                    c.fill_rect(Area::new(pos - px(1), v.y, px(2), v.h), MINT, 255);
+                }
                 c.soft_shadow(knob, px(15) as f32, px(8).max(4), px(2), 110);
                 c.fill_rounded_rect(knob, px(15) as f32, MINT, 255);
                 c.stroke_rounded_rect(knob, px(15) as f32, 1.0, 0xffffff, 90);
+            }
+
+            if let Some(state) = &self.inspect
+                && state.is_diff()
+                && let Some(bounds) = state.diff_bounds()
+                && let Some(vis) = bounds.clip(source)
+            {
+                let a = source.map(Point::new(vis.x, vis.y), self.view.w, self.view.h);
+                let b = source.map(
+                    Point::new(vis.right(), vis.bottom()),
+                    self.view.w,
+                    self.view.h,
+                );
+                let box_r = Area::new(
+                    self.view.x + a.x - 2,
+                    self.view.y + a.y - 2,
+                    (b.x - a.x).max(4) + 4,
+                    (b.y - a.y).max(4) + 4,
+                );
+                c.stroke_rounded_rect(box_r, 4.0, 1.5, MINT, 215);
             }
 
             if self.is_input() && self.entry_frame.w > 0 {
@@ -757,8 +955,15 @@ impl Session {
         });
 
         // Crisp ClearType text pass.
-        if let Some((_, knob)) = inspect_knob {
-            s.text(knob, "↔", px(18), true, INK, CENTER);
+        if let Some((_, horizontal, knob)) = inspect_knob {
+            s.text(
+                knob,
+                if horizontal { "↕" } else { "↔" },
+                px(18),
+                true,
+                INK,
+                CENTER,
+            );
         }
         s.text(
             Area::new(px(24), px(9), px(55), px(44)),
@@ -989,6 +1194,7 @@ impl Session {
     }
 
     fn is_active(&self, action: Action) -> bool {
+        use super::inspect::InspectMode;
         match action {
             Action::Mark(tool) => self.tool == tool,
             Action::Format(i) => self.ocr_format == i,
@@ -997,8 +1203,25 @@ impl Session {
                 .get(idx)
                 .is_some_and(|(tag, _)| !self.language.is_empty() && self.language == *tag),
             Action::Preset(intent) => self.intent == intent,
-            Action::Split => self.inspect.as_ref().is_some_and(|v| !v.highlights),
-            Action::Highlight => self.inspect.as_ref().is_some_and(|v| v.highlights),
+            Action::PairLayout => self.is_pair_vertical(),
+            Action::Split => self
+                .inspect
+                .as_ref()
+                .is_some_and(|v| v.mode == InspectMode::Split),
+            Action::Highlight => self
+                .inspect
+                .as_ref()
+                .is_some_and(|v| v.mode == InspectMode::Diff),
+            Action::Onion => self
+                .inspect
+                .as_ref()
+                .is_some_and(|v| v.mode == InspectMode::Onion),
+            Action::Flicker => self
+                .inspect
+                .as_ref()
+                .is_some_and(|v| v.mode == InspectMode::Flicker),
+            Action::SplitAxis => self.inspect.as_ref().is_some_and(|v| v.horizontal),
+            Action::AutoAlign => self.inspect.as_ref().is_some_and(|v| v.offset != (0, 0)),
             Action::ZoomCycle => self.zoom.level > 0,
             Action::Help => self.show_help,
             _ => false,

@@ -32,7 +32,10 @@ impl Zoom {
 }
 impl Session {
     pub fn magnify(&mut self, delta: i32, at: Point) {
-        if self.page != Page::Edit || self.down.is_some() || self.zoom.pan.is_some() {
+        if !matches!(self.page, Page::Edit | Page::Inspect)
+            || self.down.is_some()
+            || self.zoom.pan.is_some()
+        {
             return;
         }
         let Some(pic) = self.preview.as_ref() else {
@@ -60,6 +63,9 @@ impl Session {
         self.zoom.source = Area::new(0, 0, w, h);
         self.zoom.place(anchor.x - origin.x, anchor.y - origin.y);
         self.scaled.take();
+        if let Some(view) = &mut self.inspect {
+            view.right_preview.take();
+        }
         self.hint.clear();
     }
     pub fn begin_pan(&mut self, at: Point) -> bool {
@@ -77,6 +83,9 @@ impl Session {
             self.zoom.place(r.x + dx, r.y + dy);
             if old != self.zoom.source {
                 self.scaled.take();
+                if let Some(view) = &mut self.inspect {
+                    view.right_preview.take();
+                }
             }
         }
     }
