@@ -105,6 +105,7 @@ struct App {
 
     frame: Option<task::Task<(Image, Monitor)>>,
     text: Option<task::Task<ici::ocr::Reading>>,
+    ocr_boosted: bool,
     delay: Option<Instant>,
     toast_until: Option<Instant>,
     timer_active: bool,
@@ -121,6 +122,9 @@ impl App {
         }
         if let Some(weight) = self.config.ink_weight {
             self.s.ink.weight = weight;
+        }
+        if let Some(lang) = &self.config.ocr_lang {
+            self.s.language = lang.clone();
         }
     }
     fn save_config(&self) {
@@ -260,11 +264,42 @@ impl App {
                     return Ok(true);
                 }
                 self.pressed = self.s.hit(p);
+                if self.pressed.is_none() && self.s.page == Page::Edit && self.s.view.contains(p) {
+                    if self.s.tool == ici::edit::Tool::Callout {
+                        let (w, h) = self.s.shots.last().unwrap().size();
+                        self.s.callout_at =
+                            Some(self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p));
+                        self.entry_page(Page::Callout, "")?;
+                        invalidate(self.hwnd);
+                        return Ok(true);
+                    }
+                    if self.s.tool == ici::edit::Tool::Move {
+                        let (w, h) = self.s.shots.last().unwrap().size();
+                        let src_pt = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p);
+                        let tol = ((w.max(h) as f64
+                            / self.s.view.w.max(self.s.view.h).max(1) as f64)
+                            * 10.0)
+                            .round()
+                            .clamp(6.0, 28.0) as i32;
+                        let hit = self.s.shots.last().unwrap().hit_mark(src_pt, tol);
+                        self.s.shots.last_mut().unwrap().select(hit);
+                        if hit.is_some() {
+                            self.s.move_origin = Some(src_pt);
+                            self.s.down = Some(p);
+                            unsafe {
+                                SetCapture(self.hwnd);
+                            }
+                        }
+                        invalidate(self.hwnd);
+                        return Ok(true);
+                    }
+                }
                 if self.pressed.is_none()
                     && (matches!(self.s.page, Page::Select | Page::Edit)
                         || self.s.inspect.as_ref().is_some_and(|i| !i.highlights))
                     && self.s.view.contains(p)
                 {
+                    self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                     self.s.down = Some(p);
                     self.s.move_split()
                 }
@@ -275,6 +310,7 @@ impl App {
             WM_LBUTTONUP => {
                 let pressed = self.pressed.take();
                 self.s.cursor = p;
+                self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                 unsafe {
                     ReleaseCapture();
                 }
@@ -294,6 +330,7 @@ impl App {
                 self.s.pan_to(p);
                 self.s.cursor = p;
                 if self.s.down.is_some() {
+                    self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                     self.s.move_split()
                 }
                 if self.s.view.contains(p)
@@ -324,6 +361,7 @@ impl App {
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 self.s.zoom.pan = None;
                 self.s.down = None;
+                self.s.move_origin = None;
                 self.pressed = None;
             }
             WM_RBUTTONUP => self.escape()?,
@@ -476,9 +514,43 @@ impl App {
                 _ => {}
             }
         }
+        if self.s.page == Page::Edit
+            && let Some(shot) = self.s.shots.last_mut()
+            && shot.selected().is_some()
+        {
+            let step = if unsafe { GetKeyState(VK_SHIFT as _) < 0 } {
+                10
+            } else {
+                1
+            };
+            match key {
+                VK_DELETE | VK_BACK => {
+                    self.s.preview.take();
+                    if self.s.shots.last_mut().unwrap().delete_selected() {
+                        self.s.show(Page::Edit)?;
+                        self.show_toast("선택한 표시를 삭제했습니다.", false);
+                    }
+                    return Ok(());
+                }
+                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                    let (dx, dy) = match key {
+                        VK_LEFT => (-step, 0),
+                        VK_RIGHT => (step, 0),
+                        VK_UP => (0, -step),
+                        _ => (0, step),
+                    };
+                    self.s.preview.take();
+                    if self.s.shots.last_mut().unwrap().move_selected(dx, dy) {
+                        self.s.show(Page::Edit)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let a = match key {
             VK_ESCAPE => return self.escape(),
-            0x31..=0x33
+            0x31..=0x34
                 if self.s.page == Page::Ocr && unsafe { GetKeyState(VK_CONTROL as _) < 0 } =>
             {
                 Action::Format(key as usize - 0x31)
@@ -487,24 +559,28 @@ impl App {
                 Action::Copy
             }
             VK_RETURN
-                if self.s.page == Page::Note
+                if matches!(self.s.page, Page::Note | Page::Callout)
                     || self.s.page == Page::Edit && self.s.shots.len() == 2 =>
             {
                 Action::Accept
             }
             VK_RETURN => Action::Copy,
             _ if self.s.is_input() => return Ok(()),
+            0x45 => Action::Mark(ici::edit::Tool::Move),
             0x41 => Action::Mark(ici::edit::Tool::Arrow),
             0x42 => Action::Mark(ici::edit::Tool::Highlight),
+            0x48 => Action::Mark(ici::edit::Tool::Marker),
             0x52 => Action::Mark(ici::edit::Tool::Mask),
             0x4e => Action::Mark(ici::edit::Tool::Number),
+            0x4b => Action::Mark(ici::edit::Tool::Callout),
+            0x47 => Action::Mark(ici::edit::Tool::Ruler),
             0x58 => Action::Mark(ici::edit::Tool::Trim),
             0x56 => Action::InkColor,
             0x57 => Action::Weight,
             0x59 => Action::Redo,
             0x5a if unsafe { GetKeyState(VK_SHIFT as _) < 0 } => Action::Redo,
             0x5a => Action::Undo,
-            0x54 => Action::Ocr(""),
+            0x54 => Action::Ocr,
             0x53 => Action::Save,
             0x50 => Action::Pin,
             0x46 => Action::Reference,
@@ -711,6 +787,7 @@ fn create_app() -> Result<App, String> {
             paint_buffer: RefCell::new(None),
             frame: None,
             text: None,
+            ocr_boosted: false,
             delay: None,
             toast_until: None,
             timer_active: false,
@@ -774,7 +851,7 @@ fn launch(demo: bool) -> Result<(), String> {
                 }
                 if m.wParam == VK_ESCAPE as usize
                     || m.wParam == VK_F1 as usize
-                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x33)
+                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x34)
                 {
                     SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
                     continue;

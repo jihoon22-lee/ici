@@ -100,6 +100,20 @@ fn isolated_editor_messages() {
         key(b'Z' as u16);
         with_app(|a| assert_eq!(a.s.shots[0].count(), 0));
         key(b'Y' as u16);
+        key(b'H' as u16);
+        message(hwnd, WM_LBUTTONDOWN, 1, point(a));
+        message(hwnd, WM_MOUSEMOVE, 1, point(b));
+        message(hwnd, WM_LBUTTONUP, 0, point(b));
+        key(b'K' as u16);
+        message(hwnd, WM_LBUTTONDOWN, 1, point(a));
+        assert_eq!(page(), Page::Callout);
+        assert_ne!(SetWindowTextW(entry, wide("간격 16px").as_ptr()), 0);
+        key(VK_RETURN);
+        assert_eq!(page(), Page::Edit);
+        key(b'E' as u16);
+        message(hwnd, WM_LBUTTONDOWN, 1, point(a));
+        message(hwnd, WM_LBUTTONUP, 0, point(a));
+        key(VK_DELETE);
         key(b'M' as u16);
         assert_eq!(page(), Page::Note);
         assert_ne!(

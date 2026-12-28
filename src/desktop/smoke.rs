@@ -53,16 +53,16 @@ pub fn check(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     repeat_edits(path)?;
     let mut shot = Shot::new(src.crop(Area::new(60, 42, 720, 376)).ok_or("crop")?);
     let a = shot.render(None);
-    shot.add(Mark {
-        tool: Tool::Arrow,
-        a: Point::new(500, 282),
-        b: Point::new(578, 181),
-    });
-    shot.add(Mark {
-        tool: Tool::Mask,
-        a: Point::new(31, 169),
-        b: Point::new(240, 229),
-    });
+    shot.add(Mark::simple(
+        Tool::Arrow,
+        Point::new(500, 282),
+        Point::new(578, 181),
+    ));
+    shot.add(Mark::simple(
+        Tool::Mask,
+        Point::new(31, 169),
+        Point::new(240, 229),
+    ));
     let b = shot.render(None);
     let pic = card(&a, Some(&b), Intent::Layout.text())?;
     let png = pic.png()?;
@@ -167,11 +167,11 @@ fn frames(path: &Path, src: &Image) -> Result<(), Box<dyn std::error::Error>> {
             return Err("uncropped source".into());
         }
         if i == 0 {
-            s.shots[0].add(Mark {
-                tool: Tool::Arrow,
-                a: Point::new(510, 300),
-                b: Point::new(620, 196),
-            });
+            s.shots[0].add(Mark::simple(
+                Tool::Arrow,
+                Point::new(510, 300),
+                Point::new(620, 196),
+            ));
             s.show(Page::Edit)?;
             s.paint(&dest);
             fs::write(path.join("edit.png"), dest.image()?.png()?)?;

@@ -54,11 +54,11 @@ fn render_timings() {
     s.cursor = Point::new(1920, 1080);
     s.finish_drag().unwrap();
     for i in 0..12 {
-        s.shots[0].add(Mark {
-            tool: Tool::Arrow,
-            a: Point::new(30, 100 * i),
-            b: Point::new(2500, 600 + 100 * i),
-        });
+        s.shots[0].add(Mark::simple(
+            Tool::Arrow,
+            Point::new(30, 100 * i),
+            Point::new(2500, 600 + 100 * i),
+        ));
     }
     s.show(Page::Edit).unwrap();
     s.down = Some(Point::new(450, 340));

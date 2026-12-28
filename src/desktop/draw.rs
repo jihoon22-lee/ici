@@ -174,6 +174,42 @@ impl Surface {
         self.rect(Area::new(a.x - t, a.y, t, a.h), c, 0);
         self.rect(Area::new(a.right(), a.y, t, a.h), c, 0);
     }
+    pub fn measure_text(&self, s: &str, size: i32, bold: bool, max_w: i32) -> (i32, i32) {
+        unsafe {
+            let mut fonts = self.fonts.borrow_mut();
+            let font = if let Some((_, _, handle)) = fonts
+                .iter()
+                .find(|(height, weight, _)| *height == size && *weight == bold)
+            {
+                *handle
+            } else {
+                let handle = font(size, bold);
+                if !handle.is_null() {
+                    fonts.push((size, bold, handle));
+                }
+                handle
+            };
+            let old = SelectObject(self.dc, font);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: max_w.max(32),
+                bottom: 4000,
+            };
+            DrawTextW(
+                self.dc,
+                wide(s).as_ptr(),
+                -1,
+                &mut rect,
+                DT_WORDBREAK | DT_EDITCONTROL | DT_CALCRECT | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+            (
+                (rect.right - rect.left).max(8),
+                (rect.bottom - rect.top).max(size),
+            )
+        }
+    }
     pub fn text(&self, a: Area, s: &str, size: i32, bold: bool, rgb: u32, align: u32) -> i32 {
         unsafe {
             let mut fonts = self.fonts.borrow_mut();
@@ -320,30 +356,91 @@ pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String
     surface.image()
 }
 
+/// Pre-render an anti-aliased high-contrast callout label stamp with ClearType Korean text.
+pub fn render_callout_stamp(
+    text: &str,
+    ink: ici::marks::Ink,
+    source_edge: i32,
+) -> Option<ici::edit::Stamp> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let font_px = ((source_edge + 350) / 38).clamp(16, 42) + (ink.weight.clamp(1, 3) - 1) * 4;
+    let max_w = (source_edge / 2).clamp(220, 560);
+    let (tw, th) = Surface::new(1, 1)?.measure_text(trimmed, font_px, true, max_w);
+    let pad_x = (font_px * 7 / 10).max(12);
+    let pad_y = (font_px * 4 / 10).max(8);
+    let pw = (tw + pad_x * 2 + 4).clamp(40, 1200);
+    let ph = (th + pad_y * 2 + 4).clamp(28, 600);
+    let surface = Surface::new(pw, ph)?;
+    let pill = Area::new(1, 1, pw - 2, ph - 2);
+    let radius = (ph as f32 * 0.32).clamp(8.0, 16.0);
+    surface.rect(Area::new(0, 0, pw, ph), ink.color, 0);
+    let text_color = if ink.color == ici::marks::PALETTE[4] {
+        0x14171e
+    } else {
+        0xffffff
+    };
+    surface.text(
+        Area::new(1 + pad_x, 1 + pad_y, tw + 4, th + 4),
+        trimmed,
+        font_px,
+        true,
+        text_color,
+        DT_WORDBREAK | DT_EDITCONTROL,
+    );
+    surface.canvas(|c| {
+        c.stroke_rounded_rect(pill, radius, 1.8, 0xffffff, 235);
+    });
+    let mut img = surface.image().ok()?;
+    let cx = pill.x as f32 + pill.w as f32 * 0.5;
+    let cy = pill.y as f32 + pill.h as f32 * 0.5;
+    let hx = pill.w as f32 * 0.5;
+    let hy = pill.h as f32 * 0.5;
+    for y in 0..ph {
+        let py = y as f32 + 0.5;
+        for x in 0..pw {
+            let px = x as f32 + 0.5;
+            let qx = (px - cx).abs() - (hx - radius);
+            let qy = (py - cy).abs() - (hy - radius);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+            let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let p = &mut img.pixels[(y * pw + x) as usize];
+            *p = (cov << 24) | (*p & 0xffffff);
+        }
+    }
+    Some(ici::edit::Stamp {
+        w: pw,
+        h: ph,
+        pixels: img.pixels,
+    })
+}
+
 const HELP_LEFT: [(&str, &str); 10] = [
     ("Tab / 1~4", "이번에만 복사 · 글자 · 고정으로 시작"),
-    ("L", "11×11 확대경과 좌표 · HEX 표시"),
-    ("C", "포인터 위치의 HEX 색상 복사"),
+    ("L / C", "11×11 확대경 · 포인터 HEX 색상 복사"),
     ("방향키", "1px 미세 이동 (Shift 10px)"),
     ("Space", "선택 시작점 지정 및 확정"),
     ("Enter", "현재 결과 복사 (선택 전 전체 영역)"),
-    ("S", "타임스탬프 이름으로 PNG 저장"),
-    ("P", "다른 창 위에 참고 이미지 고정"),
+    ("S / P", "타임스탬프 PNG 저장 · 화면 위 고정"),
     ("휠 / + −", "편집 보기 2× · 4× · 8× 확대"),
     ("0 / 가운데", "전체 보기 복귀 / 확대 상태 이동"),
+    ("Shift 드래그", "화살표 45° · 정사각형 · 수평/수직 스냅"),
+    ("Esc / F1", "이전 단계 또는 닫기 · 단축키 안내"),
 ];
 
 const HELP_RIGHT: [(&str, &str); 10] = [
-    ("A / B / R", "화살표 · 강조 상자 · 불투명 가림"),
-    ("N / X", "순번 배지 (1~99) · 다시 자르기"),
+    ("E / Del", "표시 선택·드래그/방향키 이동 · 삭제"),
+    ("A / B / H", "화살표 · 강조 상자 · 형광펜"),
+    ("R / N / K", "불투명 가림 · 순번(1~99) · 텍스트 말풍선"),
+    ("G / X", "스마트 픽셀 측정 · 다시 자르기"),
     ("V / W", "잉크 색 전환 · 선 굵기 1~3단계"),
     ("Z / Y", "실행 취소 · 다시 실행 (최대 300회)"),
     ("M", "하단 메모 입력 (Ctrl+Enter 적용)"),
     ("T", "로컬 Windows OCR 글자 읽기"),
-    ("Ctrl+1/2/3", "원문 · 한 줄 · 표(TSV) 전환"),
-    ("F / Q", "참고 화면 B 추가 · A와 같은 크기"),
-    ("D / Space", "A·B 분할 대조 · RGB 차이 강조"),
-    ("Esc / F1", "이전 단계 또는 닫기 · 단축키 안내"),
+    ("Ctrl+1~4", "원문 · 한 줄 · 표(TSV) · Markdown 표"),
+    ("F / Q / D", "참고 B 추가 · 같은 크기 · A·B 대조"),
 ];
 
 use super::session::{Action, Page, Session};
@@ -460,6 +557,59 @@ impl Session {
             );
             c.stroke_rounded_rect(frame, 2.0, 1.0, DOCK_BORDER, 220);
 
+            // Highlight selected non-destructive mark when Move tool is active.
+            if self.page == Page::Edit
+                && let Some(bounds) = self.shots.last().and_then(|sh| sh.selected_bounds())
+            {
+                let map_pt = |pt: Point| {
+                    let p = source.map(pt, self.view.w, self.view.h);
+                    Point::new(self.view.x + p.x, self.view.y + p.y)
+                };
+                let (dx, dy) = if self.tool == ici::edit::Tool::Move
+                    && let Some(origin) = self.move_origin
+                {
+                    let cur = self.zoom.map(self.view, img.bounds(), self.cursor);
+                    (cur.x - origin.x, cur.y - origin.y)
+                } else {
+                    (0, 0)
+                };
+                let shifted = Area::new(bounds.x + dx, bounds.y + dy, bounds.w, bounds.h);
+                if let Some(vis) = shifted.clip(source) {
+                    let a = map_pt(Point::new(vis.x, vis.y));
+                    let b = map_pt(Point::new(vis.right(), vis.bottom()));
+                    let sel = Area::new(
+                        a.x - 4,
+                        a.y - 4,
+                        (b.x - a.x).max(8) + 8,
+                        (b.y - a.y).max(8) + 8,
+                    );
+                    c.stroke_rounded_rect(sel, 5.0, 1.8, MINT, 240);
+                }
+            }
+
+            // Subtle OCR recognized-word underlines on the original image for easy proofreading.
+            if self.page == Page::Ocr && !self.ocr_words.is_empty() {
+                let bounds = img.bounds();
+                for word in &self.ocr_words {
+                    if let Some(vis) = word.bounds.clip(bounds) {
+                        let a =
+                            bounds.map(Point::new(vis.x, vis.bottom()), self.view.w, self.view.h);
+                        let b = bounds.map(
+                            Point::new(vis.right(), vis.bottom()),
+                            self.view.w,
+                            self.view.h,
+                        );
+                        let ul = Area::new(
+                            self.view.x + a.x,
+                            (self.view.y + a.y).min(self.view.bottom() - 2),
+                            (b.x - a.x).max(2),
+                            2,
+                        );
+                        c.fill_rect(ul, MINT, 145);
+                    }
+                }
+            }
+
             if let Some((x, knob)) = inspect_knob {
                 let v = self.view;
                 c.fill_rect(Area::new(x - px(2), v.y, px(4), v.h), INK, 220);
@@ -546,7 +696,7 @@ impl Session {
                     }
                 }
 
-                if !b.shortcut.is_empty() && b.area.w >= px(46) {
+                if !b.shortcut.is_empty() && b.area.w >= px(84) {
                     let cap = keycap_rect(b.area, b.shortcut, self.scale);
                     let cap_bg = if primary {
                         0x76d6a4
@@ -627,6 +777,7 @@ impl Session {
             Page::Inspect => "A / B  ·  화면 대조",
             Page::Ocr => "글자 복사  ·  원본과 대조하고 아래에서 고치세요",
             Page::Note => "메모  ·  전달할 내용을 입력하세요",
+            Page::Callout => "말풍선  ·  이미지 위에 올릴 짧은 문구를 입력하세요",
             _ => "",
         };
         let title_right = self
@@ -666,7 +817,7 @@ impl Session {
                 _ if b.icon.is_some() => px(27),
                 _ => px(8),
             };
-            let right_pad = if !b.shortcut.is_empty() && b.area.w >= px(46) {
+            let right_pad = if !b.shortcut.is_empty() && b.area.w >= px(84) {
                 keycap_rect(b.area, b.shortcut, self.scale).w + px(10)
             } else {
                 px(8)
@@ -685,6 +836,11 @@ impl Session {
                         b.label
                     }
                 }
+                Action::OcrLang(idx) => self
+                    .ocr_langs
+                    .get(idx)
+                    .map(|(_, label)| label.as_str())
+                    .unwrap_or(""),
                 _ => b.label,
             };
             if !text_str.is_empty() {
@@ -711,7 +867,7 @@ impl Session {
                     align,
                 );
             }
-            if !b.shortcut.is_empty() && b.area.w >= px(46) {
+            if !b.shortcut.is_empty() && b.area.w >= px(84) {
                 let cap = keycap_rect(b.area, b.shortcut, self.scale);
                 let cap_fg = if !enabled {
                     DISABLED_FG
@@ -737,6 +893,23 @@ impl Session {
                     "보기 {}×    ·    가운데 드래그 이동    ·    0 전체 보기    ·    전체 선택을 내보냅니다",
                     1 << self.zoom.level
                 )
+            } else if self.tool == ici::edit::Tool::Move {
+                if shot.selected().is_some() {
+                    "드래그 또는 방향키로 이동  ·  Delete 삭제  ·  Z 되돌리기".into()
+                } else {
+                    "이미지의 표시를 클릭해 선택 · 이동 · 삭제하세요.".into()
+                }
+            } else if self.tool == ici::edit::Tool::Callout {
+                "이미지 위 원하는 곳을 클릭해 말풍선 문구를 입력하세요.".into()
+            } else if self.tool == ici::edit::Tool::Ruler {
+                if let Some(mark) = self.drag_mark() {
+                    ici::edit::ruler_summary(mark.a, mark.b)
+                } else {
+                    "드래그로 거리 측정  ·  빈 공간 클릭으로 자동 간격 측정  ·  Shift 수평/수직"
+                        .into()
+                }
+            } else if self.tool == ici::edit::Tool::Marker {
+                "글자 위를 드래그해 형광펜 강조  ·  Shift 수평/수직 직선".into()
             } else if self.tool == ici::edit::Tool::Trim {
                 "남길 부분을 드래그하세요.  ·  Z로 되돌리기".into()
             } else if self.tool == ici::edit::Tool::Number {
@@ -819,7 +992,10 @@ impl Session {
         match action {
             Action::Mark(tool) => self.tool == tool,
             Action::Format(i) => self.ocr_format == i,
-            Action::Ocr(lang) => !lang.is_empty() && self.language == lang,
+            Action::OcrLang(idx) => self
+                .ocr_langs
+                .get(idx)
+                .is_some_and(|(tag, _)| !self.language.is_empty() && self.language == *tag),
             Action::Preset(intent) => self.intent == intent,
             Action::Split => self.inspect.as_ref().is_some_and(|v| !v.highlights),
             Action::Highlight => self.inspect.as_ref().is_some_and(|v| v.highlights),

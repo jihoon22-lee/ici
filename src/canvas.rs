@@ -4,10 +4,14 @@ use crate::image::{Area, Image, Point};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Move,
     Arrow,
     Highlight,
+    Marker,
     Mask,
     Number,
+    Callout,
+    Ruler,
     Trim,
     Undo,
     Redo,
@@ -58,6 +62,31 @@ pub fn blend_px(dst: u32, src: u32, alpha: u8) -> u32 {
     let g = (sg * a + dg * inv + 127) / 255;
     let b = (sb * a + db * inv + 127) / 255;
     0xff000000 | (r << 16) | (g << 8) | b
+}
+
+#[inline]
+pub fn multiply_tint_px(dst: u32, src: u32, strength: u8) -> u32 {
+    let s = u32::from(strength);
+    let inv = 255 - s;
+    let sr = (src >> 16) & 0xff;
+    let sg = (src >> 8) & 0xff;
+    let sb = src & 0xff;
+    let dr = (dst >> 16) & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let db = dst & 0xff;
+    // Multiply keeps dark text crisp on light backgrounds; slight additive lift
+    // keeps highlights visible on dark themes too.
+    let luma = (77 * dr + 150 * dg + 29 * db) >> 8;
+    let mix = |d: u32, c: u32| {
+        if luma >= 96 {
+            let mul = (d * c) / 255;
+            (mul * s + d * inv + 127) / 255
+        } else {
+            let alpha = (s * 2) / 5;
+            (c * alpha + d * (255 - alpha) + 127) / 255
+        }
+    };
+    0xff000000 | (mix(dr, sr) << 16) | (mix(dg, sg) << 8) | mix(db, sb)
 }
 
 #[inline]
@@ -410,6 +439,124 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Semi-transparent highlighter stroke that preserves text legibility on both light and dark UIs.
+    pub fn stroke_marker(&mut self, a: (f32, f32), b: (f32, f32), radius: f32, rgb: u32) {
+        if radius <= 0.0 {
+            return;
+        }
+        let pad = radius + 1.5;
+        let x0 = ((a.0.min(b.0) - pad).floor() as i32).max(0);
+        let y0 = ((a.1.min(b.1) - pad).floor() as i32).max(0);
+        let x1 = ((a.0.max(b.0) + pad).ceil() as i32).min(self.w);
+        let y1 = ((a.1.max(b.1) + pad).ceil() as i32).min(self.h);
+        let abx = b.0 - a.0;
+        let aby = b.1 - a.1;
+        let ab_len2 = abx * abx + aby * aby;
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let apx = px - a.0;
+                let apy = py - a.1;
+                let t = if ab_len2 > 1e-6 {
+                    ((apx * abx + apy * aby) / ab_len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = apx - abx * t;
+                let dy = apy - aby * t;
+                let d = dx.hypot(dy) - radius;
+                let strength = cov_alpha(d, 190);
+                if strength != 0 {
+                    let dst = self.pixels[row + x as usize];
+                    self.pixels[row + x as usize] = multiply_tint_px(dst, rgb, strength);
+                }
+            }
+        }
+    }
+
+    /// Composite an ARGB (0xAARRGGBB) stamp at top-left `at`.
+    pub fn blit_argb(&mut self, at: Point, sw: i32, sh: i32, src: &[u32]) {
+        if sw <= 0 || sh <= 0 || src.len() < (sw * sh) as usize {
+            return;
+        }
+        let dst_rect = Area::new(at.x, at.y, sw, sh);
+        let Some(clip) = self.bounds().clip(dst_rect) else {
+            return;
+        };
+        for y in clip.y..clip.bottom() {
+            let sy = (y - at.y) * sw;
+            let dy = y * self.w;
+            for x in clip.x..clip.right() {
+                let sp = src[(sy + (x - at.x)) as usize];
+                let a = (sp >> 24) as u8;
+                if a != 0 {
+                    let idx = (dy + x) as usize;
+                    self.pixels[idx] = blend_px(self.pixels[idx], sp, a);
+                }
+            }
+        }
+    }
+
+    /// Draw a technical dimension ruler line with perpendicular end ticks and crisp label pill.
+    pub fn draw_ruler(&mut self, a: Point, b: Point, label: &str, color: u32, scale: f32) {
+        let ax = a.x as f32 + 0.5;
+        let ay = a.y as f32 + 0.5;
+        let bx = b.x as f32 + 0.5;
+        let by = b.y as f32 + 0.5;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = dx.hypot(dy).max(1.0);
+        let (nx, ny) = (-dy / len, dx / len);
+        let line_r = (scale * 1.1).clamp(1.0, 4.0);
+        let tick = (scale * 7.5).clamp(6.0, 24.0);
+        // White halo + colored dimension line & end ticks.
+        for (rad, rgb) in [(line_r + 1.2, 0xffffff), (line_r, color)] {
+            self.stroke_capsule((ax, ay), (bx, by), rad, rgb, 255);
+            self.stroke_capsule(
+                (ax - nx * tick, ay - ny * tick),
+                (ax + nx * tick, ay + ny * tick),
+                rad,
+                rgb,
+                255,
+            );
+            self.stroke_capsule(
+                (bx - nx * tick, by - ny * tick),
+                (bx + nx * tick, by + ny * tick),
+                rad,
+                rgb,
+                255,
+            );
+        }
+        // Crisp compact ASCII badge at midpoint (digits, 'x', 'p', '.').
+        let glyph_h = (scale * 11.0).clamp(9.0, 28.0);
+        let glyph_w = glyph_h * 0.54;
+        let gap = glyph_w * 0.30;
+        let count = label.chars().count().max(1) as f32;
+        let text_w = count * glyph_w + (count - 1.0) * gap;
+        let pad_x = (scale * 7.0).clamp(6.0, 18.0);
+        let pad_y = (scale * 4.5).clamp(4.0, 12.0);
+        let pw = (text_w + pad_x * 2.0).round() as i32;
+        let ph = (glyph_h + pad_y * 2.0).round() as i32;
+        let mx = ((ax + bx) * 0.5).round() as i32;
+        let my = ((ay + by) * 0.5).round() as i32;
+        let pill_x = (mx - pw / 2).clamp(2, (self.w - pw - 2).max(2));
+        let pill_y = (my - ph / 2).clamp(2, (self.h - ph - 2).max(2));
+        let pill = Area::new(pill_x, pill_y, pw, ph);
+        let rad = (ph as f32 * 0.45).min(12.0);
+        self.soft_shadow(pill, rad, 4, 2, 95);
+        self.fill_rounded_rect(pill, rad, 0x14171e, 240);
+        self.stroke_rounded_rect(pill, rad, 1.3, color, 255);
+        let sx = pill.x as f32 + (pill.w as f32 - text_w) * 0.5;
+        let sy = pill.y as f32 + (pill.h as f32 - glyph_h) * 0.5;
+        let stroke_r = (glyph_h * 0.085).clamp(0.85, 2.6);
+        for (i, ch) in label.chars().enumerate() {
+            let ox = sx + i as f32 * (glyph_w + gap);
+            draw_vector_char(self, ch, (ox, sy, glyph_w, glyph_h), stroke_r, 0xf4f5f1);
+        }
+    }
+
     pub fn draw_arrow(&mut self, a: Point, b: Point, stroke: f32, color: u32, outline: u32) {
         let ax = a.x as f32 + 0.5;
         let ay = a.y as f32 + 0.5;
@@ -492,10 +639,42 @@ impl<'a> Canvas<'a> {
             c.stroke_capsule(pt(u0, v0), pt(u1, v1), r, rgb, 255);
         };
         match icon {
+            Icon::Move => {
+                seg(self, 0.22, 0.16, 0.28, 0.78);
+                seg(self, 0.22, 0.16, 0.74, 0.52);
+                seg(self, 0.74, 0.52, 0.46, 0.56);
+                seg(self, 0.46, 0.56, 0.28, 0.78);
+                seg(self, 0.48, 0.58, 0.68, 0.84);
+            }
             Icon::Arrow => {
                 seg(self, 0.20, 0.80, 0.80, 0.20);
                 seg(self, 0.42, 0.20, 0.80, 0.20);
                 seg(self, 0.80, 0.20, 0.80, 0.58);
+            }
+            Icon::Marker => {
+                seg(self, 0.20, 0.76, 0.64, 0.22);
+                seg(self, 0.36, 0.78, 0.80, 0.26);
+                seg(self, 0.20, 0.76, 0.36, 0.78);
+                seg(self, 0.64, 0.22, 0.80, 0.26);
+                seg(self, 0.16, 0.86, 0.54, 0.86);
+            }
+            Icon::Callout => {
+                let box_r = Area::new(
+                    (ox + s * 0.14).round() as i32,
+                    (oy + s * 0.16).round() as i32,
+                    (s * 0.72).round().max(4.0) as i32,
+                    (s * 0.52).round().max(4.0) as i32,
+                );
+                self.stroke_rounded_rect(box_r, s * 0.14, (r * 1.8).max(1.4), rgb, 255);
+                seg(self, 0.32, 0.68, 0.24, 0.86);
+                seg(self, 0.24, 0.86, 0.50, 0.68);
+                seg(self, 0.32, 0.42, 0.68, 0.42);
+            }
+            Icon::Ruler => {
+                seg(self, 0.18, 0.78, 0.82, 0.18);
+                seg(self, 0.14, 0.68, 0.28, 0.82);
+                seg(self, 0.72, 0.14, 0.86, 0.28);
+                seg(self, 0.44, 0.46, 0.52, 0.54);
             }
             Icon::Highlight => {
                 let inset = (s * 0.16).round() as i32;
@@ -665,6 +844,30 @@ impl<'a> Canvas<'a> {
                 self.fill_circle(dot.0, dot.1, r * 1.15, rgb, 255);
             }
         }
+    }
+}
+
+fn draw_vector_char(c: &mut Canvas<'_>, ch: char, rect: (f32, f32, f32, f32), r: f32, rgb: u32) {
+    let (ox, oy, w, h) = rect;
+    let p = |u: f32, v: f32| (ox + u * w, oy + v * h);
+    match ch {
+        '0'..='9' => draw_vector_digit(c, ch as u8 - b'0', rect, r, rgb),
+        '×' | 'x' | 'X' => {
+            c.stroke_capsule(p(0.16, 0.28), p(0.84, 0.82), r, rgb, 255);
+            c.stroke_capsule(p(0.84, 0.28), p(0.16, 0.82), r, rgb, 255);
+        }
+        'p' => {
+            c.stroke_capsule(p(0.18, 0.30), p(0.18, 0.98), r, rgb, 255);
+            c.stroke_capsule(p(0.18, 0.34), p(0.76, 0.34), r, rgb, 255);
+            c.stroke_capsule(p(0.76, 0.34), p(0.86, 0.50), r, rgb, 255);
+            c.stroke_capsule(p(0.86, 0.50), p(0.76, 0.68), r, rgb, 255);
+            c.stroke_capsule(p(0.76, 0.68), p(0.18, 0.68), r, rgb, 255);
+        }
+        '.' => {
+            let pt = p(0.50, 0.86);
+            c.fill_circle(pt.0, pt.1, r * 1.15, rgb, 255);
+        }
+        _ => {}
     }
 }
 

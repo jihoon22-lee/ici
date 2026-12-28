@@ -134,18 +134,38 @@ impl App {
                 SetFocus(self.entry);
             }
             match result {
-                Ok(reading) if !reading.text.trim().is_empty() => {
+                Ok(mut reading) if !reading.text.trim().is_empty() => {
+                    if self.ocr_boosted {
+                        for w in &mut reading.words {
+                            w.bounds = Area::new(
+                                w.bounds.x / 2,
+                                w.bounds.y / 2,
+                                (w.bounds.w / 2).max(1),
+                                (w.bounds.h / 2).max(1),
+                            );
+                        }
+                    }
                     self.set_entry(&reading.text);
                     self.s.ocr_format = 0;
                     let one = reading.one_line();
-                    self.s.ocr_drafts = [reading.text, one, reading.table.unwrap_or_default()];
-                    self.s.hint = "원본의 숫자와 문구를 확인하세요.   ·   Ctrl + Enter 복사".into();
+                    self.s.ocr_words = reading.words;
+                    self.s.ocr_drafts = [
+                        reading.text,
+                        one,
+                        reading.table.unwrap_or_default(),
+                        reading.markdown_table.unwrap_or_default(),
+                    ];
+                    self.s.hint =
+                        "원본의 밑줄 표시와 문구를 확인하세요.   ·   Ctrl+1~4 형식   ·   Ctrl+Enter 복사"
+                            .into();
                 }
                 Ok(_) => {
+                    self.s.ocr_words.clear();
                     self.s.hint =
                         "읽은 글자가 없습니다. 다른 언어를 선택하거나 직접 입력하세요.".into()
                 }
                 Err(e) => {
+                    self.s.ocr_words.clear();
                     self.s.hint =
                         "글자 인식 실패   ·   다른 언어나 이미지 복사를 사용하세요.".into();
                     return Err(e);
@@ -203,7 +223,9 @@ impl App {
         self.text = None;
         let _ = self.sync_timer();
         self.s.ocr_drafts = Default::default();
+        self.s.ocr_words.clear();
         self.s.ocr_format = 0;
+        self.s.callout_at = None;
         self.set_entry("");
         unsafe {
             ShowWindow(self.entry, SW_HIDE);
@@ -211,7 +233,7 @@ impl App {
             SetFocus(self.hwnd);
         }
     }
-    fn entry_page(&mut self, page: Page, value: &str) -> Result<(), String> {
+    pub(super) fn entry_page(&mut self, page: Page, value: &str) -> Result<(), String> {
         if !self.s.is_input() {
             self.back = self.s.page
         }
@@ -227,7 +249,11 @@ impl App {
             SendMessageW(
                 self.entry,
                 EM_SETLIMITTEXT,
-                if page == Page::Note { 160 } else { 65535 },
+                match page {
+                    Page::Callout => 64,
+                    Page::Note => 160,
+                    _ => 65535,
+                },
                 0,
             );
             self.set_entry(value);
@@ -236,9 +262,15 @@ impl App {
         }
         Ok(())
     }
-    fn start_ocr(&mut self, tag: &'static str, boost: bool) -> Result<(), String> {
+    fn start_ocr(&mut self, tag: String, boost: bool) -> Result<(), String> {
         if self.text.is_some() {
             return Ok(());
+        }
+        if !cfg!(test) {
+            let langs = native::available_ocr_languages();
+            if !langs.is_empty() {
+                self.s.ocr_langs = langs;
+            }
         }
         if boost {
             let (w, h) = self.s.shots[0].size();
@@ -267,7 +299,8 @@ impl App {
             return Ok(());
         }
         self.entry_page(Page::Ocr, &existing)?;
-        self.s.language = tag;
+        self.s.language = tag.clone();
+        self.ocr_boosted = boost;
         let image = self.s.shots[0].render(None);
         self.text = Some(task::Task::start(16, move |cancel| {
             let input = if boost {
@@ -275,7 +308,7 @@ impl App {
             } else {
                 image
             };
-            native::recognize_layout(&input, tag, cancel)
+            native::recognize_layout(&input, &tag, cancel)
         })?);
         if let Err(e) = self.sync_timer() {
             self.text = None;
@@ -330,13 +363,14 @@ impl App {
             return Ok(());
         }
         if self.s.down.take().is_some() || self.s.zoom.pan.take().is_some() {
+            self.s.move_origin = None;
             unsafe {
                 ReleaseCapture();
             }
             return Ok(());
         }
         match self.s.page {
-            Page::Ocr | Page::Note => {
+            Page::Ocr | Page::Note | Page::Callout => {
                 self.hide_entry();
                 self.s.show(self.back)?
             }
@@ -370,6 +404,11 @@ impl App {
             Tolerance => self.s.inspect_mode(true, true),
             Mark(tool) => {
                 self.s.tool = tool;
+                if tool != ici::edit::Tool::Move
+                    && let Some(shot) = self.s.shots.last_mut()
+                {
+                    shot.select(None);
+                }
                 self.s.hint.clear()
             }
             InkColor => {
@@ -424,6 +463,28 @@ impl App {
                     ),
                 );
             }
+            Accept if self.s.page == Page::Callout => {
+                let text = self.read_entry();
+                let at = self.s.callout_at.take().unwrap_or(Point::new(24, 24));
+                self.hide_entry();
+                if !text.trim().is_empty() {
+                    let (w, h) = self.s.shots.last().unwrap().size();
+                    let stamp = draw::render_callout_stamp(&text, self.s.ink, w.max(h))
+                        .map(std::rc::Rc::new);
+                    let pos = if let Some(st) = &stamp {
+                        Point::new(
+                            (at.x - st.w / 2).clamp(0, (w - st.w).max(0)),
+                            (at.y - st.h / 2).clamp(0, (h - st.h).max(0)),
+                        )
+                    } else {
+                        at
+                    };
+                    self.s.preview.take();
+                    let mark = ici::edit::Mark::callout(pos, text.trim(), stamp);
+                    self.s.shots.last_mut().unwrap().commit(mark, self.s.ink);
+                }
+                self.s.show(Page::Edit)?;
+            }
             Accept if self.s.page == Page::Note => {
                 let text = self.read_entry();
                 self.s.shots[0].note = text;
@@ -448,13 +509,26 @@ impl App {
                 }
             }
             Note => self.entry_page(Page::Note, &self.s.shots[0].note.clone())?,
-            Ocr(tag) => self.start_ocr(tag, false)?,
-            Boost => self.start_ocr(self.s.language, true)?,
+            Ocr => {
+                let lang = self.s.language.clone();
+                self.start_ocr(lang, false)?
+            }
+            OcrLang(idx) => {
+                if let Some((tag, _)) = self.s.ocr_langs.get(idx).cloned() {
+                    self.config.ocr_lang = Some(tag.clone());
+                    self.save_config();
+                    self.start_ocr(tag, false)?
+                }
+            }
+            Boost => {
+                let lang = self.s.language.clone();
+                self.start_ocr(lang, true)?
+            }
             Format(index) => {
-                if self.text.is_some() || index == self.s.ocr_format {
+                if self.text.is_some() || index == self.s.ocr_format || index >= 4 {
                     return Ok(());
                 }
-                if index == 2 && self.s.ocr_drafts[2].is_empty() {
+                if matches!(index, 2 | 3) && self.s.ocr_drafts[index].is_empty() {
                     self.s.hint = "표 열을 구분하기 어렵습니다. 원문을 확인해 주세요.".into();
                     return Ok(());
                 }
@@ -464,10 +538,10 @@ impl App {
                 unsafe {
                     SetFocus(self.entry);
                 }
-                self.s.hint = if index == 2 {
-                    "추정한 표입니다. 열과 숫자를 확인한 뒤 복사하세요."
-                } else {
-                    "이 형식의 편집 내용이 별도로 유지됩니다."
+                self.s.hint = match index {
+                    2 => "추정한 탭 구분 표입니다. 열과 숫자를 확인한 뒤 복사하세요.",
+                    3 => "추정한 Markdown 표입니다. 열과 문구를 확인한 뒤 복사하세요.",
+                    _ => "이 형식의 편집 내용이 별도로 유지됩니다.",
                 }
                 .into()
             }
