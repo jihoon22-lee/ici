@@ -520,15 +520,18 @@ impl Session {
                 });
             }
         }
-        let top_y = self.px(15);
-        let top_h = self.px(34);
-        let top_gap = self.px(7);
-        let mut rx = w - self.px(20);
+        let scale = self.scale;
+        let top_px = |n: i32| (n as f64 * scale).round() as i32;
+        let top_y = top_px(15);
+        let top_h = top_px(34);
+        let top_gap = top_px(7);
+        let mut rx = w - top_px(20);
         let mut push_top = |label: &'static str,
                             shortcut: &'static str,
                             icon: Option<Icon>,
                             action: Action,
-                            bw: i32| {
+                            bw_logical: i32| {
+            let bw = top_px(bw_logical);
             rx -= bw;
             self.buttons.push(Button {
                 area: Area::new(rx, top_y, bw, top_h),
@@ -545,14 +548,14 @@ impl Session {
             "Esc",
             Some(if is_close { Icon::Close } else { Icon::Back }),
             Close,
-            self.px(92),
+            92,
         );
-        push_top("", "F1", Some(Icon::Help), Help, self.px(54));
+        push_top("", "F1", Some(Icon::Help), Help, 54);
         if self.page == Page::Edit {
-            push_top("추출", "C", Some(Icon::Pipette), Color, self.px(106));
-            push_top("선", "W", None, Weight, self.px(74));
-            push_top("색", "V", None, InkColor, self.px(74));
-            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, self.px(74));
+            push_top("추출", "C", Some(Icon::Pipette), Color, 106);
+            push_top("선", "W", None, Weight, 74);
+            push_top("색", "V", None, InkColor, 74);
+            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 74);
         }
         let top = self.px(68);
         let mut space = Area::new(
