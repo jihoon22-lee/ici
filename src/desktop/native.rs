@@ -3,9 +3,13 @@ use ici::{
     image::{Area, Image},
     ocr::{Reading, Word},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use windows::{
+    Foundation::TypedEventHandler,
     Globalization::Language,
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
@@ -28,7 +32,7 @@ use windows::{
             RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
         },
     },
-    core::{HSTRING, Interface, factory},
+    core::{HSTRING, IInspectable, Interface, factory},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // Capture and OCR run on separate workers. Keep the MTA alive across gaps
@@ -137,9 +141,24 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
         size,
     )?;
     let session = pool.CreateCaptureSession(&item)?;
+    let ready = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal = ready.clone();
+    let arrived_token = pool.FrameArrived(&TypedEventHandler::<
+        Direct3D11CaptureFramePool,
+        IInspectable,
+    >::new(move |_, _| {
+        let (lock, cvar) = &*signal;
+        if let Ok(mut arrived) = lock.lock() {
+            *arrived = true;
+            cvar.notify_all();
+        }
+        Ok(())
+    }))?;
     // End the session on every path, including a display change or a timeout.
     let result = (|| -> Result<Image> {
         session.SetIsCursorCaptureEnabled(false)?;
+        // Suppress the Windows 11 yellow capture border flash when policy allows.
+        let _ = session.SetIsBorderRequired(false);
         if cancel.load(Ordering::Relaxed) {
             return Err("캡처 취소".into());
         }
@@ -152,10 +171,20 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
             if let Ok(f) = pool.TryGetNextFrame() {
                 break f;
             }
-            if start.elapsed() >= Duration::from_secs(2) {
+            let Some(remaining) = Duration::from_secs(2).checked_sub(start.elapsed()) else {
                 return Err("첫 프레임 시간 초과".into());
+            };
+            let (lock, cvar) = &*ready;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                *guard = false;
+                drop(guard);
+            } else {
+                let (mut g, _) = cvar
+                    .wait_timeout(guard, remaining.min(Duration::from_millis(25)))
+                    .unwrap_or_else(|e| e.into_inner());
+                *g = false;
             }
-            std::thread::sleep(Duration::from_millis(5))
         };
         let actual = frame.ContentSize()?;
         if size != actual {
@@ -190,6 +219,7 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
             Ok(image)
         }
     })();
+    let _ = pool.RemoveFrameArrived(arrived_token);
     let _ = session.Close();
     let _ = pool.Close();
     result

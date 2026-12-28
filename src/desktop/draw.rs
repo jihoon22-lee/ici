@@ -108,6 +108,13 @@ impl Surface {
             BitBlt(dest, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
         }
     }
+    pub fn edit_pixels(&self, f: impl FnOnce(&mut [u32], i32, i32)) {
+        unsafe {
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize);
+            f(pixels, self.w, self.h);
+        }
+    }
     pub fn image(&self) -> Result<Image, String> {
         let mut img = Image::new(self.w, self.h, 0)?;
         unsafe {
@@ -426,21 +433,43 @@ impl Session {
                 }
                 let p = self.view.map(self.cursor, img.w, img.h);
                 s.rect(Area::new(x, y, width, height), BG, px(10));
-                for row in 0..11 {
-                    for col in 0..11 {
-                        let sample = ici::image::Point::new(p.x + col - 5, p.y + row - 5);
-                        if let Some(color) = img.pixel(sample) {
-                            s.rect(
-                                Area::new(x + gap + col * cell, y + gap + row * cell, cell, cell),
-                                color,
-                                0,
-                            )
+                let focus = Area::new(x + gap + 5 * cell, y + gap + 5 * cell, cell, cell);
+                s.edit_pixels(|pixels, sw, sh| {
+                    let bounds = Area::new(0, 0, sw, sh);
+                    let mut fill = |r: Area, rgb: u32| {
+                        if let Some(r) = bounds.clip(r) {
+                            let val = 0xff000000 | (rgb & 0xffffff);
+                            for yy in r.y..r.bottom() {
+                                let at = (yy * sw + r.x) as usize;
+                                pixels[at..at + r.w as usize].fill(val);
+                            }
+                        }
+                    };
+                    for row in 0..11 {
+                        for col in 0..11 {
+                            let sample = ici::image::Point::new(p.x + col - 5, p.y + row - 5);
+                            if let Some(color) = img.pixel(sample) {
+                                fill(
+                                    Area::new(
+                                        x + gap + col * cell,
+                                        y + gap + row * cell,
+                                        cell,
+                                        cell,
+                                    ),
+                                    color,
+                                );
+                            }
                         }
                     }
-                }
-                let focus = Area::new(x + gap + 5 * cell, y + gap + 5 * cell, cell, cell);
-                s.frame(focus, 0xffffff, 3);
-                s.frame(focus, 0, 1);
+                    let mut border = |a: Area, c: u32, t: i32| {
+                        fill(Area::new(a.x - t, a.y - t, a.w + 2 * t, t), c);
+                        fill(Area::new(a.x - t, a.bottom(), a.w + 2 * t, t), c);
+                        fill(Area::new(a.x - t, a.y, t, a.h), c);
+                        fill(Area::new(a.right(), a.y, t, a.h), c);
+                    };
+                    border(focus, 0xffffff, 3);
+                    border(focus, 0, 1);
+                });
                 if let Some(rgb) = img.pixel(p) {
                     s.text(
                         Area::new(x, y + side + gap, width, px(33)),
@@ -475,18 +504,25 @@ impl Session {
             if self.page == Page::Edit
                 && let Some(mut mark) = self.drag_mark()
             {
-                let mut display = display.clone();
+                let mut slot = self.drag_buf.borrow_mut();
+                let scratch = match slot.as_mut() {
+                    Some(buf) if buf.w == display.w && buf.h == display.h => {
+                        buf.pixels.copy_from_slice(&display.pixels);
+                        buf
+                    }
+                    _ => slot.insert(display.clone()),
+                };
                 let project = |p| source.map(p, self.view.w, self.view.h);
                 mark.a = project(mark.a);
                 mark.b = project(mark.b);
                 mark.at_scale(
-                    &mut display,
+                    scratch,
                     self.ink,
                     self.shots.last().unwrap().next_number(),
                     img.w.max(img.h),
                     self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
                 );
-                s.blit(&display, self.view)
+                s.blit(scratch, self.view)
             } else {
                 s.blit(display, self.view)
             }

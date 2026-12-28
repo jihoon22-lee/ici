@@ -52,10 +52,14 @@ fn isolated_editor_messages() {
         let sample = || with_app(|a| a.call(Source::Sample).unwrap());
         with_app(|a| {
             a.delayed().unwrap();
-            assert!(a.waiting())
+            assert!(a.waiting());
+            assert!(a.timer_active);
         });
         message(hwnd, WM_HOTKEY, 0, 0);
-        with_app(|a| assert!(!a.waiting()));
+        with_app(|a| {
+            assert!(!a.waiting());
+            assert!(!a.timer_active);
+        });
         sample();
         assert_eq!(page(), Page::Select);
         key(VK_RETURN);

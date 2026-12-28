@@ -5,13 +5,29 @@ impl App {
     pub(super) fn waiting(&self) -> bool {
         self.frame.is_some() || self.delay.is_some()
     }
+    fn needs_timer(&self) -> bool {
+        self.delay.is_some() || self.frame.is_some() || self.text.is_some()
+    }
+    pub(super) fn sync_timer(&mut self) -> Result<(), String> {
+        let want = self.needs_timer();
+        if want && !self.timer_active {
+            if unsafe { SetTimer(self.hwnd, 1, 25, None) } == 0 {
+                return Err("작업 타이머를 만들지 못했습니다.".into());
+            }
+            self.timer_active = true;
+        } else if !want && self.timer_active {
+            unsafe {
+                KillTimer(self.hwnd, 1);
+            }
+            self.timer_active = false;
+        }
+        Ok(())
+    }
     pub(super) fn stop_capture(&mut self) {
         if self.waiting() {
             self.frame = None;
             self.delay = None;
-            unsafe {
-                KillTimer(self.hwnd, 1);
-            }
+            let _ = self.sync_timer();
             self.tray
                 .update(false, self.s.pending(), "선택을 취소했습니다.");
         }
@@ -20,8 +36,11 @@ impl App {
         if self.s.page != Page::Hidden || self.waiting() {
             return Ok(());
         }
-        self.timer()?;
         self.delay = Some(Instant::now() + Duration::from_secs(3));
+        if let Err(e) = self.sync_timer() {
+            self.delay = None;
+            return Err(e);
+        }
         self.tray.update(
             false,
             self.s.pending(),
@@ -45,24 +64,21 @@ impl App {
         self.practice = matches!(source, Source::Sample);
         match source {
             Source::Png => {
-                if let Some(path) = output::choose(self.hwnd, false)? {
+                if let Some(path) = output::choose(self.hwnd, false, "")? {
                     let file = File::open(path).map_err(|e| e.to_string())?;
                     self.open(Image::read_png(BufReader::new(file))?, display)?
                 }
             }
             Source::Sample => self.open(smoke::sample()?, display)?,
             Source::Monitor => {
-                self.timer()?;
                 self.frame = Some(task::Task::start(7, move |cancel| {
                     native::capture(display.handle, cancel).map(|img| (img, display))
                 })?);
+                if let Err(e) = self.sync_timer() {
+                    self.frame = None;
+                    return Err(e);
+                }
             }
-        }
-        Ok(())
-    }
-    fn timer(&self) -> Result<(), String> {
-        if unsafe { SetTimer(self.hwnd, 1, 25, None) } == 0 {
-            return Err("작업 타이머를 만들지 못했습니다.".into());
         }
         Ok(())
     }
@@ -76,6 +92,7 @@ impl App {
                 return Ok(());
             }
             self.delay = None;
+            let _ = self.sync_timer();
             return self.call(Source::Monitor);
         }
         if let Some(task) = &self.frame {
@@ -83,9 +100,7 @@ impl App {
                 return Ok(());
             };
             self.frame = None;
-            unsafe {
-                KillTimer(self.hwnd, 1);
-            }
+            let _ = self.sync_timer();
             let (img, m) = result?;
             if img.w != m.area.w || img.h != m.area.h {
                 return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
@@ -97,9 +112,7 @@ impl App {
                 return Ok(());
             };
             self.text = None;
-            unsafe {
-                KillTimer(self.hwnd, 1);
-            }
+            let _ = self.sync_timer();
             unsafe {
                 EnableWindow(self.entry, 1);
                 SetFocus(self.entry);
@@ -123,11 +136,7 @@ impl App {
                 }
             }
         }
-        if self.frame.is_none() && self.text.is_none() {
-            unsafe {
-                KillTimer(self.hwnd, 1);
-            }
-        }
+        let _ = self.sync_timer();
         Ok(())
     }
     pub(super) fn open(&mut self, img: Image, m: Monitor) -> Result<(), String> {
@@ -176,6 +185,7 @@ impl App {
     }
     fn hide_entry(&mut self) {
         self.text = None;
+        let _ = self.sync_timer();
         self.s.ocr_drafts = Default::default();
         self.s.ocr_format = 0;
         self.set_entry("");
@@ -214,6 +224,15 @@ impl App {
         if self.text.is_some() {
             return Ok(());
         }
+        if boost {
+            let (w, h) = self.s.shots[0].size();
+            if w > 2048 || h > 2048 {
+                self.s.hint =
+                    "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
+                        .into();
+                return Ok(());
+            }
+        }
         let existing = if self.s.page == Page::Ocr {
             self.read_entry()
         } else {
@@ -234,7 +253,6 @@ impl App {
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag;
         let image = self.s.shots[0].render(None);
-        self.timer()?;
         self.text = Some(task::Task::start(16, move |cancel| {
             let input = if boost {
                 ici::ocr::enhance(&image)?
@@ -243,6 +261,10 @@ impl App {
             };
             native::recognize_layout(&input, tag, cancel)
         })?);
+        if let Err(e) = self.sync_timer() {
+            self.text = None;
+            return Err(e);
+        }
         unsafe {
             EnableWindow(self.entry, 0);
             SetFocus(self.hwnd);
@@ -268,18 +290,19 @@ impl App {
         self.practice = false;
         self.hidden();
         self.s = Session::default();
+        self.apply_preferences();
+        let _ = self.sync_timer();
         self.tray.update(false, false, "");
     }
     pub(super) fn resume(&mut self) -> Result<(), String> {
         self.frame = None;
+        let _ = self.sync_timer();
         self.swatch = None;
         self.paint_buffer.take();
         self.s.shots.truncate(1);
         let m = monitor()?;
         self.s.screen = m.area;
-        self.s.scale = (m.dpi as f64 / 96.)
-            .min(m.area.w as f64 / 700.)
-            .min(m.area.h as f64 / 480.);
+        self.s.scale = Session::compute_scale(m.area, m.dpi);
         self.s.show(Page::Edit)?;
         self.tray.update(false, false, "");
         self.display()
@@ -324,10 +347,14 @@ impl App {
                     .position(|c| *c == self.s.ink.color)
                     .unwrap_or(0);
                 self.s.ink.color = colors[(idx + 1) % colors.len()];
+                self.config.ink_color = Some(self.s.ink.color);
+                self.save_config();
                 self.s.hint = "다음 화살표 · 강조 · 번호에 적용됩니다.".into()
             }
             Weight => {
                 self.s.ink.weight = self.s.ink.weight % 3 + 1;
+                self.config.ink_weight = Some(self.s.ink.weight);
+                self.save_config();
                 self.s.hint = format!(
                     "선 굵기 {}단계  ·  다음 화살표와 강조에 적용됩니다.",
                     self.s.ink.weight
@@ -413,11 +440,13 @@ impl App {
                 .into()
             }
             Save => {
-                if let Some(name) = output::choose(self.hwnd, true)? {
+                let prefix = self.s.save_prefix();
+                if let Some(name) = output::choose(self.hwnd, true, prefix)? {
                     ici::save::save_png(&name, self.s.output()?.as_ref()).map_err(|e| {
                         format!("PNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
                     })?;
                     self.finish();
+                    self.tray.update(false, false, "PNG로 저장했습니다.");
                 }
             }
             Pin => self.add_pin()?,
@@ -426,15 +455,20 @@ impl App {
                     self.s.hint = "이미지 위에서 C 키를 눌러 색상을 복사하세요.".into();
                     return Ok(());
                 };
-                output::copy_text(self.hwnd, &format!("#{rgb:06X}"))?;
-                self.finish()
+                let hex = format!("#{rgb:06X}");
+                output::copy_text(self.hwnd, &hex)?;
+                self.finish();
+                self.tray
+                    .update(false, false, &format!("{hex} 색상을 복사했습니다."));
             }
             Text => {
                 output::copy_text(self.hwnd, &self.s.request())?;
-                self.finish()
+                self.finish();
+                self.tray.update(false, false, "요청 문장을 복사했습니다.");
             }
             Copy => {
-                if self.s.page == Page::Ocr {
+                let is_ocr = self.s.page == Page::Ocr;
+                if is_ocr {
                     if self.text.is_some() {
                         return Ok(());
                     }
@@ -442,7 +476,16 @@ impl App {
                 } else {
                     output::copy_image(self.hwnd, self.s.output()?.as_ref())?
                 }
-                self.finish()
+                self.finish();
+                self.tray.update(
+                    false,
+                    false,
+                    if is_ocr {
+                        "글자를 복사했습니다."
+                    } else {
+                        "이미지를 복사했습니다."
+                    },
+                );
             }
         }
         Ok(())
