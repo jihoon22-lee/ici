@@ -1,4 +1,5 @@
 pub mod align;
+pub mod brand_icon;
 pub mod canvas;
 pub mod compare;
 pub mod config;
