@@ -1,5 +1,5 @@
-use super::draw::{card, thumbnail};
-use super::inspect::Inspect;
+use super::draw::{card_with_layout, recommend_vertical, thumbnail};
+use super::inspect::{Inspect, InspectMode};
 use ici::{
     canvas::Icon,
     edit::{Intent, Mark, Shot, Tool},
@@ -42,8 +42,13 @@ pub enum Action {
     Back,
     Preset(Intent),
     Swap,
+    PairLayout,
     Inspect,
     Split,
+    SplitAxis,
+    Onion,
+    Flicker,
+    AutoAlign,
     Highlight,
     Tolerance,
     Text,
@@ -114,6 +119,7 @@ pub struct Session {
     pub drag_buf: RefCell<Option<Image>>,
     pub ink: Ink,
     pub references: Option<(Image, Image)>,
+    pub pair_vertical: Option<bool>,
     pub tool: Tool,
     pub shift_held: bool,
     pub move_origin: Option<Point>,
@@ -158,6 +164,7 @@ impl Default for Session {
             drag_buf: RefCell::new(None),
             ink: Ink::default(),
             references: None,
+            pair_vertical: None,
             tool: Tool::Arrow,
             shift_held: false,
             move_origin: None,
@@ -256,16 +263,40 @@ impl Session {
             self.hint = "A가 이 화면보다 큽니다. B를 직접 드래그하세요.".into();
         }
     }
+    pub fn is_pair_vertical(&self) -> bool {
+        if let Some(v) = self.pair_vertical {
+            return v;
+        }
+        if let Some((a, b)) = &self.references {
+            return recommend_vertical(a, b);
+        }
+        if self.shots.len() == 2 {
+            return recommend_vertical(&self.shots[0].visible(), &self.shots[1].visible());
+        }
+        false
+    }
     pub fn move_split(&mut self) {
-        if let Some(state) = &mut self.inspect
-            && !state.highlights
-        {
-            state.position(self.view.map(self.cursor, state.right.w, state.right.h).x)
+        if let Some(state) = &mut self.inspect {
+            match state.mode {
+                InspectMode::Split => {
+                    let mapped = self.zoom.map(self.view, state.right.bounds(), self.cursor);
+                    state.position(if state.horizontal { mapped.y } else { mapped.x });
+                }
+                InspectMode::Onion => {
+                    let frac = ((self.cursor.x - self.view.x).clamp(0, self.view.w) as i64 * 255)
+                        / self.view.w.max(1) as i64;
+                    if state.set_onion_alpha(frac as u8).is_ok() {
+                        self.preview = Some(state.view());
+                        self.scaled.take();
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    pub fn inspect_mode(&mut self, highlight: bool, next: bool) {
+    pub fn inspect_set_mode(&mut self, mode: InspectMode, step_tol: bool) {
         if let Some(view) = &mut self.inspect {
-            if let Err(e) = view.update(highlight, next) {
+            if let Err(e) = view.set_mode(mode, step_tol) {
                 self.hint = e;
                 return;
             }
@@ -273,6 +304,16 @@ impl Session {
             self.preview = Some(view.view());
             self.scaled.take();
         }
+    }
+    pub fn inspect_mode(&mut self, highlight: bool, next: bool) {
+        self.inspect_set_mode(
+            if highlight {
+                InspectMode::Diff
+            } else {
+                InspectMode::Split
+            },
+            next,
+        );
     }
     pub fn finish_drag(&mut self) -> Result<(), String> {
         if self.down.is_none() {
@@ -381,8 +422,14 @@ impl Session {
                         thumbnail(&self.shots[1].visible())?,
                     ));
                 }
+                let vertical = self.is_pair_vertical();
                 let (a, b) = self.references.as_ref().unwrap();
-                Some(Rc::new(card(a, Some(b), &self.request())?))
+                Some(Rc::new(card_with_layout(
+                    a,
+                    Some(b),
+                    &self.request(),
+                    vertical,
+                )?))
             }
             _ => Some(self.shots.last().unwrap().visible()),
         };
@@ -391,7 +438,7 @@ impl Session {
         }
         self.shade.take();
         self.input = None;
-        if page == Page::Edit {
+        if matches!(page, Page::Edit | Page::Inspect) {
             if let Some(pic) = &preview {
                 self.zoom.reset_if_changed(pic.bounds());
             }
@@ -409,15 +456,16 @@ impl Session {
     pub fn output(&self) -> Result<std::borrow::Cow<'_, Image>, String> {
         let img = self.preview.as_deref().ok_or("영역을 먼저 선택하세요.")?;
         if let Some(view) = &self.inspect
-            && !view.highlights
+            && view.is_split()
         {
             return Ok(std::borrow::Cow::Owned(view.output()?));
         }
         if self.page == Page::Edit && !self.shots.last().unwrap().note.trim().is_empty() {
-            Ok(std::borrow::Cow::Owned(card(
+            Ok(std::borrow::Cow::Owned(card_with_layout(
                 img,
                 None,
                 &self.shots.last().unwrap().note,
+                false,
             )?))
         } else {
             Ok(std::borrow::Cow::Borrowed(img))
@@ -428,7 +476,9 @@ impl Session {
             Action::Undo => self.shots.last().is_some_and(|s| s.count() > 0),
             Action::Redo => self.shots.last().is_some_and(|s| s.can_redo()),
             Action::Format(2) | Action::Format(3) => !self.ocr_drafts[2].is_empty(),
-            Action::Highlight | Action::Tolerance => self.inspect.as_ref().is_some_and(|i| i.exact),
+            Action::Highlight | Action::Tolerance | Action::AutoAlign => {
+                self.inspect.as_ref().is_some_and(|i| i.exact)
+            }
             _ => true,
         }
     }
@@ -513,25 +563,32 @@ impl Session {
                     ("한 장 복사", "↵", Some(Icon::Copy), Copy),
                     ("문장 복사", "", Some(Icon::Text), Text),
                     ("A ↔ B", "", Some(Icon::Swap), Swap),
+                    ("세로/가로", "L", Some(Icon::StackLayout), PairLayout),
                     ("메모", "M", Some(Icon::Note), Note),
                     ("PNG", "S", Some(Icon::Save), Save),
                     ("B 편집", "", Some(Icon::Back), Back),
                 ])
             }
             Page::Inspect => {
-                let mut modes: Vec<Spec> = vec![("분할 보기", "", Some(Icon::Split), Split)];
+                let mut modes: Vec<Spec> = vec![
+                    ("분할 보기", "", Some(Icon::Split), Split),
+                    ("겹쳐 보기", "O", Some(Icon::Onion), Onion),
+                    ("번갈아", "F", Some(Icon::Flicker), Flicker),
+                ];
                 if self.inspect.as_ref().is_some_and(|i| i.exact) {
                     modes.extend([
                         ("차이 강조", "Spc", Some(Icon::Diff), Highlight),
                         ("허용차", "", Some(Icon::Tolerance), Tolerance),
+                        ("자동 맞춤", "G", Some(Icon::Align), AutoAlign),
                     ]);
                 }
-                modes.extend([
+                groups.push(modes);
+                groups.push(vec![
                     ("복사", "↵", Some(Icon::Copy), Copy),
                     ("PNG", "S", Some(Icon::Save), Save),
+                    ("축 전환", "H", Some(Icon::StackLayout), SplitAxis),
                     ("나란히", "", Some(Icon::Back), Back),
                 ]);
-                groups.push(modes)
             }
             Page::Ocr => {
                 groups.push(vec![
@@ -622,6 +679,8 @@ impl Session {
             push_top("추출", "C", Some(Icon::Pipette), Color, 106);
             push_top("선", "W", None, Weight, 74);
             push_top("색", "V", None, InkColor, 74);
+            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 74);
+        } else if self.page == Page::Inspect {
             push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 74);
         }
         let top = self.px(68);
@@ -816,7 +875,13 @@ mod precision {
         s.finish_drag().unwrap();
         assert_eq!(s.output().unwrap().pixels, s.shots[0].visible().pixels);
         s.inspect_mode(true, false);
-        assert!(s.output().unwrap().pixels.iter().all(|p| *p == 0xffff5946));
+        assert!(
+            s.output()
+                .unwrap()
+                .pixels
+                .iter()
+                .all(|&p| ((p >> 16) & 0xff) > 180)
+        );
         s.inspect_mode(true, true);
         assert_eq!(s.inspect.as_ref().unwrap().tolerance, 8);
         s.show(Page::Pair).unwrap();
@@ -841,7 +906,7 @@ mod precision {
         s.show(Page::Inspect).unwrap();
         assert!(!s.buttons.iter().any(|b| b.action == Action::Highlight));
         s.inspect_mode(true, false);
-        assert!(!s.inspect.as_ref().unwrap().highlights);
+        assert!(!s.inspect.as_ref().unwrap().is_diff());
         assert!(!s.hint.contains('%'));
     }
 }

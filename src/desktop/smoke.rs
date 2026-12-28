@@ -184,7 +184,7 @@ fn frames(path: &Path, src: &Image) -> Result<(), Box<dyn std::error::Error>> {
             s.paint(&dest);
             fs::write(path.join("split.png"), dest.image()?.png()?)?;
             s.inspect_mode(true, false);
-            if !s.inspect.as_ref().is_some_and(|v| v.highlights) {
+            if !s.inspect.as_ref().is_some_and(|v| v.is_diff()) {
                 return Err("pixel comparison".into());
             }
             s.paint(&dest);

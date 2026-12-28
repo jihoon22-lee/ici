@@ -128,10 +128,33 @@ fn isolated_editor_messages() {
         key(VK_RETURN);
         key(VK_RETURN);
         assert_eq!(page(), Page::Pair);
+        key(b'L' as u16);
+        with_app(|a| assert!(a.s.pair_vertical.is_some()));
         key(b'D' as u16);
         assert_eq!(page(), Page::Inspect);
         key(VK_SPACE);
-        with_app(|a| assert!(a.s.inspect.as_ref().unwrap().highlights));
+        with_app(|a| assert!(a.s.inspect.as_ref().unwrap().is_diff()));
+        key(b'O' as u16);
+        with_app(|a| {
+            assert_eq!(
+                a.s.inspect.as_ref().unwrap().mode,
+                inspect::InspectMode::Onion
+            )
+        });
+        key(b'F' as u16);
+        with_app(|a| {
+            assert_eq!(
+                a.s.inspect.as_ref().unwrap().mode,
+                inspect::InspectMode::Flicker
+            )
+        });
+        key(b'H' as u16);
+        with_app(|a| assert!(a.s.inspect.as_ref().unwrap().horizontal));
+        key(b'G' as u16);
+        key(VK_ADD);
+        with_app(|a| assert_eq!(a.s.zoom.level, 1));
+        key(0x30);
+        with_app(|a| assert_eq!(a.s.zoom.level, 0));
         key(VK_ESCAPE);
         assert_eq!(page(), Page::Pair);
         key(VK_ESCAPE);

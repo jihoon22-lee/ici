@@ -87,5 +87,23 @@ fn render_timings() {
         },
         &mut csv,
     );
+    let a = s.shots[0].visible();
+    let b = s.shots[1].visible();
+    timed(
+        "diff",
+        12,
+        |_| {
+            black_box(ici::compare::highlight(&a, &b, 8).unwrap());
+        },
+        &mut csv,
+    );
+    timed(
+        "auto_align",
+        12,
+        |_| {
+            black_box(ici::align::auto_align(&a, &b, 16));
+        },
+        &mut csv,
+    );
     print!("{csv}");
 }
