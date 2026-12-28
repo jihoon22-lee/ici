@@ -1,5 +1,6 @@
+use crate::canvas::Canvas;
 use crate::image::{Area, Image, Point};
-use crate::marks::{Ink, badge};
+use crate::marks::Ink;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,64 +32,25 @@ impl Mark {
 
         match self.tool {
             Tool::Mask => img.fill(r, 0x151925),
-            Tool::Number => badge(
-                img,
-                self.a,
-                number,
-                ink.color,
-                scaled(((source_edge + 500) / 550).clamp(2, 8)),
-            ),
+            Tool::Number => {
+                let unit = scaled(((source_edge + 500) / 550).clamp(2, 8)) as f32;
+                Canvas::from_image(img).draw_badge(self.a, number, ink.color, unit);
+            }
             Tool::Highlight | Tool::Trim => {
-                for part in [
-                    Area::new(r.x, r.y, r.w, stroke),
-                    Area::new(r.x, r.bottom() - stroke, r.w, stroke),
-                    Area::new(r.x, r.y, stroke, r.h),
-                    Area::new(r.right() - stroke, r.y, stroke, r.h),
-                ] {
-                    img.fill(part, ink.color)
-                }
+                let mut c = Canvas::from_image(img);
+                let radius = (stroke as f32 * 0.9).min(r.w.min(r.h) as f32 * 0.25);
+                c.stroke_rounded_rect(r, radius, stroke as f32, ink.color, 255);
             }
             Tool::Arrow => {
-                let dx = (self.b.x - self.a.x) as f64;
-                let dy = (self.b.y - self.a.y) as f64;
-                let length = dx.hypot(dy).max(1.);
-                let factor = (stroke as f64 * 5.5 / length).min(0.42);
-                let head = |side: f64| {
-                    Point::new(
-                        self.b.x - ((dx + side * dy) * factor) as i32,
-                        self.b.y - ((dy - side * dx) * factor) as i32,
-                    )
-                };
-                for (size, c) in [(stroke + scaled(3), 0xffffff), (stroke, ink.color)] {
-                    for p in [self.a, head(0.62), head(-0.62)] {
-                        line(img, p, self.b, size, c)
-                    }
-                }
+                Canvas::from_image(img).draw_arrow(
+                    self.a,
+                    self.b,
+                    stroke as f32,
+                    ink.color,
+                    0xffffff,
+                );
             }
         }
-    }
-}
-
-fn line(img: &mut Image, a: Point, b: Point, size: i32, color: u32) {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let n = dx.abs().max(dy.abs()).max(1);
-    let (x0, y0) = (a.x - size / 2, a.y - size / 2);
-    img.fill(Area::new(x0, y0, size, size), color);
-    let (mut last_x, mut last_y) = (x0, y0);
-    // Each step moves at most one pixel on each axis. Paint only the
-    // uncovered edges of the square brush, especially at high zoom.
-    for i in 1..=n {
-        let (x, y) = (x0 + dx * i / n, y0 + dy * i / n);
-        if x != last_x {
-            let edge = if x > last_x { x + size - 1 } else { x };
-            img.fill(Area::new(edge, y, 1, size), color);
-        }
-        if y != last_y {
-            let edge = if y > last_y { y + size - 1 } else { y };
-            img.fill(Area::new(x, edge, size, 1), color);
-        }
-        (last_x, last_y) = (x, y);
     }
 }
 
@@ -262,32 +224,30 @@ impl Shot {
 mod tests {
     use super::*;
     #[test]
-    fn brush_edges_match_full_stamps_in_all_directions() {
+    fn anti_aliased_arrows_cover_endpoints_in_all_directions() {
         for dx in [-23, -7, 0, 7, 23] {
             for dy in [-23, -7, 0, 7, 23] {
-                for width in [1, 3, 8, 28] {
-                    let mut expected = Image::new(39, 39, 0).unwrap();
-                    let mut actual = expected.clone();
-                    let a = Point::new(19, 19);
-                    let b = Point::new(19 + dx, 19 + dy);
-                    let n = dx.abs().max(dy.abs()).max(1);
-                    for i in 0..=n {
-                        expected.fill(
-                            Area::new(
-                                a.x + dx * i / n - width / 2,
-                                a.y + dy * i / n - width / 2,
-                                width,
-                                width,
-                            ),
-                            0xabcdef,
-                        );
-                    }
-                    line(&mut actual, a, b, width, 0xabcdef);
-                    assert!(
-                        actual.pixels == expected.pixels,
-                        "offset {dx}/{dy}, width {width}"
-                    );
+                if dx == 0 && dy == 0 {
+                    continue;
                 }
+                let mut img = Image::new(64, 64, 0).unwrap();
+                let a = Point::new(32, 32);
+                let b = Point::new(32 + dx, 32 + dy);
+                Mark {
+                    tool: Tool::Arrow,
+                    a,
+                    b,
+                }
+                .styled(
+                    &mut img,
+                    Ink {
+                        color: 0xabcdef,
+                        weight: 2,
+                    },
+                    1,
+                );
+                assert_eq!(img.pixel(a), Some(0xabcdef), "start {dx}/{dy}");
+                assert_eq!(img.pixel(b), Some(0xabcdef), "end {dx}/{dy}");
             }
         }
     }
@@ -375,7 +335,7 @@ mod history_tests {
             },
         );
         let first = s.visible();
-        assert_eq!(first.pixel(Point::new(1, 1)), Some(0x005500));
+        assert_eq!(first.pixel(Point::new(32, 2)), Some(0x005500));
         s.undo();
         s.redo();
         assert_eq!(s.visible().pixels, first.pixels);

@@ -64,6 +64,12 @@ fn isolated_editor_messages() {
         assert_eq!(page(), Page::Select);
         key(VK_RETURN);
         assert_eq!(page(), Page::Edit);
+        key(VK_F1);
+        with_app(|app| assert!(app.s.show_help));
+        UpdateWindow(hwnd);
+        key(VK_ESCAPE);
+        with_app(|app| assert!(!app.s.show_help));
+        assert_eq!(page(), Page::Edit);
         message(hwnd, WM_KEYDOWN, VK_RETURN as usize, 1 << 30);
         assert_eq!(page(), Page::Edit);
         key(VK_ADD);

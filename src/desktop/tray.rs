@@ -2,7 +2,12 @@ use super::{cursor, wide};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::*,
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 pub const EVENT: u32 = WM_APP + 10;
@@ -49,30 +54,26 @@ impl Tray {
                 restart: 0,
             };
         }
-        let mut pixels = [0u32; 32 * 32];
-        for y in 0..32usize {
-            for x in 0..32usize {
-                let d = x.min(31 - x) as i32;
-                let e = y.min(31 - y) as i32;
-                if (7 - d).max(0).pow(2) + (7 - e).max(0).pow(2) > 49 {
-                    continue;
-                }
-                let text = ((5..8).contains(&x) || (24..27).contains(&x))
-                    && ((8..11).contains(&y) || (13..24).contains(&y))
-                    || ((11..21).contains(&x)
-                        && (13..24).contains(&y)
-                        && (x < 14 || !(16..21).contains(&y)));
-                pixels[y * 32 + x] = if text { 0xff18261e } else { 0xff92f1bf }
-            }
-        }
         unsafe {
+            let dpi = GetDpiForSystem().max(96);
+            let size = (GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64)) as u32;
+            let pixels = ici::canvas::render_brand_icon(size);
+            let stride = (size.div_ceil(16) * 2) as usize;
+            let mut mask = vec![0u8; stride * size as usize];
+            for y in 0..size as usize {
+                for x in 0..size as usize {
+                    if (pixels[y * size as usize + x] >> 24) < 128 {
+                        mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+                    }
+                }
+            }
             let icon = CreateIcon(
                 null_mut(),
-                32,
-                32,
+                size as i32,
+                size as i32,
                 1,
                 32,
-                [0u8; 128].as_ptr(),
+                mask.as_ptr(),
                 pixels.as_ptr().cast(),
             );
             let mut tray = Self {
