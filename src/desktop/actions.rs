@@ -1,5 +1,4 @@
 use super::*;
-use std::{fs::File, io::BufReader};
 use windows_sys::Win32::UI::Controls::{EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL};
 impl App {
     pub(super) fn waiting(&self) -> bool {
@@ -73,14 +72,37 @@ impl App {
         match source {
             Source::Png => {
                 if let Some(path) = output::choose(self.hwnd, false, "")? {
-                    let file = File::open(path).map_err(|e| e.to_string())?;
-                    self.open(Image::read_png(BufReader::new(file))?, display)?
+                    let img = native::read_image_file(&path)?;
+                    self.open(img, display, vec![], None)?
                 }
             }
-            Source::Sample => self.open(smoke::sample()?, display)?,
-            Source::Monitor => {
+            Source::Clipboard => {
+                let img = output::read_image(self.hwnd)?;
+                self.open_image_directly(img, false)?
+            }
+            Source::Sample => self.open(smoke::sample()?, display, vec![], None)?,
+            Source::Monitor | Source::Repeat => {
+                let auto_crop = if matches!(source, Source::Repeat) {
+                    let Some((mon, rect)) = self.last_region else {
+                        return Err("다시 선택할 이전 영역이 없습니다.".into());
+                    };
+                    if mon != display.handle {
+                        return Err(
+                            "포인터를 이전 선택과 같은 모니터에 두고 다시 시도하세요.".into()
+                        );
+                    }
+                    Some(rect)
+                } else {
+                    None
+                };
+                let windows = if auto_crop.is_none() {
+                    native::visible_windows(display.area, self.hwnd as isize)
+                } else {
+                    vec![]
+                };
                 self.frame = Some(task::Task::start(7, move |cancel| {
-                    native::capture(display.handle, cancel).map(|img| (img, display))
+                    native::capture(display.handle, cancel)
+                        .map(|img| (img, display, windows, auto_crop))
                 })?);
                 if let Err(e) = self.sync_timer() {
                     self.frame = None;
@@ -117,11 +139,11 @@ impl App {
             };
             self.frame = None;
             let _ = self.sync_timer();
-            let (img, m) = result?;
+            let (img, m, windows, auto_crop) = result?;
             if img.w != m.area.w || img.h != m.area.h {
                 return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
             }
-            self.open(img, m)?
+            self.open(img, m, windows, auto_crop)?
         }
         if let Some(task) = &self.text {
             let Some(result) = task.take() else {
@@ -175,14 +197,59 @@ impl App {
         let _ = self.sync_timer();
         Ok(())
     }
-    pub(super) fn open(&mut self, img: Image, m: Monitor) -> Result<(), String> {
+    pub(super) fn open_image_directly(&mut self, img: Image, ocr: bool) -> Result<(), String> {
+        if self.s.page != Page::Hidden {
+            self.finish();
+        }
+        self.previous = unsafe { GetForegroundWindow() };
+        let m = monitor()?;
         self.swatch = None;
+        self.current_monitor = 0;
+        self.s.screen = m.area;
+        self.s.scale = Session::compute_scale(m.area, m.dpi);
+        self.s.shots.push(ici::edit::Shot::new(img));
+        self.s.tool = ici::edit::Tool::Arrow;
+        self.s.show(Page::Edit)?;
+        self.display()?;
+        if ocr {
+            self.act(Action::Ocr)?;
+        }
+        Ok(())
+    }
+    pub(super) fn open(
+        &mut self,
+        img: Image,
+        m: Monitor,
+        windows: Vec<Area>,
+        auto_crop: Option<Area>,
+    ) -> Result<(), String> {
+        self.swatch = None;
+        self.current_monitor = if self.practice { 0 } else { m.handle };
         self.s.begin(img, m.area, m.dpi);
+        self.s.windows = windows;
+        self.s.window_snap = !self.s.windows.is_empty();
+        if let Some((mon, rect)) = self.last_region
+            && (self.practice || mon == m.handle)
+            && self
+                .s
+                .input
+                .as_ref()
+                .is_some_and(|i| i.bounds().clip(rect) == Some(rect))
+        {
+            self.s.same_rect = Some(rect);
+        }
+        if let Some(rect) = auto_crop {
+            self.s.same_rect = Some(rect);
+            if self.s.select_same_rect()? {
+                self.paint_buffer.take();
+                return self.display();
+            }
+        }
         if self.practice {
             self.s.hint = if self.s.shots.is_empty() {
                 "연습   ·   드래그하거나 Enter   →   T 글자 읽기   /   F 참고 화면"
             } else {
-                "연습 B   ·   Q 같은 크기   /   Enter 전체   →   나란히 보기   →   D 대조"
+                "연습 B   ·   G 같은 위치   /   Q 같은 크기   /   Enter 전체   →   나란히 보기   →   D 대조"
             }
             .into();
         }
@@ -480,7 +547,9 @@ impl App {
                     .into();
                 }
             }
-            Reference if self.practice => self.open(smoke::reference()?, monitor()?)?,
+            Reference if self.practice => {
+                self.open(smoke::reference()?, monitor()?, vec![], None)?
+            }
             Reference => {
                 self.s.show(Page::Hidden)?;
                 self.hidden();

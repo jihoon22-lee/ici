@@ -20,7 +20,10 @@ pub const DELAY: u32 = 106;
 pub const STOP: u32 = 107;
 pub const HELP: u32 = 108;
 pub const CLEAR_PINS: u32 = 109;
-pub const KEY: u32 = 110;
+pub const PASTE: u32 = 110;
+pub const REPEAT: u32 = 111;
+pub const RESTORE_PINS: u32 = 112;
+pub const KEY: u32 = 120;
 const KEYS: [(&str, u32, u32); 3] = [
     ("Ctrl + Alt + I", MOD_CONTROL | MOD_ALT, b'I' as u32),
     ("Ctrl + Shift + F8", MOD_CONTROL | MOD_SHIFT, VK_F8 as u32),
@@ -151,7 +154,14 @@ impl Tray {
         }
         unsafe { Shell_NotifyIconW(if first { NIM_ADD } else { NIM_MODIFY }, &self.data) != 0 }
     }
-    pub fn menu(&self, pending: bool, waiting: bool, pins: usize) -> u32 {
+    pub fn menu(
+        &self,
+        pending: bool,
+        waiting: bool,
+        pins: usize,
+        has_through_pins: bool,
+        has_last_region: bool,
+    ) -> u32 {
         unsafe {
             let h = CreatePopupMenu();
             let append = |id: u32, s: &str, flags: u32| {
@@ -169,13 +179,20 @@ impl Tray {
                     },
                     0,
                 );
+                if has_last_region {
+                    append(REPEAT, "같은 위치 다시 선택", 0);
+                }
                 append(DELAY, "3초 뒤 화면 선택", 0);
-                append(OPEN, "PNG 열기…", 0);
+                append(PASTE, "클립보드 이미지 열기", 0);
+                append(OPEN, "이미지 파일 열기…", 0);
                 if pending {
                     append(CANCEL, "참고 선택 취소 · A로 돌아가기", 0)
                 } else {
                     append(SAMPLE, "샘플로 연습", 0)
                 }
+            }
+            if has_through_pins {
+                append(RESTORE_PINS, "고정 창 클릭 투과 해제", 0);
             }
             if pins > 0 {
                 append(CLEAR_PINS, &format!("고정 창 모두 닫기  ({pins})"), 0);

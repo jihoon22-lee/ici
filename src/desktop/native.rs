@@ -14,10 +14,13 @@ use windows::{
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
-        Imaging::{BitmapPixelFormat, SoftwareBitmap},
+        Imaging::{
+            BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform,
+            ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
+        },
     },
     Media::Ocr::OcrEngine,
-    Storage::Streams::DataWriter,
+    Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
     Win32::{
         Foundation::HMODULE,
         Graphics::{
@@ -65,6 +68,155 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         unsafe { RoUninitialize() }
     }
+}
+
+pub fn visible_windows(monitor: Area, skip_hwnd: isize) -> Vec<Area> {
+    if cfg!(test) {
+        return vec![];
+    }
+    use windows_sys::Win32::{
+        Foundation::{BOOL, HWND, LPARAM, RECT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+            WS_EX_TOOLWINDOW,
+        },
+    };
+    struct State {
+        monitor: Area,
+        skip: HWND,
+        out: Vec<Area>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lp as *mut State) };
+        if hwnd == state.skip
+            || unsafe { IsWindowVisible(hwnd) } == 0
+            || unsafe { IsIconic(hwnd) } != 0
+        {
+            return 1;
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex & WS_EX_TOOLWINDOW != 0 {
+            return 1;
+        }
+        let mut cloaked = 0u32;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if cloaked != 0 {
+            return 1;
+        }
+        let mut rect = RECT::default();
+        let ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&raw mut rect).cast(),
+                size_of::<RECT>() as u32,
+            )
+        } >= 0
+            || unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
+        if !ok {
+            return 1;
+        }
+        let raw = Area::new(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
+        if raw.w < 24 || raw.h < 24 {
+            return 1;
+        }
+        if let Some(clipped) = raw.clip(state.monitor) {
+            let local = Area::new(
+                clipped.x - state.monitor.x,
+                clipped.y - state.monitor.y,
+                clipped.w,
+                clipped.h,
+            );
+            if local.w < state.monitor.w || local.h < state.monitor.h {
+                state.out.push(local);
+            }
+        }
+        if state.out.len() >= 48 { 0 } else { 1 }
+    }
+    let mut state = State {
+        monitor,
+        skip: skip_hwnd as HWND,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(visit), (&raw mut state) as LPARAM);
+    }
+    state.out
+}
+
+/// Decode JPEG, BMP, WebP (or fallback PNG) via Windows Imaging Component on an isolated MTA thread.
+/// Enforces the same 36M pixel cap, single-frame limit, and white-background alpha flattening.
+pub fn read_image_file(path: &std::path::Path) -> std::result::Result<Image, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "png" {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        return Image::read_png(std::io::BufReader::new(file));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() == 0 || meta.len() > 64 * 1024 * 1024 {
+        return Err("64MB 이하의 이미지 파일을 선택하세요.".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        decode_winrt(&bytes).map_err(|e| format!("이미지를 열지 못했습니다.\n{e}"))
+    })
+    .join()
+    .map_err(|_| "이미지 디코딩 작업이 중단됐습니다.".to_string())?
+}
+
+fn decode_winrt(bytes: &[u8]) -> Result<Image> {
+    let _rt = Runtime::start()?;
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(bytes)?;
+    let buf = writer.DetachBuffer()?;
+    let stream = InMemoryRandomAccessStream::new()?;
+    stream.WriteAsync(&buf)?.join()?;
+    stream.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    if decoder.FrameCount()? > 1 {
+        return Err("정지 이미지(PNG · JPG · BMP · WebP)를 선택하세요.".into());
+    }
+    let w = decoder.OrientedPixelWidth()? as i32;
+    let h = decoder.OrientedPixelHeight()? as i32;
+    let mut out = Image::new(w, h, 0xffffff)?;
+    let transform = BitmapTransform::new()?;
+    let provider = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Straight,
+            &transform,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )?
+        .join()?;
+    let raw = provider.DetachPixelData()?;
+    if raw.len() != out.pixels.len() * 4 {
+        return Err("이미지 픽셀 크기가 일치하지 않습니다.".into());
+    }
+    for (dest, bgra) in out.pixels.iter_mut().zip(raw.chunks_exact(4)) {
+        let (b, g, r, a) = (bgra[0], bgra[1], bgra[2], bgra[3]);
+        // Composite against white so invisible RGB can never resurface on export.
+        let mix = |v: u8| 255 - (255 - u32::from(v)) * u32::from(a) / 255;
+        *dest = 0xff000000 | (mix(r) << 16) | (mix(g) << 8) | mix(b);
+    }
+    Ok(out)
 }
 
 pub fn capture(monitor: isize, cancel: &AtomicBool) -> std::result::Result<Image, String> {

@@ -88,7 +88,9 @@ fn monitor() -> Result<Monitor, String> {
 }
 enum Source {
     Monitor,
+    Repeat,
     Png,
+    Clipboard,
     Sample,
 }
 struct App {
@@ -103,7 +105,7 @@ struct App {
     previous: HWND,
     paint_buffer: RefCell<Option<draw::Surface>>,
 
-    frame: Option<task::Task<(Image, Monitor)>>,
+    frame: Option<task::Task<(Image, Monitor, Vec<Area>, Option<Area>)>>,
     text: Option<task::Task<ici::ocr::Reading>>,
     ocr_boosted: bool,
     delay: Option<Instant>,
@@ -113,6 +115,8 @@ struct App {
     back: Page,
     swatch: Option<u32>,
     pressed: Option<Action>,
+    current_monitor: isize,
+    last_region: Option<(isize, Area)>,
 }
 
 impl App {
@@ -183,21 +187,36 @@ impl App {
             tray::EVENT => {
                 let action = match lp as u32 {
                     WM_LBUTTONUP => tray::CALL,
-                    WM_RBUTTONUP => {
-                        self.tray
-                            .menu(self.s.pending(), self.waiting(), self.pins.len())
-                    }
+                    WM_RBUTTONUP => self.tray.menu(
+                        self.s.pending(),
+                        self.waiting(),
+                        self.pins.len(),
+                        self.pins.iter().any(|p| p.click_through),
+                        self.last_region.is_some(),
+                    ),
                     _ => return Ok(true),
                 };
                 match action {
                     tray::EXIT => unsafe { PostQuitMessage(0) },
                     tray::CANCEL => self.resume()?,
                     tray::CALL => self.call(Source::Monitor)?,
+                    tray::REPEAT => self.call(Source::Repeat)?,
+                    tray::PASTE => self.call(Source::Clipboard)?,
                     tray::OPEN => self.call(Source::Png)?,
                     tray::SAMPLE => self.call(Source::Sample)?,
                     tray::DELAY => self.delayed()?,
                     tray::STOP => self.stop_capture(),
                     tray::HELP => self.help(),
+                    tray::RESTORE_PINS => {
+                        for pin in &mut self.pins {
+                            pin.set_click_through(false);
+                        }
+                        self.tray.update(
+                            false,
+                            self.s.pending(),
+                            "고정 창 클릭 투과를 해제했습니다.",
+                        );
+                    }
                     tray::CLEAR_PINS => self.pins.clear(),
                     i if i >= tray::KEY => {
                         let idx = (i - tray::KEY) as usize;
@@ -349,7 +368,19 @@ impl App {
                 }
                 let prev = self.s.cursor;
                 let prev_swatch = self.swatch;
+                let prev_win = self.s.hovered_window();
                 self.s.pan_to(p);
+                // Holding Space while dragging in Select pans the entire selection box.
+                if self.s.page == Page::Select
+                    && !self.s.match_size
+                    && let Some(down) = &mut self.s.down
+                    && unsafe { GetKeyState(VK_SPACE as _) < 0 }
+                {
+                    let dx = p.x - prev.x;
+                    let dy = p.y - prev.y;
+                    down.x = (down.x + dx).clamp(self.s.view.x, self.s.view.right());
+                    down.y = (down.y + dy).clamp(self.s.view.y, self.s.view.bottom());
+                }
                 self.s.cursor = p;
                 if self.s.down.is_some() {
                     self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
@@ -366,13 +397,14 @@ impl App {
                 self.s.swatch = self.swatch;
                 let hint_area = |at: Point| {
                     self.s.page == Page::Select
-                        && (at.x - self.s.screen.w / 2).abs() <= self.s.px(310)
+                        && (at.x - self.s.screen.w / 2).abs() <= self.s.px(330)
                         && at.y >= self.s.px(18)
                         && at.y < self.s.px(62)
                 };
                 if self.s.down.is_none()
                     && self.s.zoom.pan.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
+                    && prev_win == self.s.hovered_window()
                     && !(self.s.page == Page::Edit && prev_swatch != self.swatch)
                     && !(self.s.page == Page::Select && (self.s.lens || self.s.match_size))
                     && hint_area(prev) == hint_area(p)
@@ -428,8 +460,14 @@ impl App {
     fn end_drag(&mut self) -> Result<(), String> {
         let selecting = self.s.page == Page::Select;
         self.swatch = None;
+        self.s.swatch = None;
         self.s.finish_drag()?;
         if selecting && self.s.page == Page::Edit {
+            if self.current_monitor != 0
+                && let Some(rect) = self.s.last_crop
+            {
+                self.last_region = Some((self.current_monitor, rect));
+            }
             self.paint_buffer.take();
             if self.s.shots.len() == 1
                 && let Some(action) = self.s.quick.action()
@@ -474,6 +512,19 @@ impl App {
             }
             0x4c => s.lens = !s.lens,
             0x51 => s.toggle_size(),
+            0x57 if !s.windows.is_empty() && s.down.is_none() => {
+                s.window_snap = !s.window_snap;
+            }
+            0x47 if s.down.is_none() && s.same_rect.is_some() => {
+                if s.select_same_rect()? {
+                    self.paint_buffer.take();
+                    if self.s.shots.len() == 1
+                        && let Some(action) = self.s.quick.action()
+                    {
+                        self.act(action)?;
+                    }
+                }
+            }
             0x43 if s.down.is_none() => {
                 self.swatch = s
                     .input
@@ -640,6 +691,16 @@ impl App {
             0x43 if unsafe { GetKeyState(VK_CONTROL as _) < 0 } && self.s.page != Page::Select => {
                 Action::Copy
             }
+            0x56 if unsafe { GetKeyState(VK_CONTROL as _) < 0 }
+                && self.s.page == Page::Edit
+                && self.s.shots.len() == 1 =>
+            {
+                let img = output::read_image(self.hwnd)?;
+                self.s.shots.push(ici::edit::Shot::new(img));
+                self.s.show(Page::Pair)?;
+                self.show_toast("클립보드 이미지를 B 참고 화면으로 불러왔습니다.", false);
+                return Ok(());
+            }
             VK_RETURN
                 if matches!(self.s.page, Page::Note | Page::Callout)
                     || self.s.page == Page::Edit && self.s.shots.len() == 2 =>
@@ -793,7 +854,7 @@ fn create_app() -> Result<App, String> {
         let module = GetModuleHandleW(null());
         let class = wide("IciPoint");
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             hIcon: LoadIconW(module, 101usize as _),
             lpfnWndProc: Some(proc),
             hInstance: module,
@@ -878,6 +939,8 @@ fn create_app() -> Result<App, String> {
             back: Page::Edit,
             swatch: None,
             pressed: None,
+            current_monitor: 0,
+            last_region: None,
         };
         app.apply_preferences();
         Ok(app)

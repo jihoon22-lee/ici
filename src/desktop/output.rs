@@ -23,7 +23,13 @@ pub fn choose(owner: HWND, save: bool, prefix: &str) -> Result<Option<PathBuf>, 
         let name = wide(&default);
         path[..name.len()].copy_from_slice(&name)
     }
-    let filter = wide("PNG 이미지\0*.png\0");
+    let filter = if save {
+        wide("PNG 이미지\0*.png\0")
+    } else {
+        wide(
+            "이미지 파일 (PNG; JPG; BMP; WebP)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0PNG 이미지\0*.png\0",
+        )
+    };
     let ext = wide("png");
     let mut params = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as _,
@@ -177,6 +183,119 @@ pub fn copy_image(hwnd: HWND, img: &Image) -> Result<(), String> {
     let bitmap = with_dib(img, |head, pixels| Block::parts(&[head, pixels]))?;
     publish(hwnd, vec![(png, file), (CF_DIB.into(), bitmap)])
 }
+
+/// Parse an uncompressed 24-bit or 32-bit Windows CF_DIB payload into an opaque Image.
+pub fn parse_dib(bytes: &[u8]) -> Result<Image, String> {
+    if bytes.len() < 40 {
+        return Err("클립보드 비트맵 형식이 올바르지 않습니다.".into());
+    }
+    let header_size = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if header_size < 40 || header_size > bytes.len() {
+        return Err("지원하지 않는 비트맵 헤더입니다.".into());
+    }
+    let w = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let raw_h = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let top_down = raw_h < 0;
+    let h = raw_h.checked_abs().ok_or("비트맵 크기 오류")?;
+    if w <= 0 || h <= 0 {
+        return Err("비트맵 크기 오류".into());
+    }
+    let bpp = u16::from_le_bytes(bytes[14..16].try_into().unwrap());
+    let compression = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    if !matches!(bpp, 24 | 32) || !matches!(compression, 0 | 3) {
+        return Err("지원하지 않는 클립보드 비트맵 형식입니다.".into());
+    }
+    let mask_extra = if compression == 3 && header_size == 40 {
+        12
+    } else {
+        0
+    };
+    let data_offset = header_size + mask_extra;
+    let stride = ((w as u64 * u64::from(bpp)).div_ceil(32) * 4) as usize;
+    let needed = stride
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_add(data_offset))
+        .ok_or("비트맵 크기 한도 초과")?;
+    if bytes.len() < needed {
+        return Err("잘린 클립보드 비트맵입니다.".into());
+    }
+    let mut out = Image::new(w, h, 0xffffff)?;
+    let pixel_bytes = &bytes[data_offset..];
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y } as usize;
+        let row = &pixel_bytes[src_y * stride..src_y * stride + stride];
+        let dest_row = &mut out.pixels[(y * w) as usize..((y + 1) * w) as usize];
+        if bpp == 32 {
+            for (dst, bgra) in dest_row.iter_mut().zip(row.chunks_exact(4)) {
+                *dst = 0xff000000
+                    | (u32::from(bgra[2]) << 16)
+                    | (u32::from(bgra[1]) << 8)
+                    | u32::from(bgra[0]);
+            }
+        } else {
+            for (dst, bgr) in dest_row.iter_mut().zip(row.chunks_exact(3)) {
+                *dst = 0xff000000
+                    | (u32::from(bgr[2]) << 16)
+                    | (u32::from(bgr[1]) << 8)
+                    | u32::from(bgr[0]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Explicitly read an image from the Windows clipboard when requested by the user.
+pub fn read_image(hwnd: HWND) -> Result<Image, String> {
+    #[cfg(test)]
+    if std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        || std::env::var("ICI_TEST_CLIPBOARD").as_deref() != Ok("disposable")
+    {
+        return Err("Clipboard access disabled in tests".into());
+    }
+    unsafe {
+        let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        if !retry_open(
+            || OpenClipboard(hwnd) != 0,
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        ) {
+            return Err("클립보드 사용 중입니다. 잠시 뒤 다시 시도하세요.".into());
+        }
+        let read_fmt = |fmt: u32| -> Option<Vec<u8>> {
+            if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(fmt);
+            if handle.is_null() {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > 128 * 1024 * 1024 {
+                return None;
+            }
+            let raw = GlobalLock(handle);
+            if raw.is_null() {
+                return None;
+            }
+            let copy = std::slice::from_raw_parts(raw.cast::<u8>(), size).to_vec();
+            GlobalUnlock(handle);
+            Some(copy)
+        };
+        let png_bytes = read_fmt(png_fmt);
+        let dib_bytes = if png_bytes.is_none() {
+            read_fmt(CF_DIB as u32)
+        } else {
+            None
+        };
+        CloseClipboard();
+        if let Some(bytes) = png_bytes {
+            return Image::read_png(std::io::Cursor::new(bytes));
+        }
+        if let Some(bytes) = dib_bytes {
+            return parse_dib(&bytes);
+        }
+    }
+    Err("클립보드에 이미지가 없습니다.".into())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +322,8 @@ mod tests {
         assert_eq!(data.len(), 40 + 24);
         assert_eq!(&data[8..12], &(-2i32).to_le_bytes());
         assert_eq!(&data[40..44], &[0x33, 0x22, 0x11, 0xff]);
+        let roundtrip = parse_dib(&data).unwrap();
+        assert_eq!(roundtrip.pixels, img.pixels);
     }
 }
 
@@ -268,6 +389,8 @@ fn isolated_clipboard_roundtrip() {
             RegisterClipboardFormatW(wide("PNG").as_ptr()),
             &img.png().unwrap(),
         );
+        let pasted = read_image(hwnd).unwrap();
+        assert_eq!(pasted.pixels, img.pixels);
         DestroyWindow(hwnd);
     }
 }

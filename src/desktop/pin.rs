@@ -4,11 +4,23 @@ use super::*;
 pub const LIMIT: usize = 6;
 const TOTAL_PIXELS: usize = 40_000_000;
 
+const PIN_COPY: u32 = 201;
+const PIN_SAVE: u32 = 202;
+const PIN_OCR: u32 = 203;
+const PIN_EDIT: u32 = 204;
+const PIN_THROUGH: u32 = 205;
+const PIN_COLLAPSE: u32 = 206;
+const PIN_CLOSE: u32 = 207;
+const PIN_CLOSE_ALL: u32 = 208;
+
 pub struct Pin {
     pub hwnd: HWND,
     pub image: Image,
     zoom: f64,
     alpha: u8,
+    pub click_through: bool,
+    pub collapsed: bool,
+    saved_size: Option<(i32, i32)>,
     cache: RefCell<Option<draw::Surface>>,
 }
 
@@ -75,16 +87,84 @@ impl Pin {
                 return;
             };
             let r = Area::new(0, 0, w, h);
-            buf.rect(r, draw::BG, 0);
-            buf.blit(
-                &self.image,
-                r.fit(self.image.w, self.image.h, self.zoom.max(1.)),
-            );
-            buf.frame(Area::new(1, 1, w - 2, h - 2), draw::MINT, 1);
+            if self.collapsed {
+                buf.rect(r, draw::DOCK, 0);
+                buf.canvas(|c| {
+                    c.stroke_rounded_rect(r, 6.0, 1.5, draw::MINT, 230);
+                    c.fill_circle(16.0, h as f32 * 0.5, 4.0, draw::MINT, 255);
+                });
+                buf.text(
+                    Area::new(26, 0, (w - 32).max(1), h),
+                    "ici. 고정 · 펼치기",
+                    13,
+                    true,
+                    draw::PAPER,
+                    draw::LEFT,
+                );
+            } else {
+                buf.rect(r, draw::BG, 0);
+                buf.blit(
+                    &self.image,
+                    r.fit(self.image.w, self.image.h, self.zoom.max(1.)),
+                );
+                buf.frame(Area::new(1, 1, w - 2, h - 2), draw::MINT, 1);
+            }
             *slot = Some(buf);
         }
         if let Some(buf) = slot.as_ref() {
             buf.present(dc);
+        }
+    }
+
+    pub fn set_click_through(&mut self, enable: bool) {
+        if self.click_through == enable {
+            return;
+        }
+        self.click_through = enable;
+        if enable && self.alpha == 255 {
+            self.alpha = 185;
+        } else if !enable && self.alpha == 185 {
+            self.alpha = 255;
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let next = if enable {
+                ex | WS_EX_TRANSPARENT as isize
+            } else {
+                ex & !(WS_EX_TRANSPARENT as isize)
+            };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+            SetLayeredWindowAttributes(self.hwnd, 0, self.alpha, LWA_ALPHA);
+        }
+        invalidate(self.hwnd);
+    }
+
+    pub fn toggle_collapse(&mut self) -> Result<(), String> {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+            return Ok(());
+        }
+        let cur = Area::new(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
+        let screen = monitor()?.area;
+        *self.cache.borrow_mut() = None;
+        if !self.collapsed {
+            self.saved_size = Some((cur.w, cur.h));
+            self.collapsed = true;
+            let chip = clamp_to_area(Area::new(cur.x, cur.y, 168, 32), screen);
+            self.place(chip)
+        } else {
+            self.collapsed = false;
+            let (w, h) = self.saved_size.take().unwrap_or_else(|| {
+                let s = size(&self.image, screen, self.zoom);
+                (s.w, s.h)
+            });
+            let restored = clamp_to_area(Area::new(cur.x, cur.y, w, h), screen);
+            self.place(restored)
         }
     }
 
@@ -120,6 +200,9 @@ impl Pin {
     }
 
     fn adjust(&mut self, delta: i32, control: bool) -> Result<(), String> {
+        if self.collapsed {
+            return Ok(());
+        }
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
             return Err("고정 창 크기 오류".into());
@@ -156,6 +239,72 @@ impl Pin {
             screen,
         ))
     }
+
+    fn sample_cursor_rgb(&self) -> Option<u32> {
+        if self.collapsed {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        let p = cursor();
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let view = Area::new(0, 0, w, h).fit(self.image.w, self.image.h, self.zoom.max(1.));
+        let local = Point::new(p.x - rect.left, p.y - rect.top);
+        if !view.contains(local) {
+            return None;
+        }
+        self.image
+            .pixel(view.map(local, self.image.w, self.image.h))
+    }
+
+    fn popup_menu(&self, total_pins: usize) -> u32 {
+        if cfg!(test) {
+            return 0;
+        }
+        unsafe {
+            let h = CreatePopupMenu();
+            let append = |id: u32, s: &str, flags: u32| {
+                AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
+            };
+            append(PIN_COPY, "원본 해상도로 복사   (Ctrl+클릭)", 0);
+            append(PIN_SAVE, "PNG 저장…   (Ctrl+S)", 0);
+            append(PIN_OCR, "글자 읽기 (OCR)   (T)", 0);
+            append(PIN_EDIT, "다시 편집   (E)", 0);
+            append(0, "", MF_SEPARATOR);
+            append(PIN_THROUGH, "클릭 투과 켜기   (트레이에서 해제)", 0);
+            append(
+                PIN_COLLAPSE,
+                if self.collapsed {
+                    "펼치기   (더블클릭)"
+                } else {
+                    "접기   (더블클릭)"
+                },
+                0,
+            );
+            append(0, "", MF_SEPARATOR);
+            append(PIN_CLOSE, "이 고정 창 닫기   (Esc)", 0);
+            if total_pins > 1 {
+                append(PIN_CLOSE_ALL, &format!("모두 닫기  ({total_pins})"), 0);
+            }
+            let pos = cursor();
+            SetForegroundWindow(self.hwnd);
+            let id = TrackPopupMenu(
+                h,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pos.x,
+                pos.y,
+                0,
+                self.hwnd,
+                null_mut(),
+            );
+            DestroyMenu(h);
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            id as _
+        }
+    }
 }
 
 impl App {
@@ -169,7 +318,7 @@ impl App {
             .sum::<usize>()
             + output.pixels.len();
         if count >= LIMIT || total > TOTAL_PIXELS {
-            return Err("고정 한도는 6장, 전체 4천만 픽셀입니다. 기존 고정 창을 우클릭해 닫거나 이 이미지를 더 작게 잘라 주세요.".into());
+            return Err("고정 한도는 6장, 전체 4천만 픽셀입니다. 기존 고정 창을 닫거나 이 이미지를 더 작게 잘라 주세요.".into());
         }
         let r = self.s.screen;
         let zoom = (r.w as f64 * 0.65 / output.w as f64)
@@ -203,6 +352,9 @@ impl App {
             image: output.into_owned(),
             zoom,
             alpha: 255,
+            click_through: false,
+            collapsed: false,
+            saved_size: None,
             cache: RefCell::new(None),
         };
         pin.place(dst)?;
@@ -212,26 +364,96 @@ impl App {
         self.tray.update(
             false,
             false,
-            "휠 확대   ·   Ctrl+휠 투명도   ·   Ctrl+클릭 복사   ·   우클릭 닫기",
+            "휠 확대 · Ctrl+휠 투명도 · 더블클릭 접기 · 우클릭 메뉴 · Esc 닫기",
         );
         Ok(())
     }
+
+    fn pin_action(&mut self, idx: usize, cmd: u32) -> Result<(), String> {
+        match cmd {
+            PIN_COPY => {
+                output::copy_image(self.hwnd, &self.pins[idx].image)?;
+                self.tray
+                    .update(false, self.s.pending(), "고정 이미지를 복사했습니다.");
+            }
+            PIN_SAVE => {
+                let img = self.pins[idx].image.clone();
+                if let Some(name) = output::choose(self.hwnd, true, "ici-pin")? {
+                    ici::save::save_png(&name, &img)?;
+                    self.tray
+                        .update(false, self.s.pending(), "고정 이미지를 PNG로 저장했습니다.");
+                }
+            }
+            PIN_OCR => {
+                let img = self.pins[idx].image.clone();
+                self.open_image_directly(img, true)?;
+            }
+            PIN_EDIT => {
+                let img = self.pins[idx].image.clone();
+                self.open_image_directly(img, false)?;
+            }
+            PIN_THROUGH => {
+                self.pins[idx].set_click_through(true);
+                self.tray.update(
+                    false,
+                    self.s.pending(),
+                    "고정 창 클릭 투과 켜짐 · 트레이 메뉴에서 해제할 수 있습니다.",
+                );
+            }
+            PIN_COLLAPSE => {
+                self.pins[idx].toggle_collapse()?;
+            }
+            PIN_CLOSE => {
+                self.pins.remove(idx);
+            }
+            PIN_CLOSE_ALL => {
+                self.pins.clear();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn pin_event(&mut self, hwnd: HWND, msg: u32, wp: usize) -> Result<bool, String> {
         let Some(idx) = self.pins.iter().position(|p| p.hwnd == hwnd) else {
             return Ok(false);
         };
         let control = unsafe { GetKeyState(VK_CONTROL as _) < 0 };
         match msg {
-            WM_CLOSE | WM_RBUTTONUP => {
+            WM_CLOSE => {
                 self.pins.remove(idx);
             }
-            WM_KEYDOWN if wp == VK_ESCAPE as usize => {
-                self.pins.remove(idx);
+            WM_RBUTTONUP => {
+                let cmd = self.pins[idx].popup_menu(self.pins.len());
+                if cmd != 0 {
+                    self.pin_action(idx, cmd)?;
+                }
             }
+            WM_LBUTTONDBLCLK => {
+                self.pins[idx].toggle_collapse()?;
+            }
+            WM_KEYDOWN => match wp as u16 {
+                VK_ESCAPE => {
+                    self.pins.remove(idx);
+                }
+                0x53 if control => self.pin_action(idx, PIN_SAVE)?,
+                0x54 => self.pin_action(idx, PIN_OCR)?,
+                0x45 => self.pin_action(idx, PIN_EDIT)?,
+                0x43 => {
+                    if let Some(rgb) = self.pins[idx].sample_cursor_rgb() {
+                        let hex = format!("#{rgb:06X}");
+                        output::copy_text(self.hwnd, &hex)?;
+                        self.tray.update(
+                            false,
+                            self.s.pending(),
+                            &format!("{hex} 색상을 복사했습니다."),
+                        );
+                    }
+                }
+                _ => return Ok(false),
+            },
             WM_LBUTTONDOWN if control => {
-                output::copy_image(self.hwnd, &self.pins[idx].image)?;
-                self.tray
-                    .update(false, self.s.pending(), "고정 이미지를 복사했습니다.");
+                self.pin_action(idx, PIN_COPY)?;
             }
             WM_LBUTTONDOWN => unsafe {
                 let p = cursor();

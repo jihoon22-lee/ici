@@ -300,7 +300,7 @@ pub fn thumbnail(img: &Image) -> Result<Image, String> {
 pub fn recommend_vertical(a: &Image, b: &Image) -> bool {
     let ra = a.w as f64 / a.h.max(1) as f64;
     let rb = b.w as f64 / b.h.max(1) as f64;
-    (ra >= 1.8 && rb >= 1.8) || (ra + rb) >= 4.2
+    (ra >= 2.2 && rb >= 2.2) || (ra + rb) >= 4.8
 }
 
 /// The preview, clipboard and file all consume the same flattened image.
@@ -562,13 +562,13 @@ pub fn render_callout_stamp(
 
 const HELP_LEFT: [(&str, &str); 10] = [
     ("Tab / 1~4", "이번에만 복사 · 글자 · 고정으로 시작"),
-    ("L / C", "11×11 확대경 · 포인터 HEX 색상 복사"),
-    ("방향키", "1px 미세 이동 (Shift 10px)"),
-    ("Space", "선택 시작점 지정 및 확정"),
+    ("W / 클릭", "창 자동 스냅 전환 · 창 클릭 한 번에 선택"),
+    ("Space / L", "드래그 중 위치 이동 · 11×11 확대경 · C 색상"),
+    ("방향키", "1px 미세 이동 (Shift 10px · 정사각형)"),
     ("Enter", "현재 결과 복사 (선택 전 전체 영역)"),
     ("S / P", "타임스탬프 PNG 저장 · 화면 위 고정"),
-    ("휠 / + −", "편집 보기 2× · 4× · 8× 확대"),
-    ("0 / 가운데", "전체 보기 복귀 / 확대 상태 이동"),
+    ("휠 / + −", "편집 · 대조 2× · 4× · 8× 확대 (0 전체)"),
+    ("Ctrl+V", "클립보드 이미지를 B 참고 화면으로 열기"),
     ("Shift 드래그", "화살표 45° · 정사각형 · 수평/수직 스냅"),
     ("Esc / F1", "이전 단계 또는 닫기 · 단축키 안내"),
 ];
@@ -580,13 +580,10 @@ const HELP_RIGHT: [(&str, &str); 10] = [
     ("G / X", "스마트 픽셀 측정 · 다시 자르기"),
     ("V / W", "잉크 색 전환 · 선 굵기 1~3단계"),
     ("Z / Y", "실행 취소 · 다시 실행 (최대 300회)"),
-    ("M", "하단 메모 입력 (Ctrl+Enter 적용)"),
-    ("T", "로컬 Windows OCR 글자 읽기"),
+    ("M / T", "하단 메모 · 로컬 Windows OCR 글자 읽기"),
     ("Ctrl+1~4", "원문 · 한 줄 · 표(TSV) · Markdown 표"),
-    (
-        "F / Q / D",
-        "참고 B · 같은 크기 · 대조(O겹침/F번갈아/G맞춤)",
-    ),
+    ("F / Q / G", "참고 B · 같은 크기(Q) · 같은 위치(G)"),
+    ("D / O / F", "대조(분할/겹침/번갈아) · G 자동맞춤 · L 배치"),
 ];
 
 use super::session::{Action, Page, Session};
@@ -894,7 +891,9 @@ impl Session {
                     }
                 }
 
-                if !b.shortcut.is_empty() && b.area.w >= px(84) {
+                let show_keycap =
+                    !b.shortcut.is_empty() && (b.area.y < px(60) || b.area.w >= px(84));
+                if show_keycap {
                     let cap = keycap_rect(b.area, b.shortcut, self.scale);
                     let cap_bg = if primary {
                         0x76d6a4
@@ -1022,7 +1021,8 @@ impl Session {
                 _ if b.icon.is_some() => px(27),
                 _ => px(8),
             };
-            let right_pad = if !b.shortcut.is_empty() && b.area.w >= px(84) {
+            let show_keycap = !b.shortcut.is_empty() && (b.area.y < px(60) || b.area.w >= px(84));
+            let right_pad = if show_keycap {
                 keycap_rect(b.area, b.shortcut, self.scale).w + px(10)
             } else {
                 px(8)
@@ -1072,7 +1072,7 @@ impl Session {
                     align,
                 );
             }
-            if !b.shortcut.is_empty() && b.area.w >= px(84) {
+            if show_keycap {
                 let cap = keycap_rect(b.area, b.shortcut, self.scale);
                 let cap_fg = if !enabled {
                     DISABLED_FG
@@ -1231,16 +1231,18 @@ impl Session {
     fn paint_select(&self, s: &Surface) {
         let px = |i| self.px(i);
         let Some(img) = &self.input else { return };
-        let region = if self.match_size {
-            self.selection().map(|r| {
-                let to_view = |x, y| {
-                    let p = img.bounds().map(Point::new(x, y), self.view.w, self.view.h);
-                    Point::new(p.x + self.view.x, p.y + self.view.y)
-                };
-                Area::span(to_view(r.x, r.y), to_view(r.right(), r.bottom()))
-            })
+        let to_view_rect = |r: Area| {
+            let to_view = |x, y| {
+                let p = img.bounds().map(Point::new(x, y), self.view.w, self.view.h);
+                Point::new(p.x + self.view.x, p.y + self.view.y)
+            };
+            Area::span(to_view(r.x, r.y), to_view(r.right(), r.bottom()))
+        };
+        let snapped_window = self.hovered_window();
+        let region = if self.match_size || self.down.is_some() {
+            self.selection().map(to_view_rect)
         } else {
-            self.down.map(|p| Area::span(p, self.cursor))
+            snapped_window.map(to_view_rect)
         };
         // Cache a single dimmed backdrop only while selecting. The active
         // region is always drawn from the immutable original.
@@ -1290,23 +1292,35 @@ impl Session {
         let mut label = if !self.hint.is_empty() {
             self.hint.clone()
         } else if self.shots.is_empty() {
+            let snap_note = if self.window_snap {
+                "  ·  W 창 스냅"
+            } else {
+                ""
+            };
             format!(
-                "{}    ·    Tab 전환    ·    L 확대    ·    C 색상    ·    Enter 전체    ·    Esc 취소",
+                "{}   ·   Tab 전환   ·   L 확대   ·   C 색상{snap_note}   ·   Enter 전체   ·   Esc 취소",
                 self.quick.label()
             )
-        } else {
-            "B 참고할 곳    ·    Q로 A 크기에 맞추기    ·    L 확대    ·    Esc 돌아가기"
+        } else if self.same_rect.is_some() {
+            "B 참고할 곳   ·   G A와 같은 위치   ·   Q 같은 크기   ·   L 확대   ·   Esc 돌아가기"
                 .to_string()
+        } else {
+            "B 참고할 곳   ·   Q로 A 크기에 맞추기   ·   L 확대   ·   Esc 돌아가기".to_string()
         };
-        let mut panel = Area::new((s.w - px(620)) / 2, px(18), px(620), px(42));
+        let mut panel = Area::new((s.w - px(660)) / 2, px(18), px(660), px(42));
         if let Some(rect) = region {
             if let Some(r) = self.selection() {
                 label = if self.match_size {
                     format!("{} × {} px   ·   클릭 확정   ·   Q 해제", r.w, r.h)
                 } else {
-                    format!("{} × {} px   ·   {}", r.w, r.h, self.quick.label())
+                    format!(
+                        "{} × {} px   ·   {}   ·   Space 이동",
+                        r.w,
+                        r.h,
+                        self.quick.label()
+                    )
                 };
-                panel.w = px(if self.match_size { 320 } else { 238 }).min(s.w);
+                panel.w = px(if self.match_size { 320 } else { 300 }).min(s.w);
                 panel.x = self.cursor.x.clamp(0, s.w - panel.w);
                 panel.y = if self.match_size {
                     if rect.y > px(66) {
@@ -1319,6 +1333,14 @@ impl Session {
                 } else {
                     self.cursor.y - px(56)
                 };
+            } else if let Some(win) = snapped_window {
+                label = format!(
+                    "창 클릭 선택  {} × {} px   ·   드래그 자유 선택   ·   W 스냅 끄기",
+                    win.w, win.h
+                );
+                if panel.contains(self.cursor) {
+                    panel.y = s.h - px(64);
+                }
             }
         } else if panel.contains(self.cursor) {
             panel.y = s.h - px(64);
