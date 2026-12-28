@@ -174,7 +174,16 @@ fn isolated_editor_messages() {
         assert_eq!(handles.len(), 2);
         message(handles[0], WM_MOUSEWHEEL, 120 << 16, 0);
         message(handles[0], WM_MBUTTONUP, 0, 0);
-        message(handles[0], WM_RBUTTONUP, 0, 0);
+        message(handles[0], WM_LBUTTONDBLCLK, 0, 0);
+        with_app(|a| assert!(a.pins[0].collapsed));
+        message(handles[0], WM_LBUTTONDBLCLK, 0, 0);
+        with_app(|a| {
+            assert!(!a.pins[0].collapsed);
+            a.pins[0].set_click_through(true);
+            assert!(a.pins[0].click_through);
+            a.pins[0].set_click_through(false);
+        });
+        message(handles[0], WM_KEYDOWN, VK_ESCAPE as usize, 0);
         assert_eq!(IsWindow(handles[0]), 0);
         assert_ne!(IsWindow(handles[1]), 0);
         message(handles[1], WM_CLOSE, 0, 0);

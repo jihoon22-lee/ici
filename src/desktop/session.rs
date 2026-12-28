@@ -113,6 +113,10 @@ pub struct Session {
     pub lens: bool,
     pub zoom: super::zoom::Zoom,
     pub match_size: bool,
+    pub windows: Vec<Area>,
+    pub window_snap: bool,
+    pub same_rect: Option<Area>,
+    pub last_crop: Option<Area>,
     pub inspect: Option<Inspect>,
     pub shade: OnceCell<super::draw::Surface>,
     pub scaled: OnceCell<Image>,
@@ -158,6 +162,10 @@ impl Default for Session {
             lens: false,
             zoom: Default::default(),
             match_size: false,
+            windows: vec![],
+            window_snap: false,
+            same_rect: None,
+            last_crop: None,
             inspect: None,
             shade: OnceCell::new(),
             scaled: OnceCell::new(),
@@ -215,6 +223,9 @@ impl Session {
         self.lens = false;
         self.zoom = Default::default();
         self.match_size = false;
+        self.windows.clear();
+        self.window_snap = false;
+        self.same_rect = None;
         self.inspect = None;
         self.cursor = Point::new(screen.w / 2, screen.h / 2);
         self.input = Some(img);
@@ -234,6 +245,18 @@ impl Session {
         self.cursor.x = (self.cursor.x + dx).clamp(self.view.x, self.view.right() - end);
         self.cursor.y = (self.cursor.y + dy).clamp(self.view.y, self.view.bottom() - end);
     }
+    pub fn hovered_window(&self) -> Option<Area> {
+        if self.page != Page::Select || !self.window_snap || self.down.is_some() || self.match_size
+        {
+            return None;
+        }
+        let img = self.input.as_ref()?;
+        if !self.view.contains(self.cursor) {
+            return None;
+        }
+        let pt = self.view.map(self.cursor, img.w, img.h);
+        self.windows.iter().copied().find(|w| w.contains(pt))
+    }
     pub fn selection(&self) -> Option<Area> {
         let img = self.input.as_ref()?;
         let map = |p| self.view.map(p, img.w, img.h);
@@ -250,7 +273,31 @@ impl Session {
                 h,
             ));
         }
-        Area::span(map(self.down?), map(self.cursor)).clip(img.bounds())
+        let a = map(self.down?);
+        let mut b = map(self.cursor);
+        if self.shift_held {
+            let side = (b.x - a.x).abs().max((b.y - a.y).abs());
+            b = Point::new(
+                (a.x + if b.x >= a.x { side } else { -side }).clamp(0, img.w),
+                (a.y + if b.y >= a.y { side } else { -side }).clamp(0, img.h),
+            );
+        }
+        Area::span(a, b).clip(img.bounds())
+    }
+    pub fn select_same_rect(&mut self) -> Result<bool, String> {
+        let Some(rect) = self.same_rect else {
+            return Ok(false);
+        };
+        let Some(shot) = self.input.as_ref().and_then(|img| img.crop(rect)) else {
+            return Ok(false);
+        };
+        self.input = None;
+        self.down = None;
+        self.last_crop = Some(rect);
+        self.shots.push(Shot::new(shot));
+        self.tool = Tool::Arrow;
+        self.show(Page::Edit)?;
+        Ok(true)
     }
     pub fn toggle_size(&mut self) {
         if self.shots.is_empty() || self.down.is_some() {
@@ -320,13 +367,29 @@ impl Session {
             return Ok(());
         }
         if self.page == Page::Select {
-            let region = self.selection();
+            let raw_span = self.down.map(|d| Area::span(d, self.cursor));
+            let snapped = if !self.match_size
+                && self.window_snap
+                && raw_span.is_some_and(|r| r.w < 4 && r.h < 4)
+            {
+                let prev_down = self.down.take();
+                let win = self.hovered_window();
+                self.down = prev_down;
+                win
+            } else {
+                None
+            };
+            let region = snapped.or_else(|| self.selection());
             self.down = None;
-            let Some(shot) = region.and_then(|r| self.input.as_ref()?.crop(r)) else {
+            let Some(rect) = region else {
+                return Ok(());
+            };
+            let Some(shot) = self.input.as_ref().and_then(|img| img.crop(rect)) else {
                 return Ok(());
             };
             // The only copy of the full frame is discarded before editing or exporting.
             self.input = None;
+            self.last_crop = Some(rect);
             self.shots.push(Shot::new(shot));
             self.tool = Tool::Arrow;
             self.show(Page::Edit)?;
@@ -560,10 +623,10 @@ impl Session {
                 intents.push(("대조", "D", Some(Icon::Inspect), Inspect));
                 groups.push(intents);
                 groups.push(vec![
-                    ("한 장 복사", "↵", Some(Icon::Copy), Copy),
+                    ("복사", "↵", Some(Icon::Copy), Copy),
                     ("문장 복사", "", Some(Icon::Text), Text),
                     ("A ↔ B", "", Some(Icon::Swap), Swap),
-                    ("세로/가로", "L", Some(Icon::StackLayout), PairLayout),
+                    ("배치", "L", Some(Icon::StackLayout), PairLayout),
                     ("메모", "M", Some(Icon::Note), Note),
                     ("PNG", "S", Some(Icon::Save), Save),
                     ("B 편집", "", Some(Icon::Back), Back),
@@ -577,7 +640,7 @@ impl Session {
                 ];
                 if self.inspect.as_ref().is_some_and(|i| i.exact) {
                     modes.extend([
-                        ("차이 강조", "Spc", Some(Icon::Diff), Highlight),
+                        ("차이 보기", "␣", Some(Icon::Diff), Highlight),
                         ("허용차", "", Some(Icon::Tolerance), Tolerance),
                         ("자동 맞춤", "G", Some(Icon::Align), AutoAlign),
                     ]);
