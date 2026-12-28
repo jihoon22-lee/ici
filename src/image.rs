@@ -155,8 +155,178 @@ impl Image {
                 _ => return Err("지원하지 않는 픽셀 형식입니다.".into()),
             };
             // Composite against white. Invisible RGB must never resurface on export.
-            let mix = |v: u8| 255 - (255 - u32::from(v)) * u32::from(a) / 255;
-            *dest = 0xff000000 | mix(r) << 16 | mix(g) << 8 | mix(b)
+            *dest = flatten_white(r, g, b, a);
+        }
+        Ok(out)
+    }
+
+    /// Parse an uncompressed 24-bit or 32-bit Windows CF_DIB / CF_DIBV5 payload
+    /// (`BI_RGB`, `BI_BITFIELDS`, `BI_ALPHABITFIELDS`) into an opaque white-flattened Image.
+    pub fn read_dib(bytes: &[u8]) -> Result<Self, String> {
+        let header_err = || "클립보드 비트맵 형식이 올바르지 않습니다.".to_string();
+        if bytes.len() < 40 {
+            return Err(header_err());
+        }
+        let header_size = read_u32_le(bytes, 0).ok_or_else(header_err)? as usize;
+        if header_size < 40 || header_size > bytes.len() {
+            return Err("지원하지 않는 비트맵 헤더입니다.".into());
+        }
+        let w = read_i32_le(bytes, 4).ok_or_else(header_err)?;
+        let raw_h = read_i32_le(bytes, 8).ok_or_else(header_err)?;
+        let top_down = raw_h < 0;
+        let h = raw_h.checked_abs().ok_or("비트맵 크기 오류")?;
+        if w <= 0 || h <= 0 {
+            return Err("비트맵 크기 오류".into());
+        }
+        let bpp = read_u16_le(bytes, 14).ok_or_else(header_err)?;
+        let compression = read_u32_le(bytes, 16).ok_or_else(header_err)?;
+        let clr_used = read_u32_le(bytes, 32).ok_or_else(header_err)? as usize;
+        if clr_used > 65_536 {
+            return Err("지원하지 않는 클립보드 비트맵 형식입니다.".into());
+        }
+        let (masks, mask_extra) = match (bpp, compression) {
+            (24, 0) => (None, 0usize),
+            (32, 0) => {
+                let a_mask = if header_size >= 56 {
+                    read_u32_le(bytes, 52).ok_or_else(header_err)?
+                } else {
+                    0
+                };
+                (Some((0x00ff_0000, 0x0000_ff00, 0x0000_00ff, a_mask)), 0)
+            }
+            (32, 3) => {
+                let (off, extra, has_alpha) = if header_size == 40 {
+                    (40, 12, false)
+                } else if header_size >= 56 {
+                    (40, 0, true)
+                } else if header_size >= 52 {
+                    (40, 0, false)
+                } else {
+                    return Err("지원하지 않는 비트맵 헤더입니다.".into());
+                };
+                let r = read_u32_le(bytes, off).ok_or("잘린 클립보드 비트맵입니다.")?;
+                let g = read_u32_le(bytes, off + 4).ok_or("잘린 클립보드 비트맵입니다.")?;
+                let b = read_u32_le(bytes, off + 8).ok_or("잘린 클립보드 비트맵입니다.")?;
+                let a = if has_alpha {
+                    read_u32_le(bytes, off + 12).ok_or("잘린 클립보드 비트맵입니다.")?
+                } else {
+                    0
+                };
+                (Some((r, g, b, a)), extra)
+            }
+            (32, 6) => {
+                let extra = if header_size == 40 {
+                    16
+                } else if header_size >= 56 {
+                    0
+                } else {
+                    return Err("지원하지 않는 비트맵 헤더입니다.".into());
+                };
+                let r = read_u32_le(bytes, 40).ok_or("잘린 클립보드 비트맵입니다.")?;
+                let g = read_u32_le(bytes, 44).ok_or("잘린 클립보드 비트맵입니다.")?;
+                let b = read_u32_le(bytes, 48).ok_or("잘린 클립보드 비트맵입니다.")?;
+                let a = read_u32_le(bytes, 52).ok_or("잘린 클립보드 비트맵입니다.")?;
+                (Some((r, g, b, a)), extra)
+            }
+            _ => return Err("지원하지 않는 클립보드 비트맵 형식입니다.".into()),
+        };
+
+        let channels = if let Some((r_mask, g_mask, b_mask, a_mask)) = masks {
+            if ((r_mask & g_mask) | (r_mask & b_mask) | (g_mask & b_mask)) != 0 {
+                return Err("지원하지 않는 클립보드 비트맵 마스크입니다.".into());
+            }
+            let rm =
+                ChannelMask::new(r_mask).ok_or("지원하지 않는 클립보드 비트맵 마스크입니다.")?;
+            let gm =
+                ChannelMask::new(g_mask).ok_or("지원하지 않는 클립보드 비트맵 마스크입니다.")?;
+            let bm =
+                ChannelMask::new(b_mask).ok_or("지원하지 않는 클립보드 비트맵 마스크입니다.")?;
+            let am = if a_mask != 0 && (a_mask & (r_mask | g_mask | b_mask)) == 0 {
+                ChannelMask::new(a_mask)
+            } else {
+                None
+            };
+            Some((rm, gm, bm, am))
+        } else {
+            None
+        };
+
+        let data_offset = header_size
+            .checked_add(mask_extra)
+            .and_then(|n| n.checked_add(clr_used * 4))
+            .ok_or("비트맵 크기 한도 초과")?;
+        let stride = ((w as u64 * u64::from(bpp)).div_ceil(32) * 4) as usize;
+        let needed = stride
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_add(data_offset))
+            .ok_or("비트맵 크기 한도 초과")?;
+        if bytes.len() < needed {
+            return Err("잘린 클립보드 비트맵입니다.".into());
+        }
+
+        let mut out = Self::new(w, h, 0xffffff)?;
+        let pixel_bytes = &bytes[data_offset..needed];
+
+        if let Some((rm, gm, bm, am)) = channels {
+            // Only flatten alpha when the DIB actually carries non-zero alpha values;
+            // GDI BitBlt often leaves the alpha byte zeroed in 32-bit V4/V5 headers.
+            let active_alpha = am.filter(|alpha_m| {
+                let wu = w as usize;
+                (0..h as usize).any(|row_idx| {
+                    let row = &pixel_bytes[row_idx * stride..row_idx * stride + wu * 4];
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|&raw| (u32::from_le_bytes(raw) & alpha_m.mask) != 0)
+                })
+            });
+            let std_bgra =
+                rm.mask == 0x00ff_0000 && gm.mask == 0x0000_ff00 && bm.mask == 0x0000_00ff;
+            for y in 0..h {
+                let src_y = if top_down { y } else { h - 1 - y } as usize;
+                let row = &pixel_bytes[src_y * stride..src_y * stride + w as usize * 4];
+                let dest_row = &mut out.pixels[(y * w) as usize..((y + 1) * w) as usize];
+                if let Some(alpha_m) = active_alpha {
+                    if std_bgra && alpha_m.mask == 0xff00_0000 {
+                        for (dst, &[b, g, r, a]) in dest_row.iter_mut().zip(row.as_chunks::<4>().0)
+                        {
+                            *dst = flatten_white(r, g, b, a);
+                        }
+                    } else {
+                        for (dst, &raw) in dest_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                            let px = u32::from_le_bytes(raw);
+                            *dst = flatten_white(
+                                rm.extract(px),
+                                gm.extract(px),
+                                bm.extract(px),
+                                alpha_m.extract(px),
+                            );
+                        }
+                    }
+                } else if std_bgra {
+                    for (dst, &[b, g, r, _]) in dest_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                        *dst =
+                            0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                    }
+                } else {
+                    for (dst, &raw) in dest_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                        let px = u32::from_le_bytes(raw);
+                        *dst = 0xff000000
+                            | (u32::from(rm.extract(px)) << 16)
+                            | (u32::from(gm.extract(px)) << 8)
+                            | u32::from(bm.extract(px));
+                    }
+                }
+            }
+        } else {
+            for y in 0..h {
+                let src_y = if top_down { y } else { h - 1 - y } as usize;
+                let row = &pixel_bytes[src_y * stride..src_y * stride + w as usize * 3];
+                let dest_row = &mut out.pixels[(y * w) as usize..((y + 1) * w) as usize];
+                for (dst, &[b, g, r]) in dest_row.iter_mut().zip(row.as_chunks::<3>().0) {
+                    *dst = 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                }
+            }
         }
         Ok(out)
     }
@@ -185,6 +355,68 @@ impl Image {
         stream.finish().map_err(|e| e.to_string())?;
         writer.finish().map_err(|e| e.to_string())
     }
+}
+
+#[inline(always)]
+fn flatten_white(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 255 {
+        return 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    }
+    let mix = |v: u8| 255 - (255 - u32::from(v)) * u32::from(a) / 255;
+    0xff000000 | (mix(r) << 16) | (mix(g) << 8) | mix(b)
+}
+
+#[derive(Clone, Copy)]
+struct ChannelMask {
+    mask: u32,
+    shift: u32,
+    max: u32,
+}
+
+impl ChannelMask {
+    fn new(mask: u32) -> Option<Self> {
+        if mask == 0 {
+            return None;
+        }
+        let shift = mask.trailing_zeros();
+        let shifted = mask >> shift;
+        if shifted & (shifted + 1) != 0 {
+            return None;
+        }
+        Some(Self {
+            mask,
+            shift,
+            max: shifted,
+        })
+    }
+
+    #[inline(always)]
+    fn extract(self, px: u32) -> u8 {
+        let v = (px & self.mask) >> self.shift;
+        if self.max == 255 {
+            v as u8
+        } else {
+            ((u64::from(v) * 255 + u64::from(self.max) / 2) / u64::from(self.max)) as u8
+        }
+    }
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(off..off + 2)?.try_into().ok()?,
+    ))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(off..off + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(
+        bytes.get(off..off + 4)?.try_into().ok()?,
+    ))
 }
 
 #[cfg(test)]
@@ -248,5 +480,107 @@ mod tests {
                 .pixels,
             img.pixels
         );
+    }
+
+    fn dib_header(header_size: u32, w: i32, h: i32, bpp: u16, compression: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; header_size as usize];
+        buf[0..4].copy_from_slice(&header_size.to_le_bytes());
+        buf[4..8].copy_from_slice(&w.to_le_bytes());
+        buf[8..12].copy_from_slice(&h.to_le_bytes());
+        buf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        buf[14..16].copy_from_slice(&bpp.to_le_bytes());
+        buf[16..20].copy_from_slice(&compression.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn read_dib_handles_bitfields_rgba_and_10bit_masks() {
+        // 40-byte BITMAPINFOHEADER + BI_BITFIELDS (RGBA byte order)
+        let mut rgba = dib_header(40, 2, -1, 32, 3);
+        rgba.extend(0x0000_00ffu32.to_le_bytes()); // R
+        rgba.extend(0x0000_ff00u32.to_le_bytes()); // G
+        rgba.extend(0x00ff_0000u32.to_le_bytes()); // B
+        rgba.extend([0x12, 0x34, 0x56, 0x00]); // R=12, G=34, B=56
+        rgba.extend([0xaa, 0xbb, 0xcc, 0xff]);
+        let img = Image::read_dib(&rgba).unwrap();
+        assert_eq!(img.pixels, [0xff123456, 0xffaabbcc]);
+
+        // 10-bit RGB packed via BI_BITFIELDS (R: 30..20, G: 20..10, B: 10..0)
+        let mut hdr = dib_header(40, 1, -1, 32, 3);
+        hdr.extend(0x3ff0_0000u32.to_le_bytes());
+        hdr.extend(0x000f_fc00u32.to_le_bytes());
+        hdr.extend(0x0000_03ffu32.to_le_bytes());
+        let px = (1023u32 << 20) | (512u32 << 10) | 256u32;
+        hdr.extend(px.to_le_bytes());
+        let img10 = Image::read_dib(&hdr).unwrap();
+        assert_eq!(img10.pixels, [0xffff8040]);
+
+        // BI_ALPHABITFIELDS (compression = 6, 40-byte header + 16-byte RGBA masks) + 1 palette entry
+        let mut alpha_bf = dib_header(40, 2, -1, 32, 6);
+        alpha_bf[32..36].copy_from_slice(&1u32.to_le_bytes()); // biClrUsed = 1 (4-byte palette)
+        alpha_bf.extend(0x0000_00ffu32.to_le_bytes()); // R
+        alpha_bf.extend(0x0000_ff00u32.to_le_bytes()); // G
+        alpha_bf.extend(0x00ff_0000u32.to_le_bytes()); // B
+        alpha_bf.extend(0xff00_0000u32.to_le_bytes()); // A
+        alpha_bf.extend([0xde, 0xad, 0xbe, 0xef]); // ignored color table entry
+        alpha_bf.extend([10, 20, 30, 0, 10, 20, 30, 255]);
+        let img_abf = Image::read_dib(&alpha_bf).unwrap();
+        assert_eq!(img_abf.pixels, [0xffffffff, 0xff0a141e]);
+    }
+
+    #[test]
+    fn read_dib_flattens_v5_alpha_and_preserves_zero_alpha_gdi_bitmaps() {
+        // BITMAPV5HEADER (124 bytes) with populated alpha channel -> flatten onto white.
+        let mut v5 = dib_header(124, 3, -1, 32, 3);
+        v5[40..44].copy_from_slice(&0x00ff_0000u32.to_le_bytes()); // R
+        v5[44..48].copy_from_slice(&0x0000_ff00u32.to_le_bytes()); // G
+        v5[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes()); // B
+        v5[52..56].copy_from_slice(&0xff00_0000u32.to_le_bytes()); // A
+        // BGRA pixels: transparent hidden RGB, 50% black, opaque color
+        v5.extend([3, 2, 1, 0, 0, 0, 0, 128, 70, 50, 20, 255]);
+        let img = Image::read_dib(&v5).unwrap();
+        assert_eq!(img.pixels, [0xffffffff, 0xff7f7f7f, 0xff143246]);
+
+        // BITMAPV5HEADER where GDI left every alpha byte 0 -> keep opaque pixels.
+        let mut gdi_v5 = dib_header(124, 2, -1, 32, 0);
+        gdi_v5[52..56].copy_from_slice(&0xff00_0000u32.to_le_bytes());
+        gdi_v5.extend([0x33, 0x22, 0x11, 0x00, 0x66, 0x55, 0x44, 0x00]);
+        let img_opaque = Image::read_dib(&gdi_v5).unwrap();
+        assert_eq!(img_opaque.pixels, [0xff112233, 0xff445566]);
+    }
+
+    #[test]
+    fn read_dib_handles_24bit_padding_and_rejects_malformed_inputs() {
+        // 3x2 bottom-up 24-bit DIB: row bytes = 9 -> padded stride = 12.
+        let mut dib24 = dib_header(40, 3, 2, 24, 0);
+        // Bottom row (y=1): blue, green, red + 3 pad bytes
+        dib24.extend([0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0]);
+        // Top row (y=0): white, black, gray + 3 pad bytes
+        dib24.extend([0xff, 0xff, 0xff, 0, 0, 0, 0x80, 0x80, 0x80, 0, 0, 0]);
+        let img = Image::read_dib(&dib24).unwrap();
+        assert_eq!(
+            img.pixels,
+            [
+                0xffffffff, 0xff000000, 0xff808080, 0xff0000ff, 0xff00ff00, 0xffff0000
+            ]
+        );
+
+        // Overlapping masks and non-contiguous masks must be rejected cleanly.
+        let mut bad_mask = dib_header(40, 1, -1, 32, 3);
+        bad_mask.extend(0x00ff_0000u32.to_le_bytes());
+        bad_mask.extend(0x00ff_0000u32.to_le_bytes());
+        bad_mask.extend(0x0000_00ffu32.to_le_bytes());
+        bad_mask.extend([0, 0, 0, 0]);
+        assert!(Image::read_dib(&bad_mask).is_err());
+
+        let mut non_contig = dib_header(40, 1, -1, 32, 3);
+        non_contig.extend(0x00f0_0f00u32.to_le_bytes());
+        non_contig.extend(0x000f_0000u32.to_le_bytes());
+        non_contig.extend(0x0000_00ffu32.to_le_bytes());
+        non_contig.extend([0, 0, 0, 0]);
+        assert!(Image::read_dib(&non_contig).is_err());
+
+        assert!(Image::read_dib(&dib_header(40, 1, i32::MIN, 32, 0)).is_err());
+        assert!(Image::read_dib(&dib24[..dib24.len() - 1]).is_err());
     }
 }
