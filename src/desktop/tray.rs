@@ -32,14 +32,10 @@ const KEYS: [(&str, u32, u32); 3] = [
 
 fn write(buf: &mut [u16], s: &str) {
     buf.fill(0);
-    for (a, b) in buf
-        .split_last_mut()
-        .unwrap()
-        .1
-        .iter_mut()
-        .zip(s.encode_utf16())
-    {
-        *a = b
+    if let Some((_, init)) = buf.split_last_mut() {
+        for (a, b) in init.iter_mut().zip(s.encode_utf16()) {
+            *a = b;
+        }
     }
 }
 
