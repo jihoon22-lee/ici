@@ -227,76 +227,102 @@ pub fn enhance(input: &Image) -> Result<Image, String> {
                 .into(),
         );
     }
-    let w = input.w;
-    let h = input.h;
-    let luma: Vec<i32> = input
+    let w = input.w as usize;
+    let h = input.h as usize;
+    let mut luma: Vec<u8> = input
         .pixels
         .iter()
-        .map(|&v| ((77 * ((v >> 16) & 255) + 150 * ((v >> 8) & 255) + 29 * (v & 255)) >> 8) as i32)
+        .map(|&v| ((77 * ((v >> 16) & 255) + 150 * ((v >> 8) & 255) + 29 * (v & 255)) >> 8) as u8)
         .collect();
 
-    // Detect dark bands independently (mixed dark toolbar + light body).
+    // Detect dark bands independently (mixed dark toolbar + light body) and invert in-place.
     let band_h = (h / 4).clamp(16, 128).min(h.max(1));
-    let mut row_dark = vec![false; h as usize];
-    for y0 in (0..h).step_by(band_h as usize) {
+    for y0 in (0..h).step_by(band_h) {
         let y1 = (y0 + band_h).min(h);
-        let mut sum = 0i64;
-        let mut count = 0i64;
-        for y in y0..y1 {
-            let start = (y * w) as usize;
-            sum += luma[start..start + w as usize]
-                .iter()
-                .map(|&v| v as i64)
-                .sum::<i64>();
-            count += w as i64;
-        }
-        let dark = sum < count * 128;
-        for flag in &mut row_dark[y0 as usize..y1 as usize] {
-            *flag = dark;
+        let slice = &mut luma[y0 * w..y1 * w];
+        let sum: u64 = slice.iter().map(|&v| u64::from(v)).sum();
+        if sum < (slice.len() as u64) * 128 {
+            for p in slice {
+                *p = 255 - *p;
+            }
         }
     }
 
-    let get = |x: i32, y: i32| {
-        let cx = x.clamp(0, w - 1);
-        let cy = y.clamp(0, h - 1);
-        let v = luma[(cy * w + cx) as usize];
-        if row_dark[cy as usize] { 255 - v } else { v }
-    };
-
-    // 2× bilinear upscale into an intermediate luma plane.
+    // 2× bilinear upscale into a compact u8 luma plane (4× less RAM than i32).
     let ow = w * 2;
     let oh = h * 2;
-    let mut up = vec![0i32; (ow * oh) as usize];
+    let mut up = vec![0u8; ow * oh];
     for y in 0..h {
-        for x in 0..w {
-            let a = get(x, y);
-            let b = get(x + 1, y);
-            let c = get(x, y + 1);
-            let d = get(x + 1, y + 1);
-            let base = (2 * y * ow + 2 * x) as usize;
-            up[base] = a;
-            up[base + 1] = (a + b) / 2;
-            up[base + ow as usize] = (a + c) / 2;
-            up[base + ow as usize + 1] = (a + b + c + d) / 4;
+        let r0 = &luma[y * w..(y + 1) * w];
+        let y1 = (y + 1).min(h - 1);
+        let r1 = &luma[y1 * w..(y1 + 1) * w];
+        let (dst0, dst1) = up[2 * y * ow..(2 * y + 2) * ow].split_at_mut(ow);
+        for (((pair0, pair1), p0), p1) in dst0
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(dst1.as_chunks_mut::<2>().0.iter_mut())
+            .zip(r0.windows(2))
+            .zip(r1.windows(2))
+        {
+            let a = u16::from(p0[0]);
+            let b = u16::from(p0[1]);
+            let c = u16::from(p1[0]);
+            let d = u16::from(p1[1]);
+            pair0[0] = a as u8;
+            pair0[1] = ((a + b) >> 1) as u8;
+            pair1[0] = ((a + c) >> 1) as u8;
+            pair1[1] = ((a + b + c + d) >> 2) as u8;
         }
+        let a = u16::from(r0[w - 1]);
+        let c = u16::from(r1[w - 1]);
+        let ac = ((a + c) >> 1) as u8;
+        dst0[ow - 2] = a as u8;
+        dst0[ow - 1] = a as u8;
+        dst1[ow - 2] = ac;
+        dst1[ow - 1] = ac;
     }
 
     // Mild unsharp mask + contrast stretch to crisp up thin anti-aliased glyphs.
-    let mut out = Image::new(ow, oh, 0xffffff)?;
+    let mut out = Image::new(ow as i32, oh as i32, 0xffffff)?;
+    #[inline(always)]
+    fn sharpen(c: i32, neighbors: i32) -> u32 {
+        let sharp = c + (((c * 4 - neighbors) * 3) / 20);
+        let v = (((sharp - 128) * 5) / 4 + 128).clamp(0, 255) as u32;
+        0xff000000 | (v * 0x010101)
+    }
     for y in 0..oh {
-        let ym = (y - 1).max(0);
-        let yp = (y + 1).min(oh - 1);
-        for x in 0..ow {
-            let xm = (x - 1).max(0);
-            let xp = (x + 1).min(ow - 1);
-            let c = up[(y * ow + x) as usize];
-            let neighbors = up[(ym * ow + x) as usize]
-                + up[(yp * ow + x) as usize]
-                + up[(y * ow + xm) as usize]
-                + up[(y * ow + xp) as usize];
-            let sharp = c + ((c * 4 - neighbors) * 3) / 20;
-            let v = ((sharp - 128) * 5 / 4 + 128).clamp(0, 255) as u32;
-            out.pixels[(y * ow + x) as usize] = 0xff000000 | (v * 0x010101);
+        let r_prev = &up[y.saturating_sub(1) * ow..(y.saturating_sub(1) + 1) * ow];
+        let r_cur = &up[y * ow..(y + 1) * ow];
+        let r_next = &up[(y + 1).min(oh - 1) * ow..((y + 1).min(oh - 1) + 1) * ow];
+        let dest = &mut out.pixels[y * ow..(y + 1) * ow];
+
+        // Left edge pixel (x = 0).
+        let c0 = i32::from(r_cur[0]);
+        let n0 = i32::from(r_prev[0]) + i32::from(r_next[0]) + c0 + i32::from(r_cur[1.min(ow - 1)]);
+        dest[0] = sharpen(c0, n0);
+
+        // Interior pixels (1..ow-1) using zipped slices to eliminate bounds checks.
+        if ow > 2 {
+            for (((dst, &up_p), &dn_p), win) in dest[1..ow - 1]
+                .iter_mut()
+                .zip(&r_prev[1..ow - 1])
+                .zip(&r_next[1..ow - 1])
+                .zip(r_cur.windows(3))
+            {
+                let c = i32::from(win[1]);
+                let neighbors =
+                    i32::from(up_p) + i32::from(dn_p) + i32::from(win[0]) + i32::from(win[2]);
+                *dst = sharpen(c, neighbors);
+            }
+        }
+
+        // Right edge pixel (x = ow - 1).
+        if ow > 1 {
+            let rx = ow - 1;
+            let cr = i32::from(r_cur[rx]);
+            let nr = i32::from(r_prev[rx]) + i32::from(r_next[rx]) + i32::from(r_cur[rx - 1]) + cr;
+            dest[rx] = sharpen(cr, nr);
         }
     }
     Ok(out)
