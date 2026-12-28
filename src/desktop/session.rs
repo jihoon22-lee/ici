@@ -5,7 +5,10 @@ use ici::{
     edit::{Intent, Mark, Shot, Tool},
     image::{Area, Image, Point},
 };
-use std::{cell::OnceCell, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    rc::Rc,
+};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Hidden,
@@ -99,6 +102,7 @@ pub struct Session {
     pub inspect: Option<Inspect>,
     pub shade: OnceCell<super::draw::Surface>,
     pub scaled: OnceCell<Image>,
+    pub drag_buf: RefCell<Option<Image>>,
     pub ink: Ink,
     pub references: Option<(Image, Image)>,
     pub tool: Tool,
@@ -129,6 +133,7 @@ impl Default for Session {
             inspect: None,
             shade: OnceCell::new(),
             scaled: OnceCell::new(),
+            drag_buf: RefCell::new(None),
             ink: Ink::default(),
             references: None,
             tool: Tool::Arrow,
@@ -145,6 +150,19 @@ impl Default for Session {
     }
 }
 impl Session {
+    pub fn compute_scale(screen: Area, dpi: u32) -> f64 {
+        (dpi as f64 / 96.)
+            .min(screen.w as f64 / 700.)
+            .min(screen.h as f64 / 480.)
+            .max(0.5)
+    }
+    pub fn save_prefix(&self) -> &'static str {
+        match self.page {
+            Page::Pair => "ici-pair",
+            Page::Inspect => "ici-diff",
+            _ => "ici",
+        }
+    }
     pub fn px(&self, n: i32) -> i32 {
         (n as f64 * self.scale).round() as i32
     }
@@ -154,6 +172,7 @@ impl Session {
     pub fn begin(&mut self, img: Image, screen: Area, dpi: u32) {
         self.references = None;
         self.scaled.take();
+        self.drag_buf.borrow_mut().take();
         self.shade.take();
         self.quick = Quick::Edit;
         self.lens = false;
@@ -163,10 +182,7 @@ impl Session {
         self.cursor = Point::new(screen.w / 2, screen.h / 2);
         self.input = Some(img);
         self.down = None;
-        self.scale = (dpi as f64 / 96.)
-            .min(screen.w as f64 / 700.)
-            .min(screen.h as f64 / 480.)
-            .max(0.5);
+        self.scale = Self::compute_scale(screen, dpi);
         self.screen = screen;
         self.page = Page::Select;
         self.hint.clear();
@@ -272,6 +288,7 @@ impl Session {
     }
     pub fn show(&mut self, page: Page) -> Result<(), String> {
         self.scaled.take();
+        self.drag_buf.borrow_mut().take();
         if page != Page::Pair {
             self.references = None;
         }

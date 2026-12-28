@@ -9,6 +9,7 @@ pub struct Pin {
     pub image: Image,
     zoom: f64,
     alpha: u8,
+    cache: RefCell<Option<draw::Surface>>,
 }
 
 impl Drop for Pin {
@@ -38,6 +39,14 @@ fn anchor(old: Area, mouse: Point, new: Area, screen: Area) -> Area {
     )
 }
 
+fn clamp_to_area(rect: Area, screen: Area) -> Area {
+    let w = rect.w.min(screen.w).max(1);
+    let h = rect.h.min(screen.h).max(1);
+    let x = rect.x.clamp(screen.x, screen.x + (screen.w - w).max(0));
+    let y = rect.y.clamp(screen.y, screen.y + (screen.h - h).max(0));
+    Area::new(x, y, w, h)
+}
+
 impl Pin {
     fn place(&self, rect: Area) -> Result<(), String> {
         unsafe {
@@ -60,17 +69,54 @@ impl Pin {
     }
 
     pub fn paint(&self, dc: HDC, w: i32, h: i32) {
-        let Some(buf) = draw::Surface::new(w, h) else {
-            return;
+        let mut slot = self.cache.borrow_mut();
+        if slot.as_ref().is_none_or(|old| old.w != w || old.h != h) {
+            let Some(buf) = draw::Surface::new(w, h) else {
+                return;
+            };
+            let r = Area::new(0, 0, w, h);
+            buf.rect(r, draw::BG, 0);
+            buf.blit(
+                &self.image,
+                r.fit(self.image.w, self.image.h, self.zoom.max(1.)),
+            );
+            buf.frame(Area::new(1, 1, w - 2, h - 2), draw::MINT, 1);
+            *slot = Some(buf);
+        }
+        if let Some(buf) = slot.as_ref() {
+            buf.present(dc);
+        }
+    }
+
+    pub fn clamp_to_display(&mut self) -> Result<(), String> {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+            return Ok(());
+        }
+        let h = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as _,
+            ..Default::default()
         };
-        let r = Area::new(0, 0, w, h);
-        buf.rect(r, draw::BG, 0);
-        buf.blit(
-            &self.image,
-            r.fit(self.image.w, self.image.h, self.zoom.max(1.)),
+        if unsafe { GetMonitorInfoW(h, &mut info) } == 0 {
+            return Ok(());
+        }
+        let r = info.rcMonitor;
+        let screen = Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        let current = Area::new(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
         );
-        buf.frame(Area::new(1, 1, w - 2, h - 2), draw::MINT, 1);
-        buf.present(dc);
+        let next = clamp_to_area(current, screen);
+        if next != current {
+            if next.w != current.w || next.h != current.h {
+                *self.cache.borrow_mut() = None;
+            }
+            self.place(next)?;
+        }
+        Ok(())
     }
 
     fn adjust(&mut self, delta: i32, control: bool) -> Result<(), String> {
@@ -88,6 +134,7 @@ impl Pin {
         if delta == 0 {
             self.zoom = 1.;
             self.alpha = 255;
+            *self.cache.borrow_mut() = None;
         } else if control {
             self.alpha = (i32::from(self.alpha) + delta.signum() * 24).clamp(63, 255) as u8;
             return self.place(old);
@@ -99,6 +146,7 @@ impl Pin {
                 .min(1.)
                 .min(max);
             self.zoom = (self.zoom.min(max) * 1.15f64.powi(delta.signum())).clamp(min, max);
+            *self.cache.borrow_mut() = None;
         }
         let p = cursor();
         self.place(anchor(
@@ -155,6 +203,7 @@ impl App {
             image: output.into_owned(),
             zoom,
             alpha: 255,
+            cache: RefCell::new(None),
         };
         pin.place(dst)?;
         self.pins.push(pin);
@@ -228,6 +277,19 @@ mod tests {
         assert_eq!(
             size(&Image::new(3000, 100, 0).unwrap(), display, 5.),
             Area::new(0, 0, 1280, 43)
+        );
+    }
+
+    #[test]
+    fn display_change_clamps_offscreen_and_oversized_pins() {
+        let display = Area::new(0, 0, 1920, 1080);
+        assert_eq!(
+            clamp_to_area(Area::new(2500, 1400, 300, 200), display),
+            Area::new(1620, 880, 300, 200)
+        );
+        assert_eq!(
+            clamp_to_area(Area::new(-500, -100, 2400, 1400), display),
+            display
         );
     }
 }

@@ -2,19 +2,25 @@ use super::{draw, wide};
 use ici::image::Image;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::copy_nonoverlapping};
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HGLOBAL, HWND},
+    Foundation::{GlobalFree, HGLOBAL, HWND, SYSTEMTIME},
     System::{
         DataExchange::*,
         Memory::*,
         Ole::{CF_DIB, CF_UNICODETEXT},
+        SystemInformation::GetLocalTime,
     },
     UI::Controls::Dialogs::*,
 };
 
-pub fn choose(owner: HWND, save: bool) -> Result<Option<PathBuf>, String> {
+pub fn choose(owner: HWND, save: bool, prefix: &str) -> Result<Option<PathBuf>, String> {
     let mut path = vec![0u16; 32768];
     if save {
-        let name = wide("ici.png");
+        let mut st = SYSTEMTIME::default();
+        unsafe { GetLocalTime(&mut st) };
+        let default = ici::save::format_filename(
+            prefix, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        );
+        let name = wide(&default);
         path[..name.len()].copy_from_slice(&name)
     }
     let filter = wide("PNG 이미지\0*.png\0");

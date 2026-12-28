@@ -39,6 +39,17 @@ fn render_timings() {
     }
     let screen = Area::new(0, 0, 1920, 1080);
     s.begin(pic.clone(), screen, 96);
+    s.lens = true;
+    timed(
+        "lens",
+        40,
+        |i| {
+            s.cursor = Point::new(400 + i * 16, 300 + i * 8);
+            s.paint(&buf)
+        },
+        &mut csv,
+    );
+    s.lens = false;
     s.down = Some(Point::new(0, 0));
     s.cursor = Point::new(1920, 1080);
     s.finish_drag().unwrap();

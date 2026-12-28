@@ -201,11 +201,11 @@ fn repeat_edits(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     use super::session::{Page, Session};
     use windows_sys::Win32::{
         Graphics::Gdi::GdiFlush,
-        System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources},
+        System::Threading::{GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources},
     };
-    let count = || unsafe {
+    let count = |kind| unsafe {
         GdiFlush();
-        GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS)
+        GetGuiResources(GetCurrentProcess(), kind)
     };
     let cycle = || -> Result<(), String> {
         let mut s = Session::default();
@@ -237,17 +237,24 @@ fn repeat_edits(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
     cycle()?;
-    let before = count();
+    let gdi_before = count(GR_GDIOBJECTS);
+    let user_before = count(GR_USEROBJECTS);
     for _ in 0..100 {
         cycle()?;
     }
-    let after = count();
+    let gdi_after = count(GR_GDIOBJECTS);
+    let user_after = count(GR_USEROBJECTS);
     fs::write(
         path.join("resources.txt"),
-        format!("cycles=100\ngdi_before={before}\ngdi_after={after}\n"),
+        format!(
+            "cycles=100\ngdi_before={gdi_before}\ngdi_after={gdi_after}\nuser_before={user_before}\nuser_after={user_after}\n"
+        ),
     )?;
-    if after > before + 4 {
+    if gdi_after > gdi_before + 4 {
         return Err("GDI handles retained after 100 edit cycles".into());
+    }
+    if user_after > user_before + 4 {
+        return Err("USER handles retained after 100 edit cycles".into());
     }
     Ok(())
 }

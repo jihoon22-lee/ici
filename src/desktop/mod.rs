@@ -97,6 +97,7 @@ struct App {
     entry: HWND,
     entry_font: HFONT,
     tray: tray::Tray,
+    config: ici::config::Config,
     s: Session,
     previous: HWND,
     paint_buffer: RefCell<Option<draw::Surface>>,
@@ -104,6 +105,7 @@ struct App {
     frame: Option<task::Task<(Image, Monitor)>>,
     text: Option<task::Task<ici::ocr::Reading>>,
     delay: Option<Instant>,
+    timer_active: bool,
     practice: bool,
     back: Page,
     swatch: Option<u32>,
@@ -111,6 +113,19 @@ struct App {
 }
 
 impl App {
+    fn apply_preferences(&mut self) {
+        if let Some(color) = self.config.ink_color {
+            self.s.ink.color = color;
+        }
+        if let Some(weight) = self.config.ink_weight {
+            self.s.ink.weight = weight;
+        }
+    }
+    fn save_config(&self) {
+        if !cfg!(test) {
+            let _ = self.config.save_default();
+        }
+    }
     fn help(&self) {
         tell(&format!(
             "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nTab    이번에만 복사 · 글자 · 고정으로 시작\nL 확대경    방향키 미세 이동    Space 시작과 확정\n\nEnter 이미지 복사    S PNG 저장    P 고정\nT 글자 읽기    Ctrl+1 / 2 / 3 원문 · 한 줄 · 표\n휠 확대    가운데 드래그 이동    0 전체 보기\nA 화살표    B 강조    R 가림    N 번호    X 자르기\nV 색    W 굵기    Z 되돌리기    Y 다시 실행\nM 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Q 같은 크기    D 대조    Space 차이 강조\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
@@ -164,9 +179,12 @@ impl App {
                     tray::HELP => self.help(),
                     tray::CLEAR_PINS => self.pins.clear(),
                     i if i >= tray::KEY => {
-                        if !self.tray.set_key((i - tray::KEY) as usize) {
+                        let idx = (i - tray::KEY) as usize;
+                        if !self.tray.set_key(idx) {
                             return Err("이미 사용 중인 단축키입니다.".into());
                         }
+                        self.config.shortcut = Some(idx);
+                        self.save_config();
                         self.tray.update(
                             false,
                             self.s.pending(),
@@ -183,6 +201,11 @@ impl App {
                 self.stop_capture();
                 if self.s.page != Page::Hidden {
                     self.finish()
+                }
+                if msg == WM_DISPLAYCHANGE {
+                    for pin in &mut self.pins {
+                        let _ = pin.clamp_to_display();
+                    }
                 }
             }
             WM_CLOSE => self.escape()?,
@@ -594,7 +617,12 @@ fn create_app() -> Result<App, String> {
         if hwnd.is_null() || entry.is_null() {
             return Err("창 생성 오류".into());
         }
-        let mut tray = tray::Tray::new(hwnd);
+        let config = if cfg!(test) {
+            ici::config::Config::default()
+        } else {
+            ici::config::Config::load_default()
+        };
+        let mut tray = tray::Tray::new(hwnd, config.shortcut);
         if !tray.update(
             true,
             false,
@@ -605,23 +633,27 @@ fn create_app() -> Result<App, String> {
         ) {
             return Err("트레이 아이콘 등록 실패".into());
         }
-        Ok(App {
+        let mut app = App {
             hwnd,
             pins: vec![],
             entry,
             entry_font: null_mut(),
             tray,
+            config,
             s: Session::default(),
             previous: null_mut(),
             paint_buffer: RefCell::new(None),
             frame: None,
             text: None,
             delay: None,
+            timer_active: false,
             practice: false,
             back: Page::Edit,
             swatch: None,
             pressed: None,
-        })
+        };
+        app.apply_preferences();
+        Ok(app)
     }
 }
 

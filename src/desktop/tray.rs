@@ -41,7 +41,7 @@ pub struct Tray {
     pub restart: u32,
 }
 impl Tray {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, preferred_key: Option<usize>) -> Self {
         if cfg!(test) {
             return Self {
                 data: NOTIFYICONDATAW::default(),
@@ -87,9 +87,14 @@ impl Tray {
                 key: None,
                 restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             };
-            for i in 0..KEYS.len() {
-                if tray.set_key(i) {
-                    break;
+            if let Some(pref) = preferred_key.filter(|&i| i < KEYS.len()) {
+                let _ = tray.set_key(pref);
+            }
+            if tray.key.is_none() {
+                for i in 0..KEYS.len() {
+                    if tray.set_key(i) {
+                        break;
+                    }
                 }
             }
             tray
