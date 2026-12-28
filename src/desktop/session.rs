@@ -623,7 +623,7 @@ impl Session {
                 intents.push(("대조", "D", Some(Icon::Inspect), Inspect));
                 groups.push(intents);
                 groups.push(vec![
-                    ("카드 복사", "↵", Some(Icon::Copy), Copy),
+                    ("복사", "↵", Some(Icon::Copy), Copy),
                     ("문장 복사", "", Some(Icon::Text), Text),
                     ("A ↔ B", "", Some(Icon::Swap), Swap),
                     ("배치", "L", Some(Icon::StackLayout), PairLayout),
