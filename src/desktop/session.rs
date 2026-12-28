@@ -460,7 +460,7 @@ impl Session {
                 let mut modes: Vec<Spec> = vec![("분할 보기", "", Some(Icon::Split), Split)];
                 if self.inspect.as_ref().is_some_and(|i| i.exact) {
                     modes.extend([
-                        ("차이 강조", "Space", Some(Icon::Diff), Highlight),
+                        ("차이 강조", "Spc", Some(Icon::Diff), Highlight),
                         ("허용차", "", Some(Icon::Tolerance), Tolerance),
                     ]);
                 }
@@ -499,7 +499,7 @@ impl Session {
         let bottom = h - self.px(44) - groups.len() as i32 * row_pitch;
         for (j, buttons) in groups.iter().enumerate() {
             let count = buttons.len() as i32;
-            let width = ((w - self.px(52)) / count - gap).min(self.px(140));
+            let width = ((w - self.px(52)) / count - gap).min(self.px(152));
             let row_w = count * width + (count - 1) * gap;
             let row_x = (w - row_w) / 2;
             let row_y = bottom + row_pitch * j as i32 + dock_pad_y;
@@ -548,7 +548,7 @@ impl Session {
             "Esc",
             Some(if is_close { Icon::Close } else { Icon::Back }),
             Close,
-            92,
+            106,
         );
         push_top("", "F1", Some(Icon::Help), Help, 54);
         if self.page == Page::Edit {
