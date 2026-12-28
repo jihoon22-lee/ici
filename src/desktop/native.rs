@@ -74,13 +74,16 @@ pub fn visible_windows(monitor: Area, skip_hwnd: isize) -> Vec<Area> {
     if cfg!(test) {
         return vec![];
     }
-    use windows_sys::Win32::{
-        Foundation::{BOOL, HWND, LPARAM, RECT},
-        Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        UI::WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
-            WS_EX_TOOLWINDOW,
+    use windows_sys::{
+        Win32::{
+            Foundation::{HWND, LPARAM, RECT},
+            Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, IsIconic,
+                IsWindowVisible, WS_EX_TOOLWINDOW,
+            },
         },
+        core::BOOL,
     };
     struct State {
         monitor: Area,
