@@ -1,5 +1,35 @@
 # 변경 기록
 
+## 0.3.0 · 2026-12-30
+
+### 기능 확장 및 워크플로 강화
+
+- **비파괴 주석 완전 편집(`E`)**: 선택한 주석의 끝점·모서리·지시선 핸들 크기 조절, 선택 상태에서 `V`/`W`로 색·굵기 즉시 변경, `Ctrl+D` 복제, 말풍선 더블클릭·`Enter` 원위치 재편집, `HistoryOp::Modify` 완전 Undo/Redo를 추가했습니다. 가림(`R`) 선택 시 가림 배지를 표시하며, `Trim(X)` 이전 표시 클릭 시 안내 토스트를 표시합니다.
+- **표현력 강화**: 주변 1px 외곽 중앙값 단색으로 채우는 **배경색 맞춤 가림**(`R` 재입력·`Alt+드래그`, 내부 픽셀 0비트 유지), 바깥을 어둡게 눌러 주는 **스포트라이트 강조**(`B` 재입력·`Alt+드래그`), 대상에서 드래그해 연결하는 **지시선 말풍선**(`K`, `Enter` 즉시 배치, 최대 96자), 대각선 **L자 직교 치수선**·`Alt+클릭` 자동 측정 축 전환(`G`), 메모 최대 500자를 추가했습니다.
+- **OCR 워크플로 및 정확도·보안 고도화**: 편집하지 않은 상태에서 언어·2× 전환 시 모달 확인을 생략하고, 원본 2~8배 확대·이동, 단어 클릭(`EM_SETSEL`)·`Ctrl+클릭` 즉시 복사, 드래그 영역 단어 복사·`Shift+드래그` 부분 재인식, 설치된 모든 Windows OCR 언어(`zh-Hans`/`zh-Hant` 구분 + `자동`) 지원, `EM_SETTABSTOPS` TSV 정렬을 추가했습니다. 단일 행 메뉴바 오인식 방지(`rows >= 2`), 수직 겹침 클러스터링 + 1D DP 열 매핑, TSV 제어·제로폭 문자 제거 및 따옴표 수식(`"=..."`) 중화, Markdown `\` 우선 이스케이프, 행 히스테리시스 반전(`enhance`)을 적용했습니다.
+- **Pair & Inspect 확장**: `Pair`에서 A/B 클릭 또는 `A`/`B` 키로 개별 화면을 바로 재편집하고, `Intent::Compare` 전용 헤더(`비교 대상`·`비교 기준`)와 3상태 배치(`auto`/`horizontal`/`vertical`)를 지원합니다. `Inspect`에 8×8 타일 BFS 기반 변경 클러스터 감지·`Tab`/`Shift+Tab` 자동 줌 이동, `Shift+C` 정량 수치 요약 복사, `P` 대조 결과 고정, **±32px** 자동 정렬 확장, 크기 불일치 시 명시적 opt-in **공통 영역(좌상단) 대조**(`C`)를 추가했습니다.
+- **멀티 모니터 · 입력 경로 · Pin · 설정 확장**: 선택 화면에서 현재 프레임을 즉시 폐기하고 다른 모니터로 전환하는 `M` 키, 이전 모니터를 직접 겨냥하는 `Repeat`, 탐색기 드래그 앤 드롭(`WM_DROPFILES`), CLI 파일 열기(`ici.exe a.png [b.png]`) 및 실행 중 인스턴스 `WM_COPYDATA` 전달(비동기 디코딩)을 추가했습니다. 고정 창(`Pin`)에 썸네일 접힘 바, 트레이 전체 숨기기/보이기, 원위치 재편집 갱신, 참고 화면(B)으로 대조(`F`), 방향키 이동·`1` 100% 복원·`±` 확대를 추가했습니다. `ici.ini`에 사용자 단축키(`hotkey`, `hotkey_repeat`, `hotkey_ocr`), 5종 트레이 프리셋, `window_snap`, `default_quick`, `delay_sec`(비간섭 카운트다운 배지 포함), `color_format`(`hex_upper`/`hex_lower`/`rgb`, `Shift+C` 즉석 `rgb()`)을 추가했습니다.
+
+### 디자인 · HiDPI · 접근성 개선
+
+- `src/theme.rs` 의미론적 디자인 토큰을 도입하고, WCAG AA 대비를 충족하는 잉크 팔레트(`#E03B12` 주황 등, 기존 `#FF4D20` 자동 호환)와 배경 명도별 외곽선/글자 대비(`outline_for`, `text_on`), 색각 이상 친화(CVD-safe) 금색·마젠타 휘도 보존 차이 히트맵을 적용했습니다.
+- Edit 툴바에서 색(`V`)·선(`W`)을 하단 1행으로 통합하고 자르기(`X`)를 2행으로 이동해 상단 바를 4버튼으로 간소화했으며, 콘텐츠 기반 가변 버튼 너비로 150~250% DPI와 세로 모니터에서 한글 라벨 잘림을 해소했습니다. 넓은 화면의 세로 OCR은 좌·우 분할 레이아웃을 자동 적용합니다.
+- 선택 화면에 상단 클릭 가능 `[1 편집] [2 복사] [3 글자] [4 고정]` 칩, 드래그 전 전체 십자선, 창 스냅/드래그 시각 차별화, 11×11 픽셀 그리드 확대경, 동적 너비 상태 바, `F1` 인라인 도움말을 적용했습니다.
+- 편집 화면에 `Trim(X)` 4밴드 암전 크롭 마스크, `Inspect` A/B·Onion·Diff 범례 HUD, 하단 도크 상단 토스트(`✓`/`!` 벡터 아이콘), `WM_CTLCOLORSTATIC` 통합 및 다크 스크롤바(`DarkMode_Explorer`), `ANTIALIASED_QUALITY` 말풍선 스탬프, 단독 메모 카드 `[A]` 헤더 생략, 고정 창 Win11 둥근 모서리(`DWMWA_WINDOW_CORNER_PREFERENCE`), 32비트 알파 트레이 아이콘(`CreateIconIndirect`), `brand_icon` 기반 MSIX 타일(`--export-icons`), `Tab`/`Shift+Tab` 버튼 포커스 링과 상황별 커서를 적용했습니다.
+
+### 성능 개선
+
+- PNG 행 스트리밍 디코딩(`next_row()`, 36MP 피크 RAM 절반 감소)과 고속 인코딩(`Compression::Fastest` + `Filter::Up` + 256 KiB 버퍼), 128 KiB `BufWriter` 저장을 적용했습니다.
+- SDF 렌더러의 정수 시프트 `div255`, `fill_circle` O(R) 스팬 분할, `soft_shadow`/`stroke_rounded_rect` 1D 수직 LUT, `compare::highlight_offset` 동일 픽셀 빠른 경로, `wipe_oriented` 무할당 시프트, `align` Branch-and-Bound 조기 컷오프를 적용했습니다.
+- `Shot`/`Inspect`/`Pin`/`Session` 이미지 공유를 `Arc<Image>` 무복사 경로로 전환하고, 체크포인트 RAM 상한(≤64 MiB)·`Pair`/`Inspect` 진입 시 체크포인트 해제, `Inspect` 별도 좌/우/차이 미리보기 캐시, `ensure_resampled` 버퍼 재사용, `WM_APP_TASK` 이벤트 푸시 기상, WinRT OCR `op.when()` + `Condvar`(12ms 폴링 제거), `visible_windows` WGC 병렬 실행 및 `GetWindowRect` 사전 필터, 선택 암전 단일 패스, Edit 색상 호버 부분 무효화(`invalidate_rect`), 숨김 시 1×1 창 축소를 적용했습니다.
+
+### 안정성 · 보안 · 프라이버시 및 아키텍처
+
+- 클립보드 프라이버시 3종 플래그(`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadClipboardDataToCloud`)를 모두 적용하고, 자식 `EDIT`의 `WM_COPY`/`WM_CUT`도 서브클래싱해 동일 보호 경로로 라우팅했습니다.
+- `WM_WTSSESSION_CHANGE`(`Win+L`/원격 연결 해제) 및 `WM_POWERBROADCAST` 시 캡처 프레임을 즉시 폐기하고, 모달 중 브로드캐스트(`TaskbarCreated` 재시도·`WM_DISPLAYCHANGE`·`WM_POWERBROADCAST`)와 `WM_DPICHANGED` 처리를 보강했습니다.
+- `ChannelMask` 시프트 오버플로, `biPlanes != 1`, PNG 160 MiB 디코더 상한, `Area::clip`/`map` 극단 좌표, `align` 4K 위상 앨리어싱·경계 드리프트(고정 내부 ROI), `Surface` 재진입 가드, WGC 픽셀 형식/피치 검증 및 `MappedGuard` RAII, 파일 읽기 TOCTOU 방지 64 MiB 제한 + WIC 4종 코덱 허용 목록, `packaging/ici.manifest`(`PerMonitorV2`, `longPathAware`), `App::Drop`/`MutexGuard` RAII, `save.rs` 유일 비테스트 `.unwrap()` 제거를 완료했습니다.
+- `task`(전용 풀 분리), `zoom`, `inspect`, `keymap`, `pin_math`, `edit/{mark,measure,shot}`를 크로스플랫폼 라이브러리로 승격하고, 루트 MIT `LICENSE`, `clippy::unwrap_used` 경고, `ubuntu-latest` CI 게이트, `ui_tests.rs` 6개 시나리오 분리, `smoke.rs` 확장 및 `build.ps1` 런타임 전용 라이선스 수집을 적용했습니다.
+
 ## 0.2.0 · 2026-12-29
 
 ### 선택 · 고정(Pin) · 입력 경로 확장
