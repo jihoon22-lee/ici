@@ -159,9 +159,30 @@ pub fn blend_into(a: &Image, b: &Image, alpha_b: u8, out: &mut Image) {
     blend_slice(&mut out.pixels, &a.pixels, &b.pixels, alpha_b);
 }
 
+#[inline(always)]
+fn blend_const(dst: &mut [u32], sa: &[u32], pb: u32, alpha_b: u8) {
+    let ab = u32::from(alpha_b);
+    let aa = 255 - ab;
+    let br = ((pb >> 16) & 0xff) * ab + 128;
+    let bg = ((pb >> 8) & 0xff) * ab + 128;
+    let bb = (pb & 0xff) * ab + 128;
+    for (d, &pa) in dst.iter_mut().zip(sa) {
+        let tr = ((pa >> 16) & 0xff) * aa + br;
+        let tg = ((pa >> 8) & 0xff) * aa + bg;
+        let tb = (pa & 0xff) * aa + bb;
+        let r = (tr + (tr >> 8)) >> 8;
+        let g = (tg + (tg >> 8)) >> 8;
+        let bl = (tb + (tb >> 8)) >> 8;
+        *d = 0xff000000 | (r << 16) | (g << 8) | bl;
+    }
+}
+
 /// Onion-skin blend between A (`alpha_b == 0`) and offset-aligned B (`alpha_b == 255`).
+/// Non-overlapping strips blend A against `0x161a24` to match live viewport `blend_into`
+/// against `shifted(b, offset, 0x161a24)` pixel-for-pixel.
 pub fn blend(a: &Image, b: &Image, alpha_b: u8, offset: (i32, i32)) -> Result<Image, String> {
     same_size(a, b)?;
+    const BG: u32 = 0xff161a24;
     let (dx, dy) = offset;
     let mut out = Image::new(a.w, a.h, 0x161a24)?;
     if offset == (0, 0) {
@@ -169,22 +190,22 @@ pub fn blend(a: &Image, b: &Image, alpha_b: u8, offset: (i32, i32)) -> Result<Im
         return Ok(out);
     }
     let w = a.w as usize;
-    let x0 = dx.max(0) as usize;
-    let x1 = (a.w + dx).min(a.w).max(0) as usize;
+    let x0 = dx.max(0).min(a.w) as usize;
+    let x1 = (a.w + dx).clamp(0, a.w) as usize;
     let bx0 = (x0 as i32 - dx) as usize;
     for y in 0..a.h {
         let by = y - dy;
         let row_a = &a.pixels[y as usize * w..(y as usize + 1) * w];
         let dest = &mut out.pixels[y as usize * w..(y as usize + 1) * w];
         if !(0..b.h).contains(&by) || x1 <= x0 {
-            dest.copy_from_slice(row_a);
+            blend_const(dest, row_a, BG, alpha_b);
             continue;
         }
         if x0 > 0 {
-            dest[..x0].copy_from_slice(&row_a[..x0]);
+            blend_const(&mut dest[..x0], &row_a[..x0], BG, alpha_b);
         }
         if x1 < w {
-            dest[x1..].copy_from_slice(&row_a[x1..]);
+            blend_const(&mut dest[x1..], &row_a[x1..], BG, alpha_b);
         }
         let span = x1 - x0;
         let row_b = &b.pixels[by as usize * w + bx0..by as usize * w + bx0 + span];
@@ -283,6 +304,14 @@ mod tests {
         let mid = blend(&a, &Image::new(10, 10, 0xffffff).unwrap(), 128, (0, 0)).unwrap();
         assert_ne!(mid.pixels[0], 0xff202020);
         assert_ne!(mid.pixels[0], 0xffffffff);
+
+        // Offset onion-skin export must match live blend_into(a, shifted(b)) pixel-for-pixel.
+        let off = (3, -2);
+        let export = blend(&a, &b, 140, off).unwrap();
+        let b_shifted = shifted(&b, off, 0x161a24).unwrap();
+        let mut live = Image::new(10, 10, 0).unwrap();
+        blend_into(&a, &b_shifted, 140, &mut live);
+        assert_eq!(export.pixels, live.pixels);
 
         let hw =
             wipe_oriented(&a, &Image::new(10, 10, 0x112233).unwrap(), 5, true, (0, 0)).unwrap();

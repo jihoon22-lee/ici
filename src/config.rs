@@ -2,12 +2,13 @@
 //! Never stores captured images, OCR text, notes, or recent file paths.
 use crate::{marks::PALETTE, save};
 use std::{
-    fs,
-    io::Write,
+    fs::{self, File},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 pub const FILE_NAME: &str = "ici.ini";
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
@@ -21,7 +22,8 @@ pub struct Config {
 impl Config {
     pub fn parse(src: &str) -> Self {
         let mut cfg = Self::default();
-        for raw in src.lines() {
+        let clean = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+        for raw in clean.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
@@ -61,8 +63,15 @@ impl Config {
                     }
                 }
                 "pair_vertical" => match val {
-                    "true" | "1" => cfg.pair_vertical = Some(true),
-                    "false" | "0" => cfg.pair_vertical = Some(false),
+                    "true" | "1" | "vertical" => cfg.pair_vertical = Some(true),
+                    "false" | "0" | "horizontal" => cfg.pair_vertical = Some(false),
+                    "auto" => cfg.pair_vertical = None,
+                    _ => {}
+                },
+                "pair_layout" => match val {
+                    "vertical" | "true" | "1" => cfg.pair_vertical = Some(true),
+                    "horizontal" | "false" | "0" => cfg.pair_vertical = Some(false),
+                    "auto" => cfg.pair_vertical = None,
                     _ => {}
                 },
                 _ => {}
@@ -88,7 +97,10 @@ impl Config {
             out.push_str(&format!("ocr_lang = {lang}\n"));
         }
         if let Some(vertical) = self.pair_vertical {
-            out.push_str(&format!("pair_vertical = {vertical}\n"));
+            out.push_str(&format!(
+                "pair_layout = {}\n",
+                if vertical { "vertical" } else { "horizontal" }
+            ));
         }
         out
     }
@@ -96,8 +108,20 @@ impl Config {
     /// Read portable `ici.ini` next to the executable first, then fallback to
     /// `%LOCALAPPDATA%\ici\ici.ini`. Never writes to disk while loading.
     pub fn load_from(exe_dir: Option<&Path>, local_app_data: Option<&Path>) -> Self {
-        for candidate in candidates(exe_dir, local_app_data) {
-            if let Ok(text) = fs::read_to_string(&candidate) {
+        let paths = candidates(exe_dir, local_app_data);
+        // If a portable config exists but its file or parent directory is read-only
+        // while a LocalAppData config also exists, prefer LocalAppData so saved
+        // changes are not shadowed on restart.
+        if paths.len() == 2
+            && paths[0].exists()
+            && paths[1].exists()
+            && is_path_read_only(&paths[0])
+            && let Some(text) = read_bounded(&paths[1])
+        {
+            return Self::parse(&text);
+        }
+        for candidate in paths {
+            if let Some(text) = read_bounded(&candidate) {
                 return Self::parse(&text);
             }
         }
@@ -163,6 +187,25 @@ fn candidates(exe_dir: Option<&Path>, local_app_data: Option<&Path>) -> Vec<Path
     out
 }
 
+fn read_bounded(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_CONFIG_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn is_path_read_only(path: &Path) -> bool {
+    let file_ro = fs::metadata(path)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false);
+    let dir_ro = path
+        .parent()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false);
+    file_ro || dir_ro
+}
+
 fn is_valid_lang_tag(s: &str) -> bool {
     s.is_empty() || (s.len() <= 24 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
@@ -204,6 +247,13 @@ pair_vertical = maybe
 unknown_key = hello
 ";
         assert_eq!(Config::parse(broken), Config::default());
+
+        // UTF-8 BOM on the first line and explicit pair_layout = auto/horizontal/vertical.
+        let with_bom = "\u{FEFF}shortcut = 1\npair_layout = horizontal\n";
+        let parsed = Config::parse(with_bom);
+        assert_eq!(parsed.shortcut, Some(1));
+        assert_eq!(parsed.pair_vertical, Some(false));
+        assert_eq!(Config::parse("pair_layout = auto\n").pair_vertical, None);
     }
 
     #[test]

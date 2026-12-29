@@ -41,6 +41,13 @@ struct Temporary(Option<PathBuf>);
 impl Drop for Temporary {
     fn drop(&mut self) {
         if let Some(p) = &self.0 {
+            for delay in [10, 25, 50] {
+                match fs::remove_file(p) {
+                    Ok(()) => return,
+                    Err(e) if is_transient_lock(&e) => thread::sleep(Duration::from_millis(delay)),
+                    Err(_) => return,
+                }
+            }
             let _ = fs::remove_file(p);
         }
     }
@@ -73,6 +80,7 @@ pub fn write_atomic(
     for _ in 0..64 {
         let index = COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = path.with_file_name(format!(".ici-{}-{index}.tmp", std::process::id()));
+        let src = name.clone();
         let (mut file, mut cleanup) = match File::create_new(&name) {
             Ok(f) => (f, Temporary(Some(name))),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -81,7 +89,6 @@ pub fn write_atomic(
         let result = write(&mut file).and_then(|_| file.sync_all().map_err(|e| e.to_string()));
         drop(file);
         result?;
-        let src = cleanup.0.as_ref().unwrap().clone();
         rename_with_retry(
             || fs::rename(&src, path),
             path.is_dir(),

@@ -1,20 +1,20 @@
 //! Fast multi-scale box-pyramid pixel offset alignment for A/B comparison.
 //! Operates strictly on the two already-cropped selections.
-use crate::image::Image;
+use crate::image::{Image, luma};
 
-fn luma_full(img: &Image) -> Vec<u8> {
-    img.pixels
-        .iter()
-        .map(|&p| {
-            ((77 * ((p >> 16) & 0xff) + 150 * ((p >> 8) & 0xff) + 29 * (p & 0xff)) >> 8) as u8
-        })
-        .collect()
+fn luma_full(img: &Image) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(img.pixels.len()).ok()?;
+    out.extend(img.pixels.iter().map(|&p| luma(p)));
+    Some(out)
 }
 
-fn downsample_2x(src: &[u8], w: i32, h: i32) -> (i32, i32, Vec<u8>) {
+fn downsample_2x(src: &[u8], w: i32, h: i32) -> Option<(i32, i32, Vec<u8>)> {
     let dw = (w / 2).max(1);
     let dh = (h / 2).max(1);
-    let mut out = Vec::with_capacity((dw * dh) as usize);
+    let mut out = Vec::new();
+    out.try_reserve_exact((dw as usize).checked_mul(dh as usize)?)
+        .ok()?;
     let wu = w as usize;
     for y in 0..dh as usize {
         let r0 = &src[y * 2 * wu..y * 2 * wu + wu];
@@ -27,9 +27,14 @@ fn downsample_2x(src: &[u8], w: i32, h: i32) -> (i32, i32, Vec<u8>) {
             out.push(((sum + 2) >> 2) as u8);
         }
     }
-    (dw, dh, out)
+    Some((dw, dh, out))
 }
 
+/// Evaluate every candidate `(dx, dy)` in `[-limit..=limit]` over the exact same
+/// fixed interior ROI `[limit..w-limit] x [limit..h-limit]` of `a` and the same
+/// row phase so candidates cannot cheat by shifting modified border strips out
+/// of the overlap window or sampling different row phases when `row_step > 1`.
+#[allow(clippy::too_many_arguments)]
 fn mean_abs_diff(
     a: &[u8],
     b: &[u8],
@@ -37,12 +42,14 @@ fn mean_abs_diff(
     h: i32,
     dx: i32,
     dy: i32,
+    limit: i32,
     row_step: i32,
 ) -> Option<u64> {
-    let x0 = dx.max(0);
-    let x1 = (w + dx).min(w);
-    let y0 = dy.max(0);
-    let y1 = (h + dy).min(h);
+    let (x0, x1, y0, y1) = if w > 2 * limit && h > 2 * limit {
+        (limit, w - limit, limit, h - limit)
+    } else {
+        (dx.max(0), (w + dx).min(w), dy.max(0), (h + dy).min(h))
+    };
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -80,12 +87,12 @@ fn search_window(
 ) -> (i32, i32) {
     let mut best = (0i32, 0i32);
     let mut best_score = u64::MAX;
-    let mut eval = |dx: i32, dy: i32| {
+    let mut eval = |dx: i32, dy: i32| -> bool {
         if dx.abs() > limit || dy.abs() > limit {
-            return;
+            return false;
         }
-        let Some(score) = mean_abs_diff(a, b, w, h, dx, dy, row_step) else {
-            return;
+        let Some(score) = mean_abs_diff(a, b, w, h, dx, dy, limit, row_step) else {
+            return false;
         };
         let dist = dx.abs() + dy.abs();
         let best_dist = best.0.abs() + best.1.abs();
@@ -93,12 +100,17 @@ fn search_window(
             best_score = score;
             best = (dx, dy);
         }
+        best_score == 0
     };
-    // Always evaluate origin so identical frames tie-break to (0, 0).
-    eval(0, 0);
+    // Always evaluate origin so identical frames tie-break to (0, 0) immediately.
+    if eval(0, 0) {
+        return (0, 0);
+    }
     for dy in (center.1 - radius)..=(center.1 + radius) {
         for dx in (center.0 - radius)..=(center.0 + radius) {
-            eval(dx, dy);
+            if (dx, dy) != (0, 0) {
+                let _ = eval(dx, dy);
+            }
         }
     }
     best
@@ -115,15 +127,22 @@ pub fn auto_align(a: &Image, b: &Image, max_shift: i32) -> (i32, i32) {
         return (0, 0);
     }
 
-    let la1 = luma_full(a);
-    let lb1 = luma_full(b);
+    let (Some(la1), Some(lb1)) = (luma_full(a), luma_full(b)) else {
+        return (0, 0);
+    };
     let row_step_full = (a.h / 270).max(1);
 
-    if a.w.max(a.h) >= 480 && limit >= 6 {
-        let (w2, h2, la2) = downsample_2x(&la1, a.w, a.h);
-        let (_, _, lb2) = downsample_2x(&lb1, b.w, b.h);
-        let (w4, h4, la4) = downsample_2x(&la2, w2, h2);
-        let (_, _, lb4) = downsample_2x(&lb2, w2, h2);
+    if a.w.min(a.h) >= 96 && a.w.max(a.h) >= 480 && limit >= 6 {
+        let (Some((w2, h2, la2)), Some((_, _, lb2))) =
+            (downsample_2x(&la1, a.w, a.h), downsample_2x(&lb1, b.w, b.h))
+        else {
+            return (0, 0);
+        };
+        let (Some((w4, h4, la4)), Some((_, _, lb4))) =
+            (downsample_2x(&la2, w2, h2), downsample_2x(&lb2, w2, h2))
+        else {
+            return (0, 0);
+        };
 
         let lim4 = (limit + 3) / 4;
         let step4 = (h4 / 160).max(1);
@@ -154,8 +173,11 @@ pub fn auto_align(a: &Image, b: &Image, max_shift: i32) -> (i32, i32) {
     }
 
     if a.w >= 64 && a.h >= 64 && limit >= 3 {
-        let (w2, h2, la2) = downsample_2x(&la1, a.w, a.h);
-        let (_, _, lb2) = downsample_2x(&lb1, b.w, b.h);
+        let (Some((w2, h2, la2)), Some((_, _, lb2))) =
+            (downsample_2x(&la1, a.w, a.h), downsample_2x(&lb1, b.w, b.h))
+        else {
+            return (0, 0);
+        };
         let lim2 = (limit + 1) / 2;
         let best2 = search_window(&la2, &lb2, w2, h2, (0, 0), lim2, lim2, 1);
         return search_window(
@@ -203,5 +225,21 @@ mod tests {
         let big_a = pattern(640, 480, (0, 0));
         let big_b = pattern(640, 480, (-13, 9));
         assert_eq!(auto_align(&big_a, &big_b, 16), (13, -9));
+    }
+
+    #[test]
+    fn fixed_roi_prevents_border_change_drift_and_thin_banner_works() {
+        // An aligned image whose top 14px toolbar completely changed color must stay at (0, 0).
+        let a = pattern(240, 200, (0, 0));
+        let mut b = a.clone();
+        b.fill(Area::new(0, 0, 240, 14), 0x101010);
+        assert_eq!(auto_align(&a, &b, 16), (0, 0));
+
+        // Thin horizontal banner (600x28) must avoid degenerate 3-level pyramid collapse.
+        let mut thin_a = Image::new(600, 28, 0xf2f4f8).unwrap();
+        thin_a.fill(Area::new(120, 10, 80, 8), 0x334455);
+        let mut thin_b = Image::new(600, 28, 0xf2f4f8).unwrap();
+        thin_b.fill(Area::new(115, 12, 80, 8), 0x334455);
+        assert_eq!(auto_align(&thin_a, &thin_b, 16), (5, -2));
     }
 }
