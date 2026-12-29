@@ -71,6 +71,17 @@ fn invalidate(w: HWND) {
         InvalidateRect(w, null(), 0);
     }
 }
+fn invalidate_rect(w: HWND, a: Area) {
+    let rect = RECT {
+        left: a.x,
+        top: a.y,
+        right: a.right(),
+        bottom: a.bottom(),
+    };
+    unsafe {
+        InvalidateRect(w, &rect, 0);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Monitor {
@@ -119,7 +130,6 @@ enum Source {
 struct CaptureFrame {
     image: Image,
     monitor: Monitor,
-    windows: Vec<Area>,
     auto_crop: Option<Area>,
 }
 enum Modal {
@@ -164,6 +174,7 @@ enum ModalResult {
 }
 
 const TRAY_RESTORE_TIMER: usize = 2;
+pub(super) const WM_APP_TASK: u32 = WM_APP + 11;
 
 struct App {
     hwnd: HWND,
@@ -178,6 +189,7 @@ struct App {
     paint_buffer: RefCell<Option<draw::Surface>>,
 
     frame: Option<task::Task<CaptureFrame>>,
+    pending_windows: Vec<Area>,
     text: Option<task::Task<ici::ocr::Reading>>,
     ocr_boosted: bool,
     delay: Option<Instant>,
@@ -267,7 +279,7 @@ impl App {
             text: keymap::tray_help_text(env!("CARGO_PKG_VERSION"), self.tray.shortcut()),
         });
     }
-    fn present(&self, hwnd: HWND, dc: HDC) {
+    fn present(&self, hwnd: HWND, dc: HDC, dirty: Area) {
         let mut r = RECT::default();
         unsafe {
             GetClientRect(hwnd, &mut r);
@@ -287,7 +299,7 @@ impl App {
         }
         let Some(buf) = slot.as_ref() else { return };
         self.s.paint(buf);
-        buf.present(dc)
+        buf.present_rect(dc, dirty)
     }
     fn handle(&mut self, msg: u32, wp: usize, lp: isize) -> Result<bool, String> {
         let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
@@ -321,7 +333,7 @@ impl App {
                 }
                 return Ok(true);
             }
-            WM_TIMER => {
+            WM_APP_TASK | WM_TIMER => {
                 if !self.poll()? {
                     return Ok(true);
                 }
@@ -538,10 +550,16 @@ impl App {
                     && self.s.zoom.pan.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
                     && prev_win == self.s.hovered_window()
-                    && !(self.s.page == Page::Edit && prev_swatch != self.swatch)
                     && !(self.s.page == Page::Select && (self.s.lens || self.s.match_size))
                     && hint_area(prev) == hint_area(p)
                 {
+                    if self.s.page == Page::Edit
+                        && prev_swatch != self.swatch
+                        && let Some(btn) = self.s.buttons.iter().find(|b| b.action == Action::Color)
+                    {
+                        // Only repaint the tiny top-right Color swatch button instead of full 4K.
+                        invalidate_rect(self.hwnd, btn.area);
+                    }
                     return Ok(true);
                 }
             }
@@ -639,7 +657,6 @@ impl App {
                     CaptureOrigin::File | CaptureOrigin::None => {}
                 }
             }
-            self.paint_buffer.take();
             if self.s.shots.len() == 1
                 && let Some(action) = self.s.quick.action()
             {
@@ -760,7 +777,7 @@ impl App {
                             self.show_toast(e, true);
                         } else {
                             self.s.preview = Some(view.view());
-                            self.s.scaled.take();
+                            self.s.invalidate_scaled();
                         }
                     }
                     return Ok(());
@@ -802,7 +819,7 @@ impl App {
                         && view.reset_offset().is_ok()
                     {
                         self.s.preview = Some(view.view());
-                        self.s.scaled.take();
+                        self.s.invalidate_scaled();
                         self.show_toast("픽셀 정렬을 (0, 0)으로 초기화했습니다.", false);
                     }
                     return Ok(());
@@ -1138,7 +1155,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             APP.with(|slot| match slot.try_borrow() {
                 Ok(state) => {
                     if let Some(app) = state.as_ref() {
-                        app.present(hwnd, dc);
+                        let dirty = Area::new(
+                            paint.rcPaint.left,
+                            paint.rcPaint.top,
+                            (paint.rcPaint.right - paint.rcPaint.left).max(0),
+                            (paint.rcPaint.bottom - paint.rcPaint.top).max(0),
+                        );
+                        app.present(hwnd, dc, dirty);
                     }
                 }
                 Err(_) => missed = true,
@@ -1401,6 +1424,7 @@ fn create_app() -> Result<App, String> {
             previous: null_mut(),
             paint_buffer: RefCell::new(None),
             frame: None,
+            pending_windows: vec![],
             text: None,
             ocr_boosted: false,
             delay: None,

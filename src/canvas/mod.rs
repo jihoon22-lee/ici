@@ -15,7 +15,12 @@ pub struct Canvas<'a> {
     pub h: i32,
 }
 
-#[inline]
+#[inline(always)]
+fn div255(t: u32) -> u32 {
+    (t + 128 + ((t + 128) >> 8)) >> 8
+}
+
+#[inline(always)]
 pub fn blend_px(dst: u32, src: u32, alpha: u8) -> u32 {
     if alpha == 0 {
         return dst;
@@ -31,10 +36,36 @@ pub fn blend_px(dst: u32, src: u32, alpha: u8) -> u32 {
     let dr = (dst >> 16) & 0xff;
     let dg = (dst >> 8) & 0xff;
     let db = dst & 0xff;
-    let r = (sr * a + dr * inv + 127) / 255;
-    let g = (sg * a + dg * inv + 127) / 255;
-    let b = (sb * a + db * inv + 127) / 255;
+    let r = div255(sr * a + dr * inv);
+    let g = div255(sg * a + dg * inv);
+    let b = div255(sb * a + db * inv);
     0xff000000 | (r << 16) | (g << 8) | b
+}
+
+#[inline]
+pub fn blend_span_const(span: &mut [u32], rgb: u32, alpha: u8) {
+    if alpha == 0 || span.is_empty() {
+        return;
+    }
+    if alpha == 255 {
+        span.fill(0xff000000 | (rgb & 0xffffff));
+        return;
+    }
+    let a = u32::from(alpha);
+    let inv = 255 - a;
+    let sr_a = ((rgb >> 16) & 0xff) * a + 128;
+    let sg_a = ((rgb >> 8) & 0xff) * a + 128;
+    let sb_a = (rgb & 0xff) * a + 128;
+    for p in span {
+        let dst = *p;
+        let tr = sr_a + ((dst >> 16) & 0xff) * inv;
+        let tg = sg_a + ((dst >> 8) & 0xff) * inv;
+        let tb = sb_a + (dst & 0xff) * inv;
+        let r = (tr + (tr >> 8)) >> 8;
+        let g = (tg + (tg >> 8)) >> 8;
+        let b = (tb + (tb >> 8)) >> 8;
+        *p = 0xff000000 | (r << 16) | (g << 8) | b;
+    }
 }
 
 #[inline]
@@ -129,9 +160,7 @@ impl<'a> Canvas<'a> {
         } else {
             for y in r.y..r.bottom() {
                 let at = (y * self.w + r.x) as usize;
-                for p in &mut self.pixels[at..at + r.w as usize] {
-                    *p = blend_px(*p, rgb, alpha);
-                }
+                blend_span_const(&mut self.pixels[at..at + r.w as usize], rgb, alpha);
             }
         }
     }
@@ -163,13 +192,7 @@ impl<'a> Canvas<'a> {
         for y in clip.y..clip.bottom() {
             if y >= inner_y0 && y < inner_y1 {
                 let at = (y * self.w + clip.x) as usize;
-                if alpha == 255 {
-                    self.pixels[at..at + clip.w as usize].fill(solid);
-                } else {
-                    for p in &mut self.pixels[at..at + clip.w as usize] {
-                        *p = blend_px(*p, rgb, alpha);
-                    }
-                }
+                blend_span_const(&mut self.pixels[at..at + clip.w as usize], rgb, alpha);
                 continue;
             }
             let py = y as f32 + 0.5;
@@ -185,13 +208,7 @@ impl<'a> Canvas<'a> {
             }
             if inner_x0 < inner_x1 {
                 let span = &mut self.pixels[row + inner_x0 as usize..row + inner_x1 as usize];
-                if alpha == 255 {
-                    span.fill(solid);
-                } else {
-                    for p in span {
-                        *p = blend_px(*p, rgb, alpha);
-                    }
-                }
+                blend_span_const(span, rgb, alpha);
             }
             let right_start = inner_x1.max(left_end);
             for x in right_start..clip.right() {
@@ -203,6 +220,7 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+        let _ = solid;
     }
 
     /// Anti-aliased rounded rectangle outline (centered on the inside edge of `a`).
@@ -239,6 +257,26 @@ impl<'a> Canvas<'a> {
         let mid_y1 = a.bottom() - corner;
         let solid = 0xff000000 | (rgb & 0xffffff);
 
+        // Precompute 1D alpha along straight left/right vertical sides to avoid per-pixel sqrt.
+        let mut left_side = [0u8; 64];
+        let mut right_side = [0u8; 64];
+        let left_len = (side_x0 - clip.x).clamp(0, 64) as usize;
+        let right_len = (clip.right() - side_x1).clamp(0, 64) as usize;
+        let can_lut_sides =
+            (side_x0 - clip.x) <= 64 && (clip.right() - side_x1) <= 64 && side_x0 < side_x1;
+        if can_lut_sides {
+            for (i, slot) in left_side[..left_len].iter_mut().enumerate() {
+                let x = clip.x + i as i32;
+                let d = ((x as f32 + 0.5 - cx).abs() - hx).abs() - half_t;
+                *slot = cov_alpha(d, alpha);
+            }
+            for (i, slot) in right_side[..right_len].iter_mut().enumerate() {
+                let x = side_x1 + i as i32;
+                let d = ((x as f32 + 0.5 - cx).abs() - hx).abs() - half_t;
+                *slot = cov_alpha(d, alpha);
+            }
+        }
+
         for y in clip.y..clip.bottom() {
             let py = y as f32 + 0.5;
             let row = (y * self.w) as usize;
@@ -251,11 +289,26 @@ impl<'a> Canvas<'a> {
                 }
             };
             if y >= mid_y0 && y < mid_y1 && side_x0 < side_x1 {
-                for x in clip.x..side_x0 {
-                    paint_x(row_px, x);
-                }
-                for x in side_x1..clip.right() {
-                    paint_x(row_px, x);
+                if can_lut_sides {
+                    for (i, &a_px) in left_side[..left_len].iter().enumerate() {
+                        if a_px != 0 {
+                            let idx = (clip.x + i as i32) as usize;
+                            row_px[idx] = blend_px(row_px[idx], rgb, a_px);
+                        }
+                    }
+                    for (i, &a_px) in right_side[..right_len].iter().enumerate() {
+                        if a_px != 0 {
+                            let idx = (side_x1 + i as i32) as usize;
+                            row_px[idx] = blend_px(row_px[idx], rgb, a_px);
+                        }
+                    }
+                } else {
+                    for x in clip.x..side_x0 {
+                        paint_x(row_px, x);
+                    }
+                    for x in side_x1..clip.right() {
+                        paint_x(row_px, x);
+                    }
                 }
             } else if y >= inner_y0 && y < inner_y1 && corner_x0 < corner_x1 {
                 for x in clip.x..corner_x0 {
@@ -273,12 +326,12 @@ impl<'a> Canvas<'a> {
                 if span_x0 < span_x1 {
                     let d_row = ((py - cy).abs() - hy).abs() - half_t;
                     let a_row = cov_alpha(d_row, alpha);
-                    if a_row == 255 {
-                        row_px[span_x0 as usize..span_x1 as usize].fill(solid);
-                    } else if a_row != 0 {
-                        for p in &mut row_px[span_x0 as usize..span_x1 as usize] {
-                            *p = blend_px(*p, rgb, a_row);
-                        }
+                    if a_row != 0 {
+                        blend_span_const(
+                            &mut row_px[span_x0 as usize..span_x1 as usize],
+                            rgb,
+                            a_row,
+                        );
                     }
                 }
                 let right_start = span_x1.max(span_x0);
@@ -287,6 +340,7 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+        let _ = solid;
     }
 
     /// Subtle drop shadow drawn only in the perimeter ring outside `a`.
@@ -318,6 +372,31 @@ impl<'a> Canvas<'a> {
         let spread_f = spread as f32;
         let max_a = f32::from(max_alpha);
 
+        // Precompute 1D vertical-band shadow alpha LUTs (zero sqrt along straight left/right sides).
+        let straight_y0 = target.y + ri;
+        let straight_y1 = target.bottom() - ri;
+        let left_w = (occ_x0 - clip.x).max(0) as usize;
+        let right_w = (clip.right() - occ_x1).max(0) as usize;
+        let can_lut = left_w <= 96 && right_w <= 96 && occ_x0 < occ_x1;
+        let mut left_lut = [0u8; 96];
+        let mut right_lut = [0u8; 96];
+        if can_lut {
+            for (i, slot) in left_lut[..left_w].iter_mut().enumerate() {
+                let d = ((clip.x + i as i32) as f32 + 0.5 - cx).abs() - hx;
+                if d < spread_f {
+                    let t = (1.0 - (d.max(0.0) * inv)).clamp(0.0, 1.0);
+                    *slot = (t * t * max_a + 0.5) as u8;
+                }
+            }
+            for (i, slot) in right_lut[..right_w].iter_mut().enumerate() {
+                let d = ((occ_x1 + i as i32) as f32 + 0.5 - cx).abs() - hx;
+                if d < spread_f {
+                    let t = (1.0 - (d.max(0.0) * inv)).clamp(0.0, 1.0);
+                    *slot = (t * t * max_a + 0.5) as u8;
+                }
+            }
+        }
+
         for y in clip.y..clip.bottom() {
             let py = y as f32 + 0.5;
             let row = (y * self.w) as usize;
@@ -334,11 +413,26 @@ impl<'a> Canvas<'a> {
                 }
             };
             if skip_mid {
-                for x in clip.x..occ_x0 {
-                    paint_x(row_px, x);
-                }
-                for x in occ_x1..clip.right() {
-                    paint_x(row_px, x);
+                if can_lut && y >= straight_y0 && y < straight_y1 {
+                    for (i, &alpha) in left_lut[..left_w].iter().enumerate() {
+                        if alpha != 0 {
+                            let idx = (clip.x + i as i32) as usize;
+                            row_px[idx] = blend_px(row_px[idx], 0x05070c, alpha);
+                        }
+                    }
+                    for (i, &alpha) in right_lut[..right_w].iter().enumerate() {
+                        if alpha != 0 {
+                            let idx = (occ_x1 + i as i32) as usize;
+                            row_px[idx] = blend_px(row_px[idx], 0x05070c, alpha);
+                        }
+                    }
+                } else {
+                    for x in clip.x..occ_x0 {
+                        paint_x(row_px, x);
+                    }
+                    for x in occ_x1..clip.right() {
+                        paint_x(row_px, x);
+                    }
                 }
             } else if occ_x0 < occ_x1 {
                 for x in clip.x..occ_x0 {
@@ -350,9 +444,11 @@ impl<'a> Canvas<'a> {
                     let t = (1.0 - (d_row.max(0.0) * inv)).clamp(0.0, 1.0);
                     let alpha = (t * t * max_a + 0.5) as u8;
                     if alpha != 0 {
-                        for p in &mut row_px[occ_x0 as usize..occ_x1 as usize] {
-                            *p = blend_px(*p, 0x05070c, alpha);
-                        }
+                        blend_span_const(
+                            &mut row_px[occ_x0 as usize..occ_x1 as usize],
+                            0x05070c,
+                            alpha,
+                        );
                     }
                 }
                 for x in occ_x1..clip.right() {
@@ -374,16 +470,52 @@ impl<'a> Canvas<'a> {
         let y0 = ((cy - radius - 1.5).floor() as i32).max(0);
         let x1 = ((cx + radius + 1.5).ceil() as i32).min(self.w);
         let y1 = ((cy + radius + 1.5).ceil() as i32).min(self.h);
+        let r_out = radius + 0.6;
+        let r_in = (radius - 0.6).max(0.0);
+        let r_out2 = r_out * r_out;
+        let r_in2 = r_in * r_in;
         for y in y0..y1 {
             let dy = (y as f32 + 0.5) - cy;
+            let dy2 = dy * dy;
+            if dy2 >= r_out2 {
+                continue;
+            }
             let row = (y * self.w) as usize;
-            for x in x0..x1 {
-                let dx = (x as f32 + 0.5) - cx;
-                let d = len2d(dx, dy) - radius;
-                let a_px = cov_alpha(d, alpha);
-                if a_px != 0 {
-                    self.pixels[row + x as usize] =
-                        blend_px(self.pixels[row + x as usize], rgb, a_px);
+            let dx_out = (r_out2 - dy2).sqrt();
+            let rx0 = ((cx - dx_out).floor() as i32).max(x0);
+            let rx1 = ((cx + dx_out).ceil() as i32).min(x1);
+            if dy2 < r_in2 && r_in > 0.5 {
+                let dx_in = (r_in2 - dy2).sqrt();
+                let ix0 = ((cx - dx_in).ceil() as i32).clamp(rx0, rx1);
+                let ix1 = ((cx + dx_in).floor() as i32).clamp(ix0, rx1);
+                for x in rx0..ix0 {
+                    let a_px = cov_alpha(len2d((x as f32 + 0.5) - cx, dy) - radius, alpha);
+                    if a_px != 0 {
+                        self.pixels[row + x as usize] =
+                            blend_px(self.pixels[row + x as usize], rgb, a_px);
+                    }
+                }
+                if ix0 < ix1 {
+                    blend_span_const(
+                        &mut self.pixels[row + ix0 as usize..row + ix1 as usize],
+                        rgb,
+                        alpha,
+                    );
+                }
+                for x in ix1..rx1 {
+                    let a_px = cov_alpha(len2d((x as f32 + 0.5) - cx, dy) - radius, alpha);
+                    if a_px != 0 {
+                        self.pixels[row + x as usize] =
+                            blend_px(self.pixels[row + x as usize], rgb, a_px);
+                    }
+                }
+            } else {
+                for x in rx0..rx1 {
+                    let a_px = cov_alpha(len2d((x as f32 + 0.5) - cx, dy) - radius, alpha);
+                    if a_px != 0 {
+                        self.pixels[row + x as usize] =
+                            blend_px(self.pixels[row + x as usize], rgb, a_px);
+                    }
                 }
             }
         }

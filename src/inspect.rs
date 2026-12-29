@@ -5,7 +5,7 @@ use crate::{
     compare::{self, Difference},
     image::{Area, Image},
 };
-use std::{cell::OnceCell, rc::Rc};
+use std::{cell::RefCell, sync::Arc};
 
 pub const INSPECT_BG: u32 = 0x14171e;
 
@@ -18,10 +18,12 @@ pub enum InspectMode {
 }
 
 pub struct Inspect {
-    left: Rc<Image>,
-    pub right: Rc<Image>,
-    pub right_aligned: Rc<Image>,
-    pub right_preview: OnceCell<Image>,
+    left: Arc<Image>,
+    pub right: Arc<Image>,
+    pub right_aligned: Arc<Image>,
+    pub left_preview: RefCell<Option<Image>>,
+    pub right_preview: RefCell<Option<Image>>,
+    pub diff_preview: RefCell<Option<Image>>,
     pub exact: bool,
     pub mode: InspectMode,
     pub horizontal: bool,
@@ -30,23 +32,26 @@ pub struct Inspect {
     pub flicker_b: bool,
     pub offset: (i32, i32),
     pub tolerance: u8,
-    diff: Option<(Rc<Image>, Difference)>,
+    diff: Option<(Arc<Image>, Difference)>,
 }
 
 impl Inspect {
-    pub fn new(mut left: Rc<Image>, mut right: Rc<Image>) -> Result<Self, String> {
+    pub fn new(mut left: Arc<Image>, mut right: Arc<Image>) -> Result<Self, String> {
         let exact = left.bounds() == right.bounds();
         if !exact {
             let rect =
                 Area::new(0, 0, 1680, 1080).fit(left.w.max(right.w), left.h.max(right.h), 1.);
-            left = Rc::new(left.fit_on_bg(rect.w, rect.h, INSPECT_BG)?);
-            right = Rc::new(right.fit_on_bg(rect.w, rect.h, INSPECT_BG)?);
+            left = Arc::new(left.fit_on_bg(rect.w, rect.h, INSPECT_BG)?);
+            right = Arc::new(right.fit_on_bg(rect.w, rect.h, INSPECT_BG)?);
         }
         Ok(Self {
             split: left.w / 2,
             right_aligned: right.clone(),
             left,
             right,
+            left_preview: RefCell::new(None),
+            right_preview: RefCell::new(None),
+            diff_preview: RefCell::new(None),
             exact,
             mode: InspectMode::Split,
             horizontal: false,
@@ -55,8 +60,13 @@ impl Inspect {
             offset: (0, 0),
             diff: None,
             tolerance: 0,
-            right_preview: OnceCell::new(),
         })
+    }
+
+    pub fn invalidate_previews(&self) {
+        self.left_preview.borrow_mut().take();
+        self.right_preview.borrow_mut().take();
+        self.diff_preview.borrow_mut().take();
     }
 
     pub fn is_diff(&self) -> bool {
@@ -83,7 +93,7 @@ impl Inspect {
         }
     }
 
-    pub fn view(&self) -> Rc<Image> {
+    pub fn view(&self) -> Arc<Image> {
         match self.mode {
             InspectMode::Diff => self
                 .diff
@@ -118,7 +128,8 @@ impl Inspect {
                     };
                     let (img, delta) =
                         compare::highlight_offset(&self.left, &self.right, tolerance, self.offset)?;
-                    self.diff = Some((Rc::new(img), delta));
+                    self.diff = Some((Arc::new(img), delta));
+                    self.diff_preview.borrow_mut().take();
                     self.tolerance = tolerance;
                 }
             }
@@ -155,8 +166,9 @@ impl Inspect {
             return Ok(());
         }
         self.offset = clamped;
-        self.right_aligned = Rc::new(compare::shifted(&self.right, clamped, INSPECT_BG)?);
-        self.right_preview.take();
+        self.right_aligned = Arc::new(compare::shifted(&self.right, clamped, INSPECT_BG)?);
+        self.right_preview.borrow_mut().take();
+        self.diff_preview.borrow_mut().take();
         self.diff = None;
         if self.mode == InspectMode::Diff {
             self.set_mode(InspectMode::Diff, false)?;
@@ -310,7 +322,7 @@ mod tests {
         a.fill(Area::new(30, 20, 30, 25), 0x223344);
         let mut b = Image::new(100, 80, 0xf0f0f0).unwrap();
         b.fill(Area::new(26, 23, 30, 25), 0x223344);
-        let mut view = Inspect::new(Rc::new(a), Rc::new(b)).unwrap();
+        let mut view = Inspect::new(Arc::new(a), Arc::new(b)).unwrap();
         assert!(view.exact);
         assert_eq!(view.auto_align().unwrap(), (4, -3));
         view.set_mode(InspectMode::Diff, false).unwrap();
@@ -325,8 +337,8 @@ mod tests {
         assert!(!view.flicker_b);
 
         // Inexact sizes must never fabricate pixel diff percentages.
-        let small = Rc::new(Image::new(40, 20, 0x112233).unwrap());
-        let big = Rc::new(Image::new(80, 40, 0x445566).unwrap());
+        let small = Arc::new(Image::new(40, 20, 0x112233).unwrap());
+        let big = Arc::new(Image::new(80, 40, 0x445566).unwrap());
         let mut inexact = Inspect::new(small, big).unwrap();
         assert!(!inexact.exact);
         assert!(inexact.set_mode(InspectMode::Diff, false).is_err());

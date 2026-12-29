@@ -28,27 +28,47 @@ impl Session {
         if self.shade.get().is_none()
             && let Some(base) = Surface::new(s.w, s.h)
         {
-            base.rect(Area::new(0, 0, s.w, s.h), BG, 0);
-            base.blit(img, self.view);
-            if let Some(shade) = Surface::new(1, 1) {
-                shade.rect(Area::new(0, 0, 1, 1), 0x0b0e18, 0);
-                unsafe {
-                    GdiAlphaBlend(
-                        base.dc,
-                        0,
-                        0,
-                        s.w,
-                        s.h,
-                        shade.dc,
-                        0,
-                        0,
-                        1,
-                        1,
-                        BLENDFUNCTION {
-                            SourceConstantAlpha: 105,
-                            ..Default::default()
-                        },
-                    );
+            if self.view == Area::new(0, 0, s.w, s.h) && img.w == s.w && img.h == s.h {
+                // Fast single-pass dim straight from captured pixels (skips BG fill + SetDIBits + GdiAlphaBlend).
+                base.edit_pixels(|dst, _, _| {
+                    const A: u32 = 105;
+                    const INV: u32 = 255 - A;
+                    const SR: u32 = 0x0b * A + 128;
+                    const SG: u32 = 0x0e * A + 128;
+                    const SB: u32 = 0x18 * A + 128;
+                    for (d, &src) in dst.iter_mut().zip(&img.pixels) {
+                        let tr = SR + ((src >> 16) & 0xff) * INV;
+                        let tg = SG + ((src >> 8) & 0xff) * INV;
+                        let tb = SB + (src & 0xff) * INV;
+                        let r = (tr + (tr >> 8)) >> 8;
+                        let g = (tg + (tg >> 8)) >> 8;
+                        let b = (tb + (tb >> 8)) >> 8;
+                        *d = 0xff000000 | (r << 16) | (g << 8) | b;
+                    }
+                });
+            } else {
+                base.rect(Area::new(0, 0, s.w, s.h), BG, 0);
+                base.blit(img, self.view);
+                if let Some(shade) = Surface::new(1, 1) {
+                    shade.rect(Area::new(0, 0, 1, 1), 0x0b0e18, 0);
+                    unsafe {
+                        GdiAlphaBlend(
+                            base.dc,
+                            0,
+                            0,
+                            s.w,
+                            s.h,
+                            shade.dc,
+                            0,
+                            0,
+                            1,
+                            1,
+                            BLENDFUNCTION {
+                                SourceConstantAlpha: 105,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
             }
             let _ = self.shade.set(base);

@@ -16,15 +16,24 @@ fn downsample_2x(src: &[u8], w: i32, h: i32) -> Option<(i32, i32, Vec<u8>)> {
     out.try_reserve_exact((dw as usize).checked_mul(dh as usize)?)
         .ok()?;
     let wu = w as usize;
+    let pairs = wu / 2;
     for y in 0..dh as usize {
         let r0 = &src[y * 2 * wu..y * 2 * wu + wu];
         let y1 = (y * 2 + 1).min(h as usize - 1);
         let r1 = &src[y1 * wu..y1 * wu + wu];
-        for x in 0..dw as usize {
-            let x0 = x * 2;
-            let x1 = (x0 + 1).min(wu - 1);
-            let sum = u32::from(r0[x0]) + u32::from(r0[x1]) + u32::from(r1[x0]) + u32::from(r1[x1]);
-            out.push(((sum + 2) >> 2) as u8);
+        if pairs == dw as usize {
+            for (p0, p1) in r0.as_chunks::<2>().0.iter().zip(r1.as_chunks::<2>().0) {
+                let sum = u32::from(p0[0]) + u32::from(p0[1]) + u32::from(p1[0]) + u32::from(p1[1]);
+                out.push(((sum + 2) >> 2) as u8);
+            }
+        } else {
+            for x in 0..dw as usize {
+                let x0 = x * 2;
+                let x1 = (x0 + 1).min(wu - 1);
+                let sum =
+                    u32::from(r0[x0]) + u32::from(r0[x1]) + u32::from(r1[x0]) + u32::from(r1[x1]);
+                out.push(((sum + 2) >> 2) as u8);
+            }
         }
     }
     Some((dw, dh, out))
@@ -32,8 +41,7 @@ fn downsample_2x(src: &[u8], w: i32, h: i32) -> Option<(i32, i32, Vec<u8>)> {
 
 /// Evaluate every candidate `(dx, dy)` in `[-limit..=limit]` over the exact same
 /// fixed interior ROI `[limit..w-limit] x [limit..h-limit]` of `a` and the same
-/// row phase so candidates cannot cheat by shifting modified border strips out
-/// of the overlap window or sampling different row phases when `row_step > 1`.
+/// row phase, with branch-and-bound early cutoff once cumulative SAD exceeds `max_score`.
 #[allow(clippy::too_many_arguments)]
 fn mean_abs_diff(
     a: &[u8],
@@ -44,6 +52,7 @@ fn mean_abs_diff(
     dy: i32,
     limit: i32,
     row_step: i32,
+    max_score: u64,
 ) -> Option<u64> {
     let (x0, x1, y0, y1) = if w > 2 * limit && h > 2 * limit {
         (limit, w - limit, limit, h - limit)
@@ -55,9 +64,17 @@ fn mean_abs_diff(
     }
     let span = (x1 - x0) as usize;
     let step = row_step.max(1) as usize;
+    let total_rows = ((y1 - y0 - 1) as usize) / step + 1;
+    let total_count = (span as u64) * (total_rows as u64);
+    let max_sum = if max_score == u64::MAX {
+        u64::MAX
+    } else {
+        // Keep exact tie scores alive so distance tie-breaking still works.
+        ((u128::from(max_score) + 1) * u128::from(total_count) / 256).min(u128::from(u64::MAX))
+            as u64
+    };
     let wu = w as usize;
     let mut sum = 0u64;
-    let mut rows = 0u64;
     for y in (y0..y1).step_by(step) {
         let row_a = y as usize * wu + x0 as usize;
         let row_b = (y - dy) as usize * wu + (x0 - dx) as usize;
@@ -68,10 +85,11 @@ fn mean_abs_diff(
             row_sum += u32::from(va.abs_diff(vb));
         }
         sum += u64::from(row_sum);
-        rows += 1;
+        if sum > max_sum {
+            return None;
+        }
     }
-    let count = (span as u64) * rows;
-    Some((sum * 256) / count.max(1))
+    Some((sum * 256) / total_count.max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,7 +109,7 @@ fn search_window(
         if dx.abs() > limit || dy.abs() > limit {
             return false;
         }
-        let Some(score) = mean_abs_diff(a, b, w, h, dx, dy, limit, row_step) else {
+        let Some(score) = mean_abs_diff(a, b, w, h, dx, dy, limit, row_step, best_score) else {
             return false;
         };
         let dist = dx.abs() + dy.abs();
@@ -106,9 +124,12 @@ fn search_window(
     if eval(0, 0) {
         return (0, 0);
     }
+    if center != (0, 0) {
+        let _ = eval(center.0, center.1);
+    }
     for dy in (center.1 - radius)..=(center.1 + radius) {
         for dx in (center.0 - radius)..=(center.0 + radius) {
-            if (dx, dy) != (0, 0) {
+            if (dx, dy) != (0, 0) && (dx, dy) != center {
                 let _ = eval(dx, dy);
             }
         }

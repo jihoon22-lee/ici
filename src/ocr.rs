@@ -1,5 +1,6 @@
 //! OCR stays editable. A table is a layout suggestion, never a computed value.
-use crate::image::{Area, Image};
+use crate::image::{Area, Image, luma as pixel_luma};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone)]
 pub struct Word {
@@ -16,7 +17,7 @@ pub struct Reading {
 }
 impl Reading {
     pub fn from_lines(lines: Vec<String>, words: Vec<Word>) -> Self {
-        let rows = grid_rows(words.clone());
+        let rows = grid_rows(&words);
         let table = rows.as_deref().map(format_tsv);
         let markdown_table = rows.as_deref().map(format_markdown);
         Self {
@@ -77,10 +78,14 @@ fn format_markdown(rows: &[Vec<String>]) -> String {
     out.join("\r\n")
 }
 
-fn grid_rows(mut words: Vec<Word>) -> Option<Vec<Vec<String>>> {
+fn grid_rows(input_words: &[Word]) -> Option<Vec<Vec<String>>> {
     // Group by the vertical centre, not WinRT's line order. A column
     // is often returned as its own line even when the baselines match.
-    words.retain(|w| w.bounds.w > 0 && w.bounds.h > 0 && !w.text.trim().is_empty());
+    let mut words: Vec<Word> = input_words
+        .iter()
+        .filter(|w| w.bounds.w > 0 && w.bounds.h > 0 && !w.text.trim().is_empty())
+        .cloned()
+        .collect();
     if words.len() < 2 || words.len() > 10_000 {
         return None;
     }
@@ -167,6 +172,22 @@ fn grid_rows(mut words: Vec<Word>) -> Option<Vec<Vec<String>>> {
 }
 
 /// Add a quiet margin matching the image's outer border color so WinRT OCR does
+/// not drop characters touching the crop edge. Returns `Cow::Borrowed` when `pad == 0`.
+pub fn pad_for_ocr_cow<'a>(
+    input: &'a Image,
+    max_dim: i32,
+) -> Result<(Cow<'a, Image>, i32), String> {
+    let pad = 20
+        .min((max_dim - input.w).max(0) / 2)
+        .min((max_dim - input.h).max(0) / 2);
+    if pad <= 0 {
+        return Ok((Cow::Borrowed(input), 0));
+    }
+    let (padded, pad) = pad_for_ocr(input, max_dim)?;
+    Ok((Cow::Owned(padded), pad))
+}
+
+/// Add a quiet margin matching the image's outer border color so WinRT OCR does
 /// not drop characters touching the crop edge.
 pub fn pad_for_ocr(input: &Image, max_dim: i32) -> Result<(Image, i32), String> {
     let pad = 20
@@ -229,11 +250,10 @@ pub fn enhance(input: &Image) -> Result<Image, String> {
     }
     let w = input.w as usize;
     let h = input.h as usize;
-    let mut luma: Vec<u8> = input
-        .pixels
-        .iter()
-        .map(|&v| ((77 * ((v >> 16) & 255) + 150 * ((v >> 8) & 255) + 29 * (v & 255)) >> 8) as u8)
-        .collect();
+    let mut luma = Vec::new();
+    luma.try_reserve_exact(input.pixels.len())
+        .map_err(|_| "OCR 확대 메모리가 부족합니다.")?;
+    luma.extend(input.pixels.iter().map(|&v| pixel_luma(v)));
 
     // Detect dark bands independently (mixed dark toolbar + light body) and invert in-place.
     let band_h = (h / 4).clamp(16, 128).min(h.max(1));
@@ -251,7 +271,10 @@ pub fn enhance(input: &Image) -> Result<Image, String> {
     // 2× bilinear upscale into a compact u8 luma plane (4× less RAM than i32).
     let ow = w * 2;
     let oh = h * 2;
-    let mut up = vec![0u8; ow * oh];
+    let mut up = Vec::new();
+    up.try_reserve_exact(ow * oh)
+        .map_err(|_| "OCR 확대 메모리가 부족합니다.")?;
+    up.resize(ow * oh, 0);
     for y in 0..h {
         let r0 = &luma[y * w..(y + 1) * w];
         let y1 = (y + 1).min(h - 1);
@@ -270,18 +293,20 @@ pub fn enhance(input: &Image) -> Result<Image, String> {
             let c = u16::from(p1[0]);
             let d = u16::from(p1[1]);
             pair0[0] = a as u8;
-            pair0[1] = ((a + b) >> 1) as u8;
-            pair1[0] = ((a + c) >> 1) as u8;
-            pair1[1] = ((a + b + c + d) >> 2) as u8;
+            pair0[1] = ((a + b + 1) >> 1) as u8;
+            pair1[0] = ((a + c + 1) >> 1) as u8;
+            pair1[1] = ((a + b + c + d + 2) >> 2) as u8;
         }
         let a = u16::from(r0[w - 1]);
         let c = u16::from(r1[w - 1]);
-        let ac = ((a + c) >> 1) as u8;
+        let ac = ((a + c + 1) >> 1) as u8;
         dst0[ow - 2] = a as u8;
         dst0[ow - 1] = a as u8;
         dst1[ow - 2] = ac;
         dst1[ow - 1] = ac;
     }
+    // Release source luma plane before allocating the 2x BGRA output image.
+    drop(luma);
 
     // Mild unsharp mask + contrast stretch to crisp up thin anti-aliased glyphs.
     let mut out = Image::new(ow as i32, oh as i32, 0xffffff)?;
@@ -374,8 +399,8 @@ mod tests {
 
     #[test]
     fn avoid_fabricating_columns_in_prose() {
-        assert!(grid_rows(vec![word("Hello", 0, 0), word("world", 20, 1)]).is_none());
-        assert!(grid_rows(vec![]).is_none());
+        assert!(grid_rows(&[word("Hello", 0, 0), word("world", 20, 1)]).is_none());
+        assert!(grid_rows(&[]).is_none());
     }
 
     #[test]

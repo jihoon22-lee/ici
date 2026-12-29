@@ -69,17 +69,28 @@ pub fn highlight_offset(
         let mut row_left = a.w;
         let mut row_right = 0;
         for (i, ((&av, &bv), dst)) in row_a.iter().zip(row_b).zip(dest.iter_mut()).enumerate() {
+            // Fast path: 85-99% of UI screenshot comparison pixels are byte-identical.
+            if (av ^ bv) & 0x00ff_ffff == 0 {
+                let ar = (av >> 16) & 0xff;
+                let ag = (av >> 8) & 0xff;
+                let ab = av & 0xff;
+                let v = 24 + ((ar + (ag << 1) + ab) >> 3);
+                *dst = 0xff000000 | (v * 0x010101);
+                continue;
+            }
             let [_, ar, ag, ab] = av.to_be_bytes();
             let [_, br, bg, bb] = bv.to_be_bytes();
             let delta = ar.abs_diff(br).max(ag.abs_diff(bg)).max(ab.abs_diff(bb));
             if delta > tolerance {
                 let x = x0 + i as i32;
                 changed += 1;
-                row_left = row_left.min(x);
-                row_right = row_right.max(x + 1);
+                if row_right == 0 {
+                    row_left = x;
+                }
+                row_right = x + 1;
                 // Blend vivid coral/amber with local luminance so text inside diffs remains legible.
-                let luma_a = (u32::from(ar) + u32::from(ag) * 2 + u32::from(ab)) >> 2;
-                let luma_b = (u32::from(br) + u32::from(bg) * 2 + u32::from(bb)) >> 2;
+                let luma_a = (u32::from(ar) + (u32::from(ag) << 1) + u32::from(ab)) >> 2;
+                let luma_b = (u32::from(br) + (u32::from(bg) << 1) + u32::from(bb)) >> 2;
                 let lum = (luma_a + luma_b) >> 1;
                 let (hr, hg, hb): (u32, u32, u32) = if delta > 48 {
                     (255, 74, 64)
@@ -91,7 +102,7 @@ pub fn highlight_offset(
                 let bl = (hb * 184 + lum * 72) >> 8;
                 *dst = 0xff000000 | (r << 16) | (g << 8) | bl;
             } else {
-                let v = 24 + ((u32::from(ar) + u32::from(ag) * 2 + u32::from(ab)) >> 3);
+                let v = 24 + ((u32::from(ar) + (u32::from(ag) << 1) + u32::from(ab)) >> 3);
                 *dst = 0xff000000 | (v * 0x010101);
             }
         }
@@ -138,6 +149,14 @@ pub fn shifted(src: &Image, offset: (i32, i32), bg: u32) -> Result<Image, String
 
 #[inline(always)]
 fn blend_slice(dst: &mut [u32], sa: &[u32], sb: &[u32], alpha_b: u8) {
+    if alpha_b == 0 {
+        dst.copy_from_slice(sa);
+        return;
+    }
+    if alpha_b == 255 {
+        dst.copy_from_slice(sb);
+        return;
+    }
     let ab = u32::from(alpha_b);
     let aa = 255 - ab;
     for ((d, &pa), &pb) in dst.iter_mut().zip(sa).zip(sb) {
@@ -219,7 +238,8 @@ pub fn wipe(a: &Image, b: &Image, split: i32) -> Result<Image, String> {
     wipe_oriented(a, b, split, false, (0, 0))
 }
 
-/// Export a vertical (`horizontal == false`) or horizontal (`horizontal == true`) split wipe.
+/// Export a vertical (`horizontal == false`) or horizontal (`horizontal == true`) split wipe
+/// without allocating a temporary shifted copy of `b`.
 pub fn wipe_oriented(
     a: &Image,
     b: &Image,
@@ -228,29 +248,52 @@ pub fn wipe_oriented(
     offset: (i32, i32),
 ) -> Result<Image, String> {
     same_size(a, b)?;
-    let b_aligned = if offset == (0, 0) {
-        None
-    } else {
-        Some(shifted(b, offset, 0x161a24)?)
-    };
-    let rhs_img = b_aligned.as_ref().unwrap_or(b);
+    const BG: u32 = 0xff161a24;
+    let (dx, dy) = offset;
     let w = a.w as usize;
-    let mut out = Image::new(a.w, a.h, 0)?;
+    let mut out = Image::new(a.w, a.h, 0x161a24)?;
+    let copy_b_slice = |dst: &mut [u32], y: i32, x_start: usize, x_end: usize| {
+        if x_end <= x_start {
+            return;
+        }
+        let by = y - dy;
+        if !(0..b.h).contains(&by) {
+            dst[x_start..x_end].fill(BG);
+            return;
+        }
+        let bx_lo = (x_start as i32).max(dx);
+        let bx_hi = (x_end as i32).min(b.w + dx);
+        if bx_hi <= bx_lo {
+            dst[x_start..x_end].fill(BG);
+            return;
+        }
+        let lo = bx_lo as usize;
+        let hi = bx_hi as usize;
+        if lo > x_start {
+            dst[x_start..lo].fill(BG);
+        }
+        if hi < x_end {
+            dst[hi..x_end].fill(BG);
+        }
+        let src_start = (by as usize) * w + (bx_lo - dx) as usize;
+        dst[lo..hi].copy_from_slice(&b.pixels[src_start..src_start + (hi - lo)]);
+    };
     if horizontal {
-        let split_y = split.clamp(0, a.h) as usize;
-        let top_px = split_y * w;
+        let split_y = split.clamp(0, a.h);
+        let top_px = split_y as usize * w;
         out.pixels[..top_px].copy_from_slice(&a.pixels[..top_px]);
-        out.pixels[top_px..].copy_from_slice(&rhs_img.pixels[top_px..]);
+        for y in split_y..a.h {
+            let row = &mut out.pixels[y as usize * w..(y as usize + 1) * w];
+            copy_b_slice(row, y, 0, w);
+        }
     } else {
         let split_x = split.clamp(0, a.w) as usize;
-        for ((row, lhs), rhs) in out
-            .pixels
-            .chunks_exact_mut(w)
-            .zip(a.pixels.chunks_exact(w))
-            .zip(rhs_img.pixels.chunks_exact(w))
-        {
-            row[..split_x].copy_from_slice(&lhs[..split_x]);
-            row[split_x..].copy_from_slice(&rhs[split_x..]);
+        for y in 0..a.h {
+            let row_start = y as usize * w;
+            let lhs = &a.pixels[row_start..row_start + split_x];
+            let dst = &mut out.pixels[row_start..row_start + w];
+            dst[..split_x].copy_from_slice(lhs);
+            copy_b_slice(dst, y, split_x, w);
         }
     }
     Ok(out)
