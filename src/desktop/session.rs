@@ -1,7 +1,7 @@
 use super::draw::{card_with_layout, recommend_vertical, thumbnail};
 use ici::{
     canvas::Icon,
-    edit::{Intent, Mark, Shot, Tool},
+    edit::{Handle, Intent, Mark, Shot, Tool},
     image::{Area, Image, Point},
     inspect::{Inspect, InspectMode},
     marks::Ink,
@@ -28,6 +28,7 @@ pub enum Action {
     Pin,
     Color,
     Ocr,
+    OcrAuto,
     OcrLang(usize),
     Format(usize),
     Boost,
@@ -106,7 +107,10 @@ pub struct Session {
     pub preview: Option<Arc<Image>>,
     pub ocr_format: usize,
     pub ocr_drafts: [String; 4],
+    pub ocr_originals: [String; 4],
     pub ocr_words: Vec<ici::ocr::Word>,
+    pub ocr_selected_word: Option<usize>,
+    pub ocr_drag_rect: Option<Area>,
     pub ocr_langs: Vec<(String, String)>,
     pub language: String,
     pub quick: Quick,
@@ -126,9 +130,15 @@ pub struct Session {
     pub references: Option<(Image, Image)>,
     pub pair_vertical: Option<bool>,
     pub tool: Tool,
+    pub mask_match_bg: bool,
+    pub highlight_spotlight: bool,
     pub shift_held: bool,
+    pub alt_held: bool,
     pub move_origin: Option<Point>,
+    pub active_handle: Option<Handle>,
     pub callout_at: Option<Point>,
+    pub callout_tail: Option<Point>,
+    pub editing_callout_idx: Option<usize>,
     pub intent: Intent,
     pub cursor: Point,
     pub down: Option<Point>,
@@ -156,7 +166,10 @@ impl Default for Session {
             shots: vec![],
             preview: None,
             ocr_drafts: Default::default(),
+            ocr_originals: Default::default(),
             ocr_words: vec![],
+            ocr_selected_word: None,
+            ocr_drag_rect: None,
             ocr_langs: vec![
                 ("ko".into(), "한국어".into()),
                 ("en-US".into(), "English".into()),
@@ -180,9 +193,15 @@ impl Default for Session {
             references: None,
             pair_vertical: None,
             tool: Tool::Arrow,
+            mask_match_bg: false,
+            highlight_spotlight: false,
             shift_held: false,
+            alt_held: false,
             move_origin: None,
+            active_handle: None,
             callout_at: None,
+            callout_tail: None,
+            editing_callout_idx: None,
             intent: Intent::default(),
             cursor: Point::default(),
             down: None,
@@ -430,6 +449,25 @@ impl Session {
             self.down = None;
         } else if self.page == Page::Edit {
             if self.tool == Tool::Move {
+                if let Some(handle) = self.active_handle.take() {
+                    let Some((w, h)) = self.active_shot().map(Shot::size) else {
+                        self.down = None;
+                        return Ok(());
+                    };
+                    let end = self.zoom.map(self.view, Area::new(0, 0, w, h), self.cursor);
+                    let shift = self.shift_held;
+                    self.down = None;
+                    self.move_origin = None;
+                    self.preview.take();
+                    if let Some(shot) = self.active_shot_mut() {
+                        let _ = shot.modify_selected(|m, _| {
+                            m.apply_handle(handle, end, shift);
+                            true
+                        });
+                    }
+                    self.refresh_edit_preview();
+                    return Ok(());
+                }
                 let Some(origin) = self.move_origin.take() else {
                     self.down = None;
                     return Ok(());
@@ -444,9 +482,10 @@ impl Session {
                 if dx != 0 || dy != 0 {
                     self.preview.take();
                     if let Some(shot) = self.active_shot_mut() {
-                        let _ = shot.move_selected(dx, dy);
+                        // Each completed mouse drag is its own Undo step; arrow nudges still coalesce.
+                        let _ = shot.move_selected_with_coalesce(dx, dy, false);
                     }
-                    self.show(Page::Edit)?;
+                    self.refresh_edit_preview();
                 }
                 return Ok(());
             }
@@ -462,14 +501,25 @@ impl Session {
                 let r = Area::span(mark.a, mark.b);
                 if r.w.max(r.h) < 4
                     && let Some(vis) = self.active_shot().map(Shot::visible)
-                    && let Some((sa, sb)) = ici::edit::smart_measure_span(&vis, mark.a)
                 {
-                    mark = Mark::simple(Tool::Ruler, sa, sb);
+                    let auto_span = ici::edit::smart_measure_span_axis(&vis, mark.a, None);
+                    let chosen = if self.alt_held
+                        && let Some((aa, ab)) = auto_span
+                    {
+                        let was_vertical = (aa.x - ab.x).abs() < (aa.y - ab.y).abs();
+                        ici::edit::smart_measure_span_axis(&vis, mark.a, Some(!was_vertical))
+                            .or(auto_span)
+                    } else {
+                        auto_span
+                    };
+                    if let Some((sa, sb)) = chosen {
+                        mark = Mark::simple(Tool::Ruler, sa, sb);
+                    }
                 }
             }
             let summary =
                 (mark.tool == Tool::Ruler).then(|| ici::edit::ruler_summary(mark.a, mark.b));
-            // Release the view's Rc before editing for in-place changes.
+            // Release the view's Arc before editing for in-place changes.
             self.preview.take();
             let ink = self.ink;
             let applied = self
@@ -499,7 +549,14 @@ impl Session {
             b = ici::edit::constrain_drag(self.tool, a, b);
             b = Point::new(b.x.clamp(0, w), b.y.clamp(0, h));
         }
-        Some(Mark::simple(self.tool, a, b))
+        let mut mark = Mark::simple(self.tool, a, b);
+        if self.tool == Tool::Mask && (self.mask_match_bg || self.alt_held) {
+            mark.match_bg = true;
+        }
+        if self.tool == Tool::Highlight && (self.highlight_spotlight || self.alt_held) {
+            mark.spotlight = true;
+        }
+        Some(mark)
     }
     pub fn request(&self) -> String {
         let Some(first) = self.shots.first() else {
@@ -563,7 +620,7 @@ impl Session {
         self.input = None;
         self.windows.clear();
         self.window_snap = false;
-        if matches!(page, Page::Edit | Page::Inspect) {
+        if matches!(page, Page::Edit | Page::Inspect | Page::Ocr) {
             if let Some(pic) = &preview {
                 self.zoom.reset_if_changed(pic.bounds());
             }
@@ -689,6 +746,23 @@ impl Session {
             }
         }
         self.focused_btn = None;
+    }
+    pub fn visible_ocr_lang_indices(&self) -> Vec<usize> {
+        let n = self.ocr_langs.len();
+        if n <= 3 {
+            return (0..n).collect();
+        }
+        // Always include the currently active language among the 3 visible slots.
+        let mut out = vec![0, 1, 2];
+        if let Some(active) = self
+            .ocr_langs
+            .iter()
+            .position(|(tag, _)| !self.language.is_empty() && tag == &self.language)
+            && !out.contains(&active)
+        {
+            out[2] = active;
+        }
+        out
     }
     pub fn is_input(&self) -> bool {
         matches!(self.page, Page::Ocr | Page::Note | Page::Callout)
@@ -817,8 +891,12 @@ impl Session {
                     ("Markdown", "^4", None, Format(3)),
                     ("작은 글씨 2×", "^B", Some(Icon::Boost), Boost),
                 ]);
-                let mut row2: Vec<Spec> = vec![("글자 복사", "^↵", Some(Icon::Copy), Copy)];
-                for i in 0..self.ocr_langs.len().min(3) {
+                let mut row2: Vec<Spec> = vec![
+                    ("글자 복사", "^↵", Some(Icon::Copy), Copy),
+                    ("자동", "", None, OcrAuto),
+                ];
+                let visible_langs = self.visible_ocr_lang_indices();
+                for i in visible_langs {
                     row2.push(("", "", None, OcrLang(i)));
                 }
                 row2.push(("돌아가기", "", Some(Icon::Back), Back));
@@ -984,7 +1062,7 @@ impl Session {
         if self.page == Page::Edit {
             push_top("추출", "C", Some(Icon::Pipette), Color, 126);
             push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 84);
-        } else if self.page == Page::Inspect {
+        } else if matches!(self.page, Page::Inspect | Page::Ocr) {
             push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 84);
         }
         let top = self.px(68);

@@ -1,4 +1,4 @@
-use super::mark::{Intent, Mark, Tool};
+use super::mark::{Handle, Intent, Mark, Tool};
 use crate::image::{Area, Image, Point};
 use crate::marks::Ink;
 use std::sync::Arc;
@@ -12,8 +12,20 @@ struct Edit {
 #[derive(Clone)]
 enum HistoryOp {
     Push(Edit),
-    Move { idx: usize, dx: i32, dy: i32 },
-    Delete { idx: usize, edit: Edit },
+    Move {
+        idx: usize,
+        dx: i32,
+        dy: i32,
+    },
+    Modify {
+        idx: usize,
+        before: Edit,
+        after: Edit,
+    },
+    Delete {
+        idx: usize,
+        edit: Edit,
+    },
 }
 
 const CHECKPOINT_STRIDE: usize = 16;
@@ -109,6 +121,33 @@ impl Shot {
         Some(self.marks[idx].mark.bounds(w.max(h)))
     }
 
+    pub fn selected_mark(&self) -> Option<(&Mark, Ink)> {
+        let idx = self.selected()?;
+        let edit = &self.marks[idx];
+        Some((&edit.mark, edit.ink))
+    }
+
+    pub fn selected_is_mask(&self) -> bool {
+        self.selected_mark()
+            .is_some_and(|(m, _)| m.tool == Tool::Mask)
+    }
+
+    pub fn selected_handles(&self) -> Vec<(Handle, Point)> {
+        let Some((m, _)) = self.selected_mark() else {
+            return vec![];
+        };
+        let (w, h) = self.size();
+        m.handles(w.max(h))
+    }
+
+    pub fn hit_selected_handle(&self, p: Point, tolerance: i32) -> Option<Handle> {
+        let tol = tolerance.max(8) as f64;
+        self.selected_handles()
+            .into_iter()
+            .find(|&(_, pt)| ((p.x - pt.x) as f64).hypot((p.y - pt.y) as f64) <= tol)
+            .map(|(h, _)| h)
+    }
+
     fn editable_start(&self) -> usize {
         self.marks
             .iter()
@@ -120,9 +159,34 @@ impl Shot {
         let (w, h) = self.size();
         let edge = w.max(h);
         let start = self.editable_start();
-        (start..self.marks.len())
-            .rev()
-            .find(|&idx| self.marks[idx].mark.hit_test(p, edge, tolerance))
+        (start..self.marks.len()).rev().find(|&idx| {
+            let e = &self.marks[idx];
+            e.mark.hit_test_styled(p, edge, tolerance, e.ink.weight)
+        })
+    }
+
+    /// Detects clicks on marks drawn prior to a Trim (which are frozen in pre-crop coordinates).
+    pub fn hit_pre_trim_mark(&self, p: Point, tolerance: i32) -> bool {
+        let start = self.editable_start();
+        if start == 0 {
+            return false;
+        }
+        // Accumulate total crop offset across all trims to map current coords into source space.
+        let (mut ox, mut oy) = (0i32, 0i32);
+        for edit in &self.marks[..start] {
+            if edit.mark.tool == Tool::Trim {
+                let r = Area::span(edit.mark.a, edit.mark.b);
+                ox += r.x;
+                oy += r.y;
+            }
+        }
+        let mapped = Point::new(p.x + ox, p.y + oy);
+        let edge = self.src.w.max(self.src.h);
+        self.marks[..start].iter().any(|e| {
+            e.mark.tool != Tool::Trim
+                && e.mark
+                    .hit_test_styled(mapped, edge, tolerance, e.ink.weight)
+        })
     }
 
     pub fn add(&mut self, mark: Mark) {
@@ -193,6 +257,63 @@ impl Shot {
             self.history.push(HistoryOp::Move { idx, dx, dy });
             self.redo.clear();
         }
+        true
+    }
+
+    pub fn modify_selected(&mut self, f: impl FnOnce(&mut Mark, &mut Ink) -> bool) -> bool {
+        let Some(idx) = self.selected() else {
+            return false;
+        };
+        if idx < self.editable_start() || self.history.len() >= 300 {
+            return false;
+        }
+        let before = self.marks[idx].clone();
+        let mut after = before.clone();
+        if !f(&mut after.mark, &mut after.ink) {
+            return false;
+        }
+        let r = Area::span(after.mark.a, after.mark.b);
+        let valid = match after.mark.tool {
+            Tool::Arrow | Tool::Marker | Tool::Ruler => r.w.max(r.h) > 2,
+            Tool::Highlight | Tool::Mask => r.w > 0 && r.h > 0,
+            Tool::Callout => after
+                .mark
+                .label
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            _ => true,
+        };
+        if !valid {
+            return false;
+        }
+        self.marks[idx] = after.clone();
+        if self.rebuild_from(idx).is_err() {
+            self.marks[idx] = before;
+            return false;
+        }
+        self.history.push(HistoryOp::Modify { idx, before, after });
+        self.redo.clear();
+        true
+    }
+
+    pub fn duplicate_selected(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(idx) = self.selected() else {
+            return false;
+        };
+        if idx < self.editable_start() || self.history.len() >= 300 || self.marks.len() >= 300 {
+            return false;
+        }
+        let mut copy = self.marks[idx].clone();
+        if copy.mark.tool == Tool::Number && self.next_number() > 99 {
+            return false;
+        }
+        copy.mark.translate(dx, dy);
+        if !self.apply_edit(copy.clone()) {
+            return false;
+        }
+        self.history.push(HistoryOp::Push(copy));
+        self.redo.clear();
+        self.selected = Some(self.marks.len() - 1);
         true
     }
 
@@ -316,6 +437,14 @@ impl Shot {
                 next_marks[*idx].mark.translate(-*dx, -*dy);
                 *idx
             }
+            HistoryOp::Modify { idx, before, .. } => {
+                if *idx >= next_marks.len() {
+                    self.history.push(op);
+                    return false;
+                }
+                next_marks[*idx] = before.clone();
+                *idx
+            }
             HistoryOp::Delete { idx, edit } => {
                 if *idx > next_marks.len() {
                     self.history.push(op);
@@ -355,6 +484,18 @@ impl Shot {
                 self.marks[idx].mark.translate(dx, dy);
                 if self.rebuild_from(idx).is_err() {
                     self.marks[idx].mark.translate(-dx, -dy);
+                    self.redo.push(op);
+                    return false;
+                }
+            }
+            HistoryOp::Modify { idx, before, after } => {
+                if idx >= self.marks.len() {
+                    self.redo.push(op);
+                    return false;
+                }
+                self.marks[idx] = after;
+                if self.rebuild_from(idx).is_err() {
+                    self.marks[idx] = before;
                     self.redo.push(op);
                     return false;
                 }
@@ -623,6 +764,101 @@ mod tests {
         assert!(Arc::ptr_eq(&good, &s.visible()));
         assert_eq!(s.count(), 3);
         assert!(!s.can_redo());
+    }
+
+    #[test]
+    fn modify_duplicate_smart_mask_spotlight_tail_and_axis_flip_work() {
+        use super::super::measure::smart_measure_span_axis;
+
+        // 1. Smart Solid Mask computes border median strictly outside interior.
+        let mut base = Image::new(80, 80, 0xd8e2ec).unwrap();
+        base.fill(Area::new(20, 20, 30, 30), 0xff0000); // secret red interior
+        let mut shot = Shot::new(base);
+        let mut mask = Mark::simple(Tool::Mask, Point::new(20, 20), Point::new(50, 50));
+        mask.match_bg = true;
+        assert!(shot.commit(mask, Ink::default()));
+        // Interior is completely replaced by border color 0xd8e2ec (0 bits of red remain).
+        assert_eq!(shot.visible().pixel(Point::new(35, 35)), Some(0xd8e2ec));
+        shot.select(Some(0));
+        assert!(shot.selected_is_mask());
+        // Resize handle + undo/redo.
+        assert!(shot.modify_selected(|m, _| {
+            m.apply_handle(Handle::BottomRight, Point::new(60, 60), false);
+            true
+        }));
+        assert_eq!(shot.selected_bounds(), Some(Area::new(20, 20, 40, 40)));
+        assert!(shot.undo());
+        assert_eq!(shot.selected_bounds(), None);
+        assert!(shot.redo());
+        shot.select(Some(0));
+        assert_eq!(shot.selected_bounds(), Some(Area::new(20, 20, 40, 40)));
+
+        // 2. Duplicate selected & ink modify.
+        assert!(shot.duplicate_selected(10, 10));
+        assert_eq!(shot.selected(), Some(1));
+        assert!(shot.modify_selected(|_, ink| {
+            ink.color = PALETTE[2];
+            ink.weight = 3;
+            true
+        }));
+        assert_eq!(shot.selected_mark().unwrap().1.color, PALETTE[2]);
+
+        // 3. Spotlight highlight dims pixels outside the highlight box.
+        let mut sp = Shot::new(Image::new(80, 80, 0xf0f0f0).unwrap());
+        let mut hl = Mark::simple(Tool::Highlight, Point::new(25, 25), Point::new(55, 55));
+        hl.spotlight = true;
+        assert!(sp.commit(hl, Ink::default()));
+        assert_eq!(sp.visible().pixel(Point::new(40, 40)), Some(0xf0f0f0));
+        let outer = sp.visible().pixel(Point::new(5, 5)).unwrap();
+        assert!(crate::image::luma(outer) < 160);
+
+        // 4. Callout drag-tail renders leader line and moves tail handle.
+        let stamp = Arc::new(Stamp {
+            w: 16,
+            h: 10,
+            pixels: vec![0xff006cca; 160],
+        });
+        let mut cs = Shot::new(Image::new(100, 80, 0xffffff).unwrap());
+        assert!(cs.commit(
+            Mark::callout_with_tail(
+                Point::new(60, 40),
+                Some(Point::new(15, 15)),
+                "확인",
+                Some(stamp)
+            ),
+            Ink::default()
+        ));
+        assert_ne!(cs.visible().pixel(Point::new(15, 15)), Some(0xffffff));
+        cs.select(Some(0));
+        assert_eq!(
+            cs.hit_selected_handle(Point::new(15, 15), 8),
+            Some(Handle::Tail)
+        );
+
+        // 5. Smart ruler axis flip & pre-trim hit detection.
+        let mut grid = Image::new(100, 80, 0xffffff).unwrap();
+        grid.fill(Area::new(0, 0, 10, 80), 0x111111);
+        grid.fill(Area::new(90, 0, 10, 80), 0x111111);
+        grid.fill(Area::new(0, 0, 100, 15), 0x111111);
+        grid.fill(Area::new(0, 65, 100, 15), 0x111111);
+        let (ha, hb) = smart_measure_span_axis(&grid, Point::new(50, 40), Some(false)).unwrap();
+        let (va, vb) = smart_measure_span_axis(&grid, Point::new(50, 40), Some(true)).unwrap();
+        assert_eq!(ruler_label(ha, hb), "80px");
+        assert_eq!(ruler_label(va, vb), "50px");
+
+        let mut trimmed = Shot::new(Image::new(100, 100, 0xffffff).unwrap());
+        trimmed.add(Mark::simple(
+            Tool::Mask,
+            Point::new(30, 30),
+            Point::new(50, 50),
+        ));
+        trimmed.add(Mark::simple(
+            Tool::Trim,
+            Point::new(10, 10),
+            Point::new(90, 90),
+        ));
+        assert_eq!(trimmed.hit_mark(Point::new(30, 30), 8), None);
+        assert!(trimmed.hit_pre_trim_mark(Point::new(30, 30), 8));
     }
 
     #[test]

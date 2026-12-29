@@ -504,30 +504,38 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
     result
 }
 
-/// Query installed Windows OCR languages on a dedicated MTA worker thread
-/// so the Win32 UI thread's STA apartment never conflicts with `RoInitialize`,
-/// and cache the result for the rest of the session.
-pub fn available_ocr_languages() -> Vec<(String, String)> {
+static OCR_LANG_CACHE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+static OCR_MAX_DIM_CACHE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// Returns cached installed Windows OCR languages without blocking the UI thread.
+/// Populated lazily inside the OCR worker thread on first run.
+pub fn cached_ocr_languages() -> Option<Vec<(String, String)>> {
     if cfg!(test) {
-        return vec![];
+        return None;
     }
-    static CACHE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-    if let Some(langs) = CACHE.get() {
-        return langs.clone();
-    }
-    let langs = std::thread::spawn(query_ocr_languages)
-        .join()
-        .unwrap_or_default();
-    if !langs.is_empty() {
-        let _ = CACHE.set(langs.clone());
-    }
-    langs
+    OCR_LANG_CACHE.get().cloned()
 }
 
-fn query_ocr_languages() -> Vec<(String, String)> {
-    let Ok(_rt) = Runtime::start() else {
-        return vec![];
-    };
+/// Returns cached `OcrEngine::MaxImageDimension()`, defaulting to 4096 before first OCR run.
+pub fn ocr_max_dimension() -> i32 {
+    OCR_MAX_DIM_CACHE.get().copied().unwrap_or(4096)
+}
+
+fn populate_ocr_metadata() {
+    if OCR_MAX_DIM_CACHE.get().is_none()
+        && let Ok(limit) = OcrEngine::MaxImageDimension()
+    {
+        let _ = OCR_MAX_DIM_CACHE.set((limit as i32).max(512));
+    }
+    if OCR_LANG_CACHE.get().is_none() {
+        let langs = query_ocr_languages_in_apartment();
+        if !langs.is_empty() {
+            let _ = OCR_LANG_CACHE.set(langs);
+        }
+    }
+}
+
+fn query_ocr_languages_in_apartment() -> Vec<(String, String)> {
     let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() else {
         return vec![];
     };
@@ -544,8 +552,13 @@ fn query_ocr_languages() -> Vec<(String, String)> {
             "English".to_string()
         } else if lower.starts_with("ja") {
             "日本語".to_string()
+        } else if lower.starts_with("zh-hant")
+            || lower.starts_with("zh-tw")
+            || lower.starts_with("zh-hk")
+        {
+            "中文(繁)".to_string()
         } else if lower.starts_with("zh") {
-            "中文".to_string()
+            "中文(简)".to_string()
         } else {
             lang.NativeName()
                 .or_else(|_| lang.DisplayName())
@@ -564,11 +577,14 @@ fn query_ocr_languages() -> Vec<(String, String)> {
             1
         } else if l.starts_with("ja") {
             2
-        } else {
+        } else if l.starts_with("zh-hans") || l.starts_with("zh-cn") {
             3
+        } else if l.starts_with("zh") {
+            4
+        } else {
+            5
         }
     });
-    out.truncate(3);
     out
 }
 
@@ -586,7 +602,9 @@ pub fn recognize_layout(
 }
 fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
     let _rt = Runtime::start()?;
+    populate_ocr_metadata();
     let limit = OcrEngine::MaxImageDimension()? as i32;
+    let _ = OCR_MAX_DIM_CACHE.set(limit.max(512));
     if image.w.max(image.h) > limit {
         return Err(format!("가로·세로 {limit}px 이내의 부분을 선택하세요.").into());
     }
@@ -664,7 +682,7 @@ fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
             })
         }
     }
-    ici::ocr::unpad_words(&mut words, pad, image.bounds());
+    ici::ocr::unpad_and_filter_words(&mut words, pad, image.bounds());
     Ok(Reading::from_lines(lines, words))
 }
 

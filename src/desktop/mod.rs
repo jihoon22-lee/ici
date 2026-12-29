@@ -36,7 +36,9 @@ use windows_sys::Win32::{
         Threading::CreateMutexW,
     },
     UI::{
-        Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETMARGINS},
+        Controls::{
+            EM_GETSEL, EM_REPLACESEL, EM_SCROLLCARET, EM_SETMARGINS, EM_SETSEL, EM_SETTABSTOPS,
+        },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
@@ -192,6 +194,7 @@ struct App {
     pending_windows: Vec<Area>,
     text: Option<task::Task<ici::ocr::Reading>>,
     ocr_boosted: bool,
+    ocr_sub_offset: Option<(i32, i32)>,
     delay: Option<Instant>,
     toast_until: Option<Instant>,
     timer_active: bool,
@@ -301,6 +304,55 @@ impl App {
         self.s.paint(buf);
         buf.present_rect(dc, dirty)
     }
+    fn select_ocr_word_in_entry(&self, needle: &str) {
+        if needle.is_empty() {
+            return;
+        }
+        unsafe {
+            let len = GetWindowTextLengthW(self.entry);
+            if len <= 0 {
+                return;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = GetWindowTextW(self.entry, buf.as_mut_ptr(), buf.len() as _);
+            if n <= 0 {
+                return;
+            }
+            let hay = &buf[..(n as usize).min(buf.len())];
+            let pat: Vec<u16> = needle.encode_utf16().collect();
+            if pat.is_empty() || pat.len() > hay.len() {
+                return;
+            }
+            if let Some(pos) = hay.windows(pat.len()).position(|w| w == pat.as_slice()) {
+                SendMessageW(self.entry, EM_SETSEL, pos, (pos + pat.len()) as isize);
+                SendMessageW(self.entry, EM_SCROLLCARET, 0, 0);
+                SetFocus(self.entry);
+            }
+        }
+    }
+    fn open_selected_callout_editor(&mut self) -> Result<bool, String> {
+        let Some(idx) = self.s.active_shot().and_then(ici::edit::Shot::selected) else {
+            return Ok(false);
+        };
+        let Some((mark, _)) = self
+            .s
+            .active_shot()
+            .and_then(ici::edit::Shot::selected_mark)
+        else {
+            return Ok(false);
+        };
+        if mark.tool != ici::edit::Tool::Callout {
+            return Ok(false);
+        }
+        let existing = mark.label.as_deref().unwrap_or("").to_string();
+        let at = mark.a;
+        let tail = mark.tail;
+        self.s.callout_at = Some(at);
+        self.s.callout_tail = tail;
+        self.s.editing_callout_idx = Some(idx);
+        self.entry_page(Page::Callout, &existing)?;
+        Ok(true)
+    }
     fn handle(&mut self, msg: u32, wp: usize, lp: isize) -> Result<bool, String> {
         let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
@@ -365,7 +417,8 @@ impl App {
                 self.key(wp as u16)?
             }
             WM_MOUSEWHEEL
-                if matches!(self.s.page, Page::Edit | Page::Inspect) && !self.s.show_help =>
+                if matches!(self.s.page, Page::Edit | Page::Inspect | Page::Ocr)
+                    && !self.s.show_help =>
             {
                 let r = self.s.screen;
                 let local = Point::new(p.x - r.x, p.y - r.y);
@@ -387,6 +440,18 @@ impl App {
                 }
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP if self.s.zoom.pan.is_some() => return Ok(true),
+            WM_LBUTTONDBLCLK => {
+                self.s.cursor = p;
+                if self.s.page == Page::Edit
+                    && self.s.tool == ici::edit::Tool::Move
+                    && self.s.view.contains(p)
+                    && self.open_selected_callout_editor()?
+                {
+                    invalidate(self.hwnd);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
             WM_LBUTTONDOWN => {
                 self.s.cursor = p;
                 self.s.focused_btn = None;
@@ -400,14 +465,26 @@ impl App {
                     return Ok(true);
                 }
                 self.pressed = self.s.hit(p);
+                if self.pressed.is_none()
+                    && self.s.page == Page::Ocr
+                    && self.text.is_none()
+                    && self.s.view.contains(p)
+                {
+                    self.s.down = Some(p);
+                    self.s.ocr_drag_rect = None;
+                    self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    invalidate(self.hwnd);
+                    return Ok(true);
+                }
                 if self.pressed.is_none() && self.s.page == Page::Edit && self.s.view.contains(p) {
                     if self.s.tool == ici::edit::Tool::Callout {
-                        let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) else {
-                            return Ok(true);
-                        };
-                        self.s.callout_at =
-                            Some(self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p));
-                        self.entry_page(Page::Callout, "")?;
+                        self.s.down = Some(p);
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
                         invalidate(self.hwnd);
                         return Ok(true);
                     }
@@ -421,7 +498,32 @@ impl App {
                             * 10.0)
                             .round()
                             .clamp(6.0, 28.0) as i32;
+                        if let Some(handle) = self
+                            .s
+                            .active_shot()
+                            .and_then(|s| s.hit_selected_handle(src_pt, tol + 4))
+                        {
+                            self.s.active_handle = Some(handle);
+                            self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+                            self.s.down = Some(p);
+                            unsafe {
+                                SetCapture(self.hwnd);
+                            }
+                            invalidate(self.hwnd);
+                            return Ok(true);
+                        }
                         let hit = self.s.active_shot().and_then(|s| s.hit_mark(src_pt, tol));
+                        if hit.is_none()
+                            && self
+                                .s
+                                .active_shot()
+                                .is_some_and(|s| s.hit_pre_trim_mark(src_pt, tol))
+                        {
+                            self.show_toast(
+                                "자르기(X) 이전에 그린 표시는 이동할 수 없습니다 (Z로 자르기 취소 가능)",
+                                false,
+                            );
+                        }
                         if let Some(shot) = self.s.active_shot_mut() {
                             shot.select(hit);
                         }
@@ -461,6 +563,7 @@ impl App {
                     && self.s.view.contains(p)
                 {
                     self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+                    self.s.alt_held = unsafe { GetKeyState(VK_MENU as _) < 0 };
                     self.s.down = Some(p);
                     self.mouse_select_drag = self.s.page == Page::Select;
                     self.select_pan_mouse = None;
@@ -480,8 +583,83 @@ impl App {
                     self.s.cursor = p;
                 }
                 self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+                self.s.alt_held = unsafe { GetKeyState(VK_MENU as _) < 0 };
                 unsafe {
                     ReleaseCapture();
+                }
+                if self.s.page == Page::Edit
+                    && self.s.tool == ici::edit::Tool::Callout
+                    && let Some(down_pt) = self.s.down.take()
+                {
+                    if let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) {
+                        let a_src = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), down_pt);
+                        let b_src = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p);
+                        let drag_px = ((p.x - down_pt.x) as f64).hypot((p.y - down_pt.y) as f64);
+                        self.s.editing_callout_idx = None;
+                        if drag_px >= 10.0 {
+                            self.s.callout_tail = Some(a_src);
+                            self.s.callout_at = Some(b_src);
+                        } else {
+                            self.s.callout_tail = None;
+                            self.s.callout_at = Some(a_src);
+                        }
+                        self.entry_page(Page::Callout, "")?;
+                    }
+                    invalidate(self.hwnd);
+                    return Ok(true);
+                }
+                if self.s.page == Page::Ocr
+                    && let Some(down_pt) = self.s.down.take()
+                {
+                    let drag_rect = self.s.ocr_drag_rect.take();
+                    if let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) {
+                        let a = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), down_pt);
+                        let b = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p);
+                        let dist = ((p.x - down_pt.x) as f64).hypot((p.y - down_pt.y) as f64);
+                        if dist >= 8.0 {
+                            let rect = drag_rect.unwrap_or_else(|| Area::span(a, b));
+                            if self.s.shift_held && rect.w >= 8 && rect.h >= 8 {
+                                self.start_ocr_region(rect)?;
+                            } else {
+                                let picked: Vec<&str> = self
+                                    .s
+                                    .ocr_words
+                                    .iter()
+                                    .filter(|wd| {
+                                        let cx = wd.bounds.x + wd.bounds.w / 2;
+                                        let cy = wd.bounds.y + wd.bounds.h / 2;
+                                        rect.contains(Point::new(cx, cy))
+                                    })
+                                    .map(|wd| wd.text.as_str())
+                                    .collect();
+                                if !picked.is_empty() {
+                                    let joined = picked.join(" ");
+                                    output::copy_text(self.hwnd, &joined)?;
+                                    self.show_toast(
+                                        format!("영역 단어 {}개 복사했습니다.", picked.len()),
+                                        false,
+                                    );
+                                }
+                            }
+                        } else if let Some((idx, wd)) = self
+                            .s
+                            .ocr_words
+                            .iter()
+                            .enumerate()
+                            .find(|(_, wd)| wd.bounds.contains(a))
+                        {
+                            let word_text = wd.text.clone();
+                            self.s.ocr_selected_word = Some(idx);
+                            if unsafe { GetKeyState(VK_CONTROL as _) < 0 } {
+                                output::copy_text(self.hwnd, &word_text)?;
+                                self.show_toast(format!("단어 복사: {word_text}"), false);
+                            } else {
+                                self.select_ocr_word_in_entry(&word_text);
+                            }
+                        }
+                    }
+                    invalidate(self.hwnd);
+                    return Ok(true);
                 }
                 if self.s.down.is_some() {
                     self.end_drag()?;
@@ -537,6 +715,15 @@ impl App {
                 }
                 if self.s.down.is_some() {
                     self.s.shift_held = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+                    self.s.alt_held = unsafe { GetKeyState(VK_MENU as _) < 0 };
+                    if self.s.page == Page::Ocr
+                        && let Some(down_pt) = self.s.down
+                        && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
+                    {
+                        let a = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), down_pt);
+                        let b = self.s.zoom.map(self.s.view, Area::new(0, 0, w, h), p);
+                        self.s.ocr_drag_rect = Some(Area::span(a, b));
+                    }
                     self.s.move_split()
                 }
                 if self.s.view.contains(p)
@@ -576,6 +763,8 @@ impl App {
                 self.s.zoom.pan = None;
                 self.s.down = None;
                 self.s.move_origin = None;
+                self.s.active_handle = None;
+                self.s.ocr_drag_rect = None;
                 self.mouse_select_drag = false;
                 self.select_pan_mouse = None;
                 self.pressed = None;
@@ -789,11 +978,12 @@ impl App {
         if (self.s.down.is_some() || self.s.zoom.pan.is_some()) && key != VK_ESCAPE {
             return Ok(());
         }
-        if matches!(self.s.page, Page::Edit | Page::Inspect)
+        if matches!(self.s.page, Page::Edit | Page::Inspect | Page::Ocr)
             && matches!(
                 key,
                 VK_OEM_PLUS | VK_OEM_MINUS | VK_ADD | VK_SUBTRACT | 0x30 | VK_NUMPAD0
             )
+            && (!self.s.is_input() || unsafe { GetKeyState(VK_CONTROL as _) < 0 })
         {
             let delta = match key {
                 VK_ADD | VK_OEM_PLUS => 1,
@@ -913,7 +1103,27 @@ impl App {
             } else {
                 1
             };
+            let ctrl_down = unsafe { GetKeyState(VK_CONTROL as _) < 0 };
             match key {
+                0x44 if ctrl_down => {
+                    self.s.preview.take();
+                    if self
+                        .s
+                        .active_shot_mut()
+                        .is_some_and(|s| s.duplicate_selected(16, 16))
+                    {
+                        self.s.refresh_edit_preview();
+                        self.show_toast("선택한 표시를 복제했습니다.", false);
+                    } else {
+                        self.s.refresh_edit_preview();
+                    }
+                    return Ok(());
+                }
+                VK_RETURN if !ctrl_down && self.s.tool == ici::edit::Tool::Move => {
+                    if self.open_selected_callout_editor()? {
+                        return Ok(());
+                    }
+                }
                 VK_DELETE | VK_BACK => {
                     self.s.preview.take();
                     if self
@@ -980,13 +1190,23 @@ impl App {
             }
             0x42 if self.s.page == Page::Ocr && ctrl && !alt => Action::Boost,
             0x4c if self.s.page == Page::Ocr && ctrl && !alt && !self.s.ocr_langs.is_empty() => {
-                let cur = self
+                // Cycle through Auto ("") -> all installed OCR languages (no 3-language cap).
+                if self.s.language.is_empty() {
+                    Action::OcrLang(0)
+                } else if let Some(cur) = self
                     .s
                     .ocr_langs
                     .iter()
                     .position(|(tag, _)| tag == &self.s.language)
-                    .unwrap_or(self.s.ocr_langs.len().saturating_sub(1));
-                Action::OcrLang((cur + 1) % self.s.ocr_langs.len().min(3))
+                {
+                    if cur + 1 < self.s.ocr_langs.len() {
+                        Action::OcrLang(cur + 1)
+                    } else {
+                        Action::OcrAuto
+                    }
+                } else {
+                    Action::OcrAuto
+                }
             }
             0x43 if ctrl && shift && !alt && self.s.page == Page::Pair => Action::Text,
             0x43 if ctrl && !alt && self.s.page != Page::Select => {
@@ -1512,6 +1732,8 @@ fn create_app() -> Result<App, String> {
             EC_LEFTMARGIN | EC_RIGHTMARGIN,
             ((margin_px << 16) | margin_px) as isize,
         );
+        let tab_stop = 32u32;
+        SendMessageW(entry, EM_SETTABSTOPS, 1, (&raw const tab_stop) as isize);
         let entry_bg_brush = CreateSolidBrush(draw::colorref(draw::ENTRY_BG));
         ENTRY_BRUSH.with(|c| c.set(entry_bg_brush));
         let config = if cfg!(test) {
@@ -1559,6 +1781,7 @@ fn create_app() -> Result<App, String> {
             pending_windows: vec![],
             text: None,
             ocr_boosted: false,
+            ocr_sub_offset: None,
             delay: None,
             toast_until: None,
             timer_active: false,

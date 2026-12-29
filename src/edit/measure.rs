@@ -61,6 +61,16 @@ pub fn ruler_summary(a: Point, b: Point) -> String {
 /// from seed or >16 local gradient) is hit, returning the tighter snapped ruler
 /// segment `(a, b)` for UI spacing checks.
 pub fn smart_measure_span(img: &Image, at: Point) -> Option<(Point, Point)> {
+    smart_measure_span_axis(img, at, None)
+}
+
+/// Like `smart_measure_span`, with optional explicit axis preference (`Some(true)` =
+/// vertical, `Some(false)` = horizontal, `None` = auto).
+pub fn smart_measure_span_axis(
+    img: &Image,
+    at: Point,
+    force_vertical: Option<bool>,
+) -> Option<(Point, Point)> {
     let seed = img.pixel(at)?;
     let rgb_delta = |a: u32, b: u32| {
         let [_, ar, ag, ab] = a.to_be_bytes();
@@ -94,8 +104,13 @@ pub fn smart_measure_span(img: &Image, at: Point) -> Option<(Point, Point)> {
     }
     let h_edges = u8::from(hit_l) + u8::from(hit_r);
     let v_edges = u8::from(hit_u) + u8::from(hit_d);
-    let choose_v =
+    let auto_v =
         v_span >= 3 && (h_span < 3 || v_edges > h_edges || (v_edges == h_edges && v_span < h_span));
+    let choose_v = match force_vertical {
+        Some(true) if v_span >= 3 => true,
+        Some(false) if h_span >= 3 => false,
+        _ => auto_v,
+    };
     if choose_v {
         Some((
             Point::new(at.x, at.y - up),

@@ -127,6 +127,7 @@ fn isolated_editor_messages() {
         message(hwnd, WM_LBUTTONUP, 0, point(b));
         key(b'K' as u16);
         message(hwnd, WM_LBUTTONDOWN, 1, point(a));
+        message(hwnd, WM_LBUTTONUP, 0, point(a));
         assert_eq!(page(), Page::Callout);
         assert_ne!(SetWindowTextW(entry, wide("간격 16px").as_ptr()), 0);
         key(VK_RETURN);

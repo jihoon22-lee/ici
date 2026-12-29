@@ -32,18 +32,40 @@ impl Reading {
     }
 }
 
+fn sanitize_cell_chars(cell: &str) -> String {
+    let mut clean = String::with_capacity(cell.len());
+    for ch in cell.chars() {
+        match ch {
+            '\t' | '\n' | '\r' => clean.push(' '),
+            // Strip ASCII control characters, BOM, and zero-width invisibles so
+            // hidden prefixes cannot smuggle spreadsheet formulas.
+            '\u{0000}'..='\u{001f}'
+            | '\u{007f}'
+            | '\u{feff}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}' => {}
+            _ => clean.push(ch),
+        }
+    }
+    clean.trim().to_string()
+}
+
 fn format_tsv(rows: &[Vec<String>]) -> String {
     rows.iter()
         .map(|row| {
             row.iter()
                 .map(|cell| {
-                    let clean = cell.replace(['\t', '\n', '\r'], " ");
-                    let trimmed = clean.trim();
-                    // Don't turn a screenshot into an executable spreadsheet formula.
-                    if trimmed.starts_with(['=', '+', '-', '@']) {
+                    let trimmed = sanitize_cell_chars(cell);
+                    // Don't turn a screenshot into an executable spreadsheet formula
+                    // (including double-quoted formula smuggling like `"=HYPERLINK(...)`).
+                    let dangerous = trimmed.starts_with(['=', '+', '-', '@'])
+                        || trimmed.strip_prefix('"').is_some_and(|rest| {
+                            rest.trim_start().starts_with(['=', '+', '-', '@'])
+                        });
+                    if dangerous {
                         format!("'{trimmed}")
                     } else {
-                        trimmed.to_string()
+                        trimmed
                     }
                 })
                 .collect::<Vec<_>>()
@@ -57,9 +79,10 @@ fn format_markdown(rows: &[Vec<String>]) -> String {
     let Some((header, body)) = rows.split_first() else {
         return String::new();
     };
+    // Escape backslashes BEFORE pipes so `foo\|bar` cannot break Markdown table columns.
     let esc = |s: &str| {
-        s.replace(['\t', '\n', '\r'], " ")
-            .trim()
+        sanitize_cell_chars(s)
+            .replace('\\', "\\\\")
             .replace('|', "\\|")
     };
     let line = |cells: &[String]| {
@@ -79,8 +102,7 @@ fn format_markdown(rows: &[Vec<String>]) -> String {
 }
 
 fn grid_rows(input_words: &[Word]) -> Option<Vec<Vec<String>>> {
-    // Group by the vertical centre, not WinRT's line order. A column
-    // is often returned as its own line even when the baselines match.
+    // Group by vertical overlap / baseline proximity, not WinRT's line order.
     let mut words: Vec<Word> = input_words
         .iter()
         .filter(|w| w.bounds.w > 0 && w.bounds.h > 0 && !w.text.trim().is_empty())
@@ -96,13 +118,25 @@ fn grid_rows(input_words: &[Word]) -> Option<Vec<Vec<String>>> {
     words.sort_by_key(center);
     let mut rows: Vec<Vec<Word>> = Vec::new();
     for word in words {
-        if let Some(last) = rows.last_mut()
-            && (center(&word) - center(&last[0])).abs() <= em / 2
-        {
-            last.push(word)
+        let same_row = rows.last().is_some_and(|last| {
+            let ref_w = &last[0];
+            let overlap = (word.bounds.bottom().min(ref_w.bounds.bottom())
+                - word.bounds.y.max(ref_w.bounds.y))
+            .max(0);
+            let min_h = word.bounds.h.min(ref_w.bounds.h).max(1);
+            overlap * 100 >= min_h * 45 || (center(&word) - center(ref_w)).abs() <= em / 2
+        });
+        if same_row {
+            if let Some(last) = rows.last_mut() {
+                last.push(word);
+            }
         } else {
-            rows.push(vec![word])
+            rows.push(vec![word]);
         }
+    }
+    // Single-row navbars or toolbars are never tables.
+    if rows.len() < 2 {
+        return None;
     }
     for row in &mut rows {
         row.sort_by_key(|w| w.bounds.x);
@@ -120,16 +154,17 @@ fn grid_rows(input_words: &[Word]) -> Option<Vec<Vec<String>>> {
         }
         *row = cells;
     }
-    // Build column intervals via horizontal span merging across multi-cell rows.
-    // This handles left-aligned text and right-aligned numbers accurately.
+    // Require at least 2 multi-cell rows (or 1 multi-cell header + aligned rows) so prose
+    // or a single header line with a wide paragraph isn't misclassified.
+    let multi_rows: Vec<&Vec<Word>> = rows.iter().filter(|r| r.len() >= 2).collect();
+    if multi_rows.is_empty() {
+        return None;
+    }
     let mut intervals: Vec<(i32, i32)> = Vec::new();
-    for row in rows.iter().filter(|r| r.len() >= 2) {
-        for cell in row {
+    for row in &multi_rows {
+        for cell in *row {
             intervals.push((cell.bounds.x, cell.bounds.right()));
         }
-    }
-    if intervals.is_empty() {
-        return None;
     }
     intervals.sort_by_key(|&(l, _)| l);
     let mut cols: Vec<(i32, i32)> = Vec::new();
@@ -145,33 +180,72 @@ fn grid_rows(input_words: &[Word]) -> Option<Vec<Vec<String>>> {
     if !(2..=32).contains(&cols.len()) {
         return None;
     }
+    // 1D DP monotonic assignment minimizes total center distance while rewarding overlap.
+    let num_cols = cols.len();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        if row.len() > cols.len() {
+        if row.len() > num_cols {
             return None;
         }
-        let mut cells = vec![String::new(); cols.len()];
-        let mut next = 0;
-        let count = row.len();
-        for (i, word) in row.into_iter().enumerate() {
-            let end = cols.len() - (count - i);
-            let wl = word.bounds.x;
-            let wr = word.bounds.right();
-            let col = (next..=end).max_by_key(|&c| {
-                let (cl, cr) = cols[c];
-                let overlap = (wr.min(cr) - wl.max(cl)).max(0);
-                let dist = ((wl + wr) / 2).abs_diff((cl + cr) / 2);
-                (overlap, std::cmp::Reverse(dist))
-            })?;
+        let m = row.len();
+        let cost = |i: usize, c: usize| -> i64 {
+            let wl = row[i].bounds.x;
+            let wr = row[i].bounds.right();
+            let (cl, cr) = cols[c];
+            let overlap = (wr.min(cr) - wl.max(cl)).max(0);
+            let dist = i64::from(((wl + wr) / 2 - (cl + cr) / 2).abs());
+            if overlap > 0 {
+                dist - i64::from(overlap) * 16
+            } else {
+                dist + 10_000
+            }
+        };
+        const INF: i64 = i64::MAX / 4;
+        let mut dp = vec![vec![INF; num_cols]; m];
+        let mut parent = vec![vec![0usize; num_cols]; m];
+        for (c, slot) in dp[0].iter_mut().enumerate().take(num_cols - m + 1) {
+            *slot = cost(0, c);
+        }
+        for i in 1..m {
+            let max_c = num_cols - (m - i);
+            for c in i..=max_c {
+                let cell_cost = cost(i, c);
+                let mut best_prev = INF;
+                let mut best_p = i - 1;
+                for (p, &val) in dp[i - 1].iter().enumerate().take(c).skip(i - 1) {
+                    if val < best_prev {
+                        best_prev = val;
+                        best_p = p;
+                    }
+                }
+                dp[i][c] = best_prev + cell_cost;
+                parent[i][c] = best_p;
+            }
+        }
+        let mut last_c = m - 1;
+        let mut best_total = INF;
+        for (c, &val) in dp[m - 1].iter().enumerate().skip(m - 1) {
+            if val < best_total {
+                best_total = val;
+                last_c = c;
+            }
+        }
+        let mut chosen = vec![0usize; m];
+        let mut cur_c = last_c;
+        for i in (0..m).rev() {
+            chosen[i] = cur_c;
+            cur_c = parent[i][cur_c];
+        }
+        let mut cells = vec![String::new(); num_cols];
+        for (word, col) in row.into_iter().zip(chosen) {
             cells[col] = word.text.trim().to_string();
-            next = col + 1;
         }
         out.push(cells);
     }
     Some(out)
 }
 
-/// Add a quiet margin matching the image's outer border color so WinRT OCR does
+/// Add a quiet margin matching the image's outer border median color so WinRT OCR does
 /// not drop characters touching the crop edge. Returns `Cow::Borrowed` when `pad == 0`.
 pub fn pad_for_ocr_cow<'a>(
     input: &'a Image,
@@ -187,7 +261,7 @@ pub fn pad_for_ocr_cow<'a>(
     Ok((Cow::Owned(padded), pad))
 }
 
-/// Add a quiet margin matching the image's outer border color so WinRT OCR does
+/// Add a quiet margin matching the image's outer border median color so WinRT OCR does
 /// not drop characters touching the crop edge.
 pub fn pad_for_ocr(input: &Image, max_dim: i32) -> Result<(Image, i32), String> {
     let pad = 20
@@ -196,13 +270,14 @@ pub fn pad_for_ocr(input: &Image, max_dim: i32) -> Result<(Image, i32), String> 
     if pad <= 0 {
         return Ok((input.clone(), 0));
     }
-    let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
     let mut sample = |x: i32, y: i32| {
         if let Some(rgb) = input.pixel(crate::image::Point::new(x, y)) {
-            sr += u64::from((rgb >> 16) & 0xff);
-            sg += u64::from((rgb >> 8) & 0xff);
-            sb += u64::from(rgb & 0xff);
-            n += 1;
+            rs.push(((rgb >> 16) & 0xff) as u8);
+            gs.push(((rgb >> 8) & 0xff) as u8);
+            bs.push((rgb & 0xff) as u8);
         }
     };
     let step_x = (input.w / 64).max(1);
@@ -215,9 +290,15 @@ pub fn pad_for_ocr(input: &Image, max_dim: i32) -> Result<(Image, i32), String> 
         sample(0, y);
         sample(input.w - 1, y);
     }
-    let bg = sr.checked_div(n).map_or(0xffffff, |r| {
-        ((r as u32) << 16) | (((sg / n) as u32) << 8) | ((sb / n) as u32)
-    });
+    let bg = if rs.is_empty() {
+        0xffffff
+    } else {
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        let mid = rs.len() / 2;
+        (u32::from(rs[mid]) << 16) | (u32::from(gs[mid]) << 8) | u32::from(bs[mid])
+    };
     let mut out = Image::new(input.w + pad * 2, input.h + pad * 2, bg)?;
     for y in 0..input.h {
         let src_start = (y * input.w) as usize;
@@ -239,8 +320,14 @@ pub fn unpad_words(words: &mut [Word], pad: i32, bounds: Area) {
     }
 }
 
+/// Shift OCR word bounds back into original coordinates and drop out-of-bounds/empty artifacts.
+pub fn unpad_and_filter_words(words: &mut Vec<Word>, pad: i32, bounds: Area) {
+    unpad_words(words, pad, bounds);
+    words.retain(|w| w.bounds.w > 0 && w.bounds.h > 0 && !w.text.trim().is_empty());
+}
+
 /// An optional second read for small or dark text. Upscale 2× from the *masked*
-/// selection with band-adaptive theme inversion and mild stroke sharpening.
+/// selection with row-hysteresis theme inversion and mild stroke sharpening.
 pub fn enhance(input: &Image) -> Result<Image, String> {
     if input.w > 2048 || input.h > 2048 {
         return Err(
@@ -255,14 +342,35 @@ pub fn enhance(input: &Image) -> Result<Image, String> {
         .map_err(|_| "OCR 확대 메모리가 부족합니다.")?;
     luma.extend(input.pixels.iter().map(|&v| pixel_luma(v)));
 
-    // Detect dark bands independently (mixed dark toolbar + light body) and invert in-place.
-    let band_h = (h / 4).clamp(16, 128).min(h.max(1));
-    for y0 in (0..h).step_by(band_h) {
-        let y1 = (y0 + band_h).min(h);
-        let slice = &mut luma[y0 * w..y1 * w];
-        let sum: u64 = slice.iter().map(|&v| u64::from(v)).sum();
-        if sum < (slice.len() as u64) * 128 {
-            for p in slice {
+    // Compute per-row mean luma and apply smoothed hysteresis so dark toolbars + light bodies
+    // invert cleanly without slicing text glyphs across a fixed band boundary.
+    let row_means: Vec<u16> = (0..h)
+        .map(|y| {
+            let row = &luma[y * w..(y + 1) * w];
+            let sum: u64 = row.iter().map(|&v| u64::from(v)).sum();
+            (sum / w.max(1) as u64) as u16
+        })
+        .collect();
+    let mut invert_row = vec![false; h];
+    let mut dark_state = row_means.first().is_some_and(|&m| m < 128);
+    let win = (h / 16).clamp(1, 12);
+    for (y, inv_slot) in invert_row.iter_mut().enumerate().take(h) {
+        let lo = y.saturating_sub(win);
+        let hi = (y + win + 1).min(h);
+        let local_avg: u32 =
+            row_means[lo..hi].iter().map(|&m| u32::from(m)).sum::<u32>() / (hi - lo).max(1) as u32;
+        if dark_state {
+            if local_avg > 142 {
+                dark_state = false;
+            }
+        } else if local_avg < 114 {
+            dark_state = true;
+        }
+        *inv_slot = dark_state;
+    }
+    for (y, &inv) in invert_row.iter().enumerate() {
+        if inv {
+            for p in &mut luma[y * w..(y + 1) * w] {
                 *p = 255 - *p;
             }
         }
@@ -398,9 +506,33 @@ mod tests {
     }
 
     #[test]
-    fn avoid_fabricating_columns_in_prose() {
+    fn avoid_fabricating_columns_in_prose_and_single_row_navbar() {
         assert!(grid_rows(&[word("Hello", 0, 0), word("world", 20, 1)]).is_none());
+        // Single-row navbar with wide gaps must not become a 1-row table.
+        assert!(
+            grid_rows(&[
+                word("홈", 10, 10),
+                word("문서", 120, 10),
+                word("설정", 240, 10),
+            ])
+            .is_none()
+        );
         assert!(grid_rows(&[]).is_none());
+    }
+
+    #[test]
+    fn tsv_and_markdown_neutralize_quoted_formulas_invisibles_and_escaped_pipes() {
+        let rows = vec![
+            vec!["항목".into(), "값".into()],
+            vec!["\u{200b}=SUM(A1)".into(), "\"=HYPERLINK(\"x\")\"".into()],
+            vec!["a\\|b".into(), "c|d".into()],
+        ];
+        let tsv = format_tsv(&rows);
+        assert!(tsv.contains("'=SUM(A1)"));
+        assert!(tsv.contains("'\"=HYPERLINK(\"x\")\""));
+        let md = format_markdown(&rows);
+        assert!(md.contains("a\\\\\\|b"));
+        assert!(md.contains("c\\|d"));
     }
 
     #[test]
@@ -417,11 +549,18 @@ mod tests {
         assert_eq!(pad, 20);
         assert_eq!((padded.w, padded.h), (60, 50));
         assert_eq!(padded.pixel(crate::image::Point::new(0, 0)), Some(0x18202c));
-        let mut words = vec![Word {
-            bounds: Area::new(25, 22, 10, 6),
-            text: "ok".into(),
-        }];
-        unpad_words(&mut words, pad, src.bounds());
+        let mut words = vec![
+            Word {
+                bounds: Area::new(25, 22, 10, 6),
+                text: "ok".into(),
+            },
+            Word {
+                bounds: Area::new(0, 0, 5, 5),
+                text: "ghost".into(),
+            },
+        ];
+        unpad_and_filter_words(&mut words, pad, src.bounds());
+        assert_eq!(words.len(), 1);
         assert_eq!(words[0].bounds, Area::new(5, 2, 10, 6));
     }
 

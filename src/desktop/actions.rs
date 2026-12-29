@@ -206,8 +206,16 @@ impl App {
                     SetFocus(self.entry);
                 }
             }
+            if let Some(langs) = native::cached_ocr_languages()
+                && !langs.is_empty()
+                && self.s.ocr_langs != langs
+            {
+                self.s.ocr_langs = langs;
+                self.s.layout();
+            }
             match result {
                 Ok(mut reading) if !reading.text.trim().is_empty() => {
+                    let sub_offset = self.ocr_sub_offset.take();
                     if self.ocr_boosted {
                         reading.words.retain(|w| w.bounds.w > 0 && w.bounds.h > 0);
                         for w in &mut reading.words {
@@ -219,27 +227,50 @@ impl App {
                             );
                         }
                     }
+                    if let Some((ox, oy)) = sub_offset {
+                        for w in &mut reading.words {
+                            w.bounds.x += ox;
+                            w.bounds.y += oy;
+                        }
+                    }
                     self.set_entry(&reading.text);
                     self.s.ocr_format = 0;
+                    self.s.ocr_selected_word = None;
                     let one = reading.one_line();
                     self.s.ocr_words = reading.words;
-                    self.s.ocr_drafts = [
+                    let drafts = [
                         reading.text,
                         one,
                         reading.table.unwrap_or_default(),
                         reading.markdown_table.unwrap_or_default(),
                     ];
+                    self.s.ocr_originals = drafts.clone();
+                    self.s.ocr_drafts = drafts;
                     self.s.hint =
-                        "원본의 밑줄 표시와 문구를 확인하세요.   ·   Ctrl+1~4 형식   ·   Ctrl+Enter 복사"
+                        "원본 단어 클릭(Ctrl+클릭 즉시 복사) · 드래그 추출 · Shift+드래그 부분 재인식"
                             .into();
                 }
                 Ok(_) => {
+                    self.ocr_sub_offset = None;
                     self.s.ocr_words.clear();
-                    self.s.hint =
-                        "읽은 글자가 없습니다. 다른 언어를 선택하거나 직접 입력하세요.".into()
+                    self.s.ocr_selected_word = None;
+                    let max_boost = native::ocr_max_dimension() / 2;
+                    let can_boost = !self.ocr_boosted
+                        && self
+                            .s
+                            .active_shot()
+                            .is_some_and(|s| s.size().0 <= max_boost && s.size().1 <= max_boost);
+                    self.s.hint = if can_boost {
+                        "읽은 글자가 없습니다. Ctrl+B(작은 글씨 2×)로 다시 시도하거나 언어를 바꿔 보세요."
+                    } else {
+                        "읽은 글자가 없습니다. 다른 언어를 선택하거나 직접 입력하세요."
+                    }
+                    .into()
                 }
                 Err(e) => {
+                    self.ocr_sub_offset = None;
                     self.s.ocr_words.clear();
+                    self.s.ocr_selected_word = None;
                     self.s.hint =
                         "글자 인식 실패   ·   다른 언어나 이미지 복사를 사용하세요.".into();
                     return Err(e);
@@ -469,14 +500,20 @@ impl App {
     }
     fn hide_entry(&mut self) {
         self.text = None;
+        self.ocr_sub_offset = None;
         self.s.ocr_loading = false;
         self.s.ocr_boosted = false;
         CALLOUT_PLAIN_ENTER.with(|c| c.set(false));
         let _ = self.sync_timer();
         self.s.ocr_drafts = Default::default();
+        self.s.ocr_originals = Default::default();
         self.s.ocr_words.clear();
+        self.s.ocr_selected_word = None;
+        self.s.ocr_drag_rect = None;
         self.s.ocr_format = 0;
         self.s.callout_at = None;
+        self.s.callout_tail = None;
+        self.s.editing_callout_idx = None;
         self.set_entry("");
         unsafe {
             ShowWindow(self.entry, SW_HIDE);
@@ -502,8 +539,8 @@ impl App {
                 self.entry,
                 EM_SETLIMITTEXT,
                 match page {
-                    Page::Callout => 64,
-                    Page::Note => 160,
+                    Page::Callout => 96,
+                    Page::Note => 500,
                     _ => 512 * 1024,
                 },
                 0,
@@ -512,6 +549,53 @@ impl App {
             SetWindowPos(self.entry, HWND_TOP, r.x, r.y, r.w, r.h, SWP_SHOWWINDOW);
             SetFocus(self.entry);
         }
+        Ok(())
+    }
+    fn ocr_is_dirty(&self, current_text: &str) -> bool {
+        if self.s.page != Page::Ocr {
+            return false;
+        }
+        if current_text != self.s.ocr_originals[self.s.ocr_format] {
+            return true;
+        }
+        (0..4).any(|i| i != self.s.ocr_format && self.s.ocr_drafts[i] != self.s.ocr_originals[i])
+    }
+    pub(super) fn start_ocr_region(&mut self, crop: Area) -> Result<(), String> {
+        if self.text.is_some() {
+            return Ok(());
+        }
+        let Some(full) = self.s.active_shot().map(ici::edit::Shot::visible) else {
+            return Ok(());
+        };
+        let Some(sub) = full.crop(crop) else {
+            return Ok(());
+        };
+        self.ocr_sub_offset = Some((crop.x, crop.y));
+        self.ocr_boosted = false;
+        self.s.ocr_boosted = false;
+        self.s.ocr_loading = true;
+        let tag = self.s.language.clone();
+        let notify_hwnd = self.hwnd as isize;
+        self.text = Some(task::Task::start_with_notify(
+            task::TaskKind::Ocr,
+            16,
+            move || unsafe {
+                PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+            },
+            move |cancel| native::recognize_layout(&sub, &tag, cancel),
+        )?);
+        if let Err(e) = self.sync_timer() {
+            self.text = None;
+            self.ocr_sub_offset = None;
+            self.s.ocr_loading = false;
+            return Err(e);
+        }
+        unsafe {
+            ShowWindow(self.entry, SW_HIDE);
+            EnableWindow(self.entry, 0);
+            SetFocus(self.hwnd);
+        }
+        self.s.hint = "선택한 부분만 다시 읽고 있습니다…".into();
         Ok(())
     }
     fn start_ocr(
@@ -527,16 +611,16 @@ impl App {
         let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size) else {
             return Ok(());
         };
-        if !cfg!(test) {
-            let langs = native::available_ocr_languages();
-            if !langs.is_empty() {
-                self.s.ocr_langs = langs;
-            }
+        if let Some(langs) = native::cached_ocr_languages()
+            && !langs.is_empty()
+        {
+            self.s.ocr_langs = langs;
         }
-        if boost && (w > 2048 || h > 2048) {
-            self.s.hint =
-                "작은 글자 확대는 2048 × 2048 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
-                    .into();
+        let boost_limit = (native::ocr_max_dimension() / 2).min(2048);
+        if boost && (w > boost_limit || h > boost_limit) {
+            self.s.hint = format!(
+                "작은 글자 확대는 {boost_limit} × {boost_limit} 이내에서 사용할 수 있습니다. X로 더 좁게 잘라 주세요."
+            );
             return Ok(());
         }
         let existing = if self.s.page == Page::Ocr {
@@ -544,7 +628,8 @@ impl App {
         } else {
             String::new()
         };
-        if !confirmed && (!existing.is_empty() || self.s.ocr_drafts.iter().any(|v| !v.is_empty())) {
+        // Zero-modal instant language/2× switch whenever the user has not edited the text.
+        if !confirmed && self.ocr_is_dirty(&existing) {
             self.pending_modal = Some(Modal::ConfirmOcr {
                 owner: self.hwnd,
                 tag,
@@ -554,11 +639,13 @@ impl App {
             return Ok(());
         }
         if persist_lang {
-            self.config.ocr_lang = Some(tag.clone());
+            self.config.ocr_lang = (!tag.is_empty()).then(|| tag.clone());
             self.save_config();
         }
+        self.ocr_sub_offset = None;
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag.clone();
+        self.s.layout();
         self.ocr_boosted = boost;
         self.s.ocr_boosted = boost;
         self.s.ocr_loading = true;
@@ -743,6 +830,29 @@ impl App {
             Highlight => self.s.inspect_set_mode(inspect::InspectMode::Diff, false),
             Tolerance => self.s.inspect_set_mode(inspect::InspectMode::Diff, true),
             Mark(tool) => {
+                if tool == ici::edit::Tool::Mask && self.s.tool == ici::edit::Tool::Mask {
+                    self.s.mask_match_bg = !self.s.mask_match_bg;
+                    self.show_toast(
+                        if self.s.mask_match_bg {
+                            "가림 모드: 주변 배경색 맞춤"
+                        } else {
+                            "가림 모드: 진한 단색"
+                        },
+                        false,
+                    );
+                } else if tool == ici::edit::Tool::Highlight
+                    && self.s.tool == ici::edit::Tool::Highlight
+                {
+                    self.s.highlight_spotlight = !self.s.highlight_spotlight;
+                    self.show_toast(
+                        if self.s.highlight_spotlight {
+                            "강조 모드: 주변 어둡게 (스포트라이트)"
+                        } else {
+                            "강조 모드: 테두리 강조"
+                        },
+                        false,
+                    );
+                }
                 self.s.tool = tool;
                 if tool != ici::edit::Tool::Move
                     && let Some(shot) = self.s.active_shot_mut()
@@ -758,13 +868,44 @@ impl App {
                     .position(|c| *c == self.s.ink.color)
                     .unwrap_or(0);
                 let next = (idx + 1) % colors.len();
-                self.s.ink.color = colors[next];
-                self.config.ink_color = Some(self.s.ink.color);
+                let new_color = colors[next];
+                self.s.ink.color = new_color;
+                self.config.ink_color = Some(new_color);
                 self.save_config();
+                if self.s.page == Page::Edit
+                    && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
+                    && self.s.active_shot().is_some_and(|s| s.selected().is_some())
+                {
+                    let updated = self.s.mutate_active_shot(|shot| {
+                        shot.modify_selected(|m, ink| {
+                            ink.color = new_color;
+                            if m.tool == ici::edit::Tool::Callout
+                                && let Some(txt) = m.label.as_deref()
+                            {
+                                m.stamp = draw::render_callout_stamp(txt, *ink, w, h)
+                                    .map(std::sync::Arc::new);
+                            }
+                            true
+                        })
+                    });
+                    self.s.refresh_edit_preview();
+                    if updated == Some(true) {
+                        self.show_toast(
+                            format!(
+                                "선택 표시 색 변경: {} ({}/{})",
+                                ici::marks::ink_name(new_color),
+                                next + 1,
+                                colors.len()
+                            ),
+                            false,
+                        );
+                        return Ok(());
+                    }
+                }
                 self.show_toast(
                     format!(
                         "잉크 색: {} ({}/{})",
-                        ici::marks::ink_name(self.s.ink.color),
+                        ici::marks::ink_name(new_color),
                         next + 1,
                         colors.len()
                     ),
@@ -772,13 +913,36 @@ impl App {
                 );
             }
             Weight => {
-                self.s.ink.weight = self.s.ink.weight % 3 + 1;
-                self.config.ink_weight = Some(self.s.ink.weight);
+                let new_weight = self.s.ink.weight % 3 + 1;
+                self.s.ink.weight = new_weight;
+                self.config.ink_weight = Some(new_weight);
                 self.save_config();
-                self.show_toast(
-                    format!("선 굵기 {}단계로 변경했습니다.", self.s.ink.weight),
-                    false,
-                );
+                if self.s.page == Page::Edit
+                    && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
+                    && self.s.active_shot().is_some_and(|s| s.selected().is_some())
+                {
+                    let updated = self.s.mutate_active_shot(|shot| {
+                        shot.modify_selected(|m, ink| {
+                            ink.weight = new_weight;
+                            if m.tool == ici::edit::Tool::Callout
+                                && let Some(txt) = m.label.as_deref()
+                            {
+                                m.stamp = draw::render_callout_stamp(txt, *ink, w, h)
+                                    .map(std::sync::Arc::new);
+                            }
+                            true
+                        })
+                    });
+                    self.s.refresh_edit_preview();
+                    if updated == Some(true) {
+                        self.show_toast(
+                            format!("선택 표시 굵기 {}단계로 변경했습니다.", new_weight),
+                            false,
+                        );
+                        return Ok(());
+                    }
+                }
+                self.show_toast(format!("선 굵기 {}단계로 변경했습니다.", new_weight), false);
             }
             Undo | Redo => {
                 self.swatch = None;
@@ -823,25 +987,41 @@ impl App {
             Accept if self.s.page == Page::Callout => {
                 let text = self.read_entry();
                 let at = self.s.callout_at.take().unwrap_or(Point::new(24, 24));
+                let tail = self.s.callout_tail.take();
+                let editing_idx = self.s.editing_callout_idx.take();
                 self.hide_entry();
                 if !text.trim().is_empty()
                     && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
                 {
-                    let stamp = draw::render_callout_stamp(&text, self.s.ink, w, h)
-                        .map(std::sync::Arc::new);
-                    let pos = if let Some(st) = &stamp {
-                        Point::new(
-                            (at.x - st.w / 2).clamp(0, (w - st.w).max(0)),
-                            (at.y - st.h / 2).clamp(0, (h - st.h).max(0)),
-                        )
+                    let trimmed = text.trim();
+                    if let Some(idx) = editing_idx {
+                        self.s.preview.take();
+                        if let Some(shot) = self.s.active_shot_mut() {
+                            shot.select(Some(idx));
+                            let _ = shot.modify_selected(|m, ink| {
+                                m.label = Some(trimmed.into());
+                                m.stamp = draw::render_callout_stamp(trimmed, *ink, w, h)
+                                    .map(std::sync::Arc::new);
+                                true
+                            });
+                        }
                     } else {
-                        at
-                    };
-                    self.s.preview.take();
-                    let mark = ici::edit::Mark::callout(pos, text.trim(), stamp);
-                    let ink = self.s.ink;
-                    if let Some(shot) = self.s.active_shot_mut() {
-                        shot.commit(mark, ink);
+                        let stamp = draw::render_callout_stamp(trimmed, self.s.ink, w, h)
+                            .map(std::sync::Arc::new);
+                        let pos = if let Some(st) = &stamp {
+                            Point::new(
+                                (at.x - st.w / 2).clamp(0, (w - st.w).max(0)),
+                                (at.y - st.h / 2).clamp(0, (h - st.h).max(0)),
+                            )
+                        } else {
+                            at
+                        };
+                        self.s.preview.take();
+                        let mark = ici::edit::Mark::callout_with_tail(pos, tail, trimmed, stamp);
+                        let ink = self.s.ink;
+                        if let Some(shot) = self.s.active_shot_mut() {
+                            shot.commit(mark, ink);
+                        }
                     }
                 }
                 self.s.show(Page::Edit)?;
@@ -902,6 +1082,7 @@ impl App {
                 let lang = self.s.language.clone();
                 self.start_ocr(lang, false, false, false)?
             }
+            OcrAuto => self.start_ocr(String::new(), false, false, true)?,
             OcrLang(idx) => {
                 if let Some((tag, _)) = self.s.ocr_langs.get(idx).cloned() {
                     self.start_ocr(tag, false, false, true)?
@@ -909,7 +1090,7 @@ impl App {
             }
             Boost => {
                 let lang = self.s.language.clone();
-                self.start_ocr(lang, true, false, false)?
+                self.start_ocr(lang, !self.ocr_boosted, false, false)?
             }
             Format(index) => {
                 if self.text.is_some() || index == self.s.ocr_format || index >= 4 {

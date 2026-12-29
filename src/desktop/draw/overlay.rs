@@ -358,26 +358,27 @@ impl Session {
                 );
             }
 
-            // Dual-contrast highlight for selected non-destructive mark in E mode.
+            // Dual-contrast highlight, resize handles, and Decision #4 Mask badge in E mode.
             if self.page == Page::Edit
-                && let Some(bounds) = self
-                    .active_shot()
-                    .and_then(ici::edit::Shot::selected_bounds)
+                && let Some((sel_mark, _)) =
+                    self.active_shot().and_then(ici::edit::Shot::selected_mark)
             {
+                let mut preview_mark = sel_mark.clone();
+                if self.tool == ici::edit::Tool::Move {
+                    if let Some(handle) = self.active_handle {
+                        let cur = self.zoom.map(self.view, img.bounds(), self.cursor);
+                        preview_mark.apply_handle(handle, cur, self.shift_held);
+                    } else if let Some(origin) = self.move_origin {
+                        let cur = self.zoom.map(self.view, img.bounds(), self.cursor);
+                        preview_mark.translate(cur.x - origin.x, cur.y - origin.y);
+                    }
+                }
                 let map_pt = |pt: Point| {
                     let p = source.map(pt, self.view.w, self.view.h);
                     Point::new(self.view.x + p.x, self.view.y + p.y)
                 };
-                let (dx, dy) = if self.tool == ici::edit::Tool::Move
-                    && let Some(origin) = self.move_origin
-                {
-                    let cur = self.zoom.map(self.view, img.bounds(), self.cursor);
-                    (cur.x - origin.x, cur.y - origin.y)
-                } else {
-                    (0, 0)
-                };
-                let shifted = Area::new(bounds.x + dx, bounds.y + dy, bounds.w, bounds.h);
-                if let Some(vis) = shifted.clip(source) {
+                let bounds = preview_mark.bounds(img.w.max(img.h));
+                if let Some(vis) = bounds.clip(source) {
                     let a = map_pt(Point::new(vis.x, vis.y));
                     let b = map_pt(Point::new(vis.right(), vis.bottom()));
                     let sel = Area::new(
@@ -386,50 +387,152 @@ impl Session {
                         (b.x - a.x).max(8) + 8,
                         (b.y - a.y).max(8) + 8,
                     );
-                    c.stroke_dual_rect(sel, 5.0, 2.0, INK, MINT);
+                    let border_col = if preview_mark.tool == ici::edit::Tool::Mask {
+                        super::CLICK_THROUGH_ACCENT
+                    } else {
+                        MINT
+                    };
+                    c.stroke_dual_rect(sel, 5.0, 2.0, INK, border_col);
+                }
+                // Endpoint / corner / tail resize handles in E mode.
+                if self.tool == ici::edit::Tool::Move {
+                    let hr = (px(5) as f32).max(4.5);
+                    for (_, hpt) in preview_mark.handles(img.w.max(img.h)) {
+                        if source.contains(hpt)
+                            || (hpt.x >= source.x
+                                && hpt.x <= source.right()
+                                && hpt.y >= source.y
+                                && hpt.y <= source.bottom())
+                        {
+                            let vp = map_pt(hpt);
+                            c.fill_circle(vp.x as f32, vp.y as f32, hr + 1.5, INK, 240);
+                            c.fill_circle(vp.x as f32, vp.y as f32, hr, 0xffffff, 255);
+                            c.fill_circle(vp.x as f32, vp.y as f32, hr - 2.0, MINT, 255);
+                        }
+                    }
                 }
             }
 
-            // Adaptive-luminance OCR word underlines (dark emerald on light pages, mint on dark).
+            // Target pin + leader preview for Callout drag (K) and typing (Page::Callout).
+            if self.page == Page::Edit
+                && self.tool == ici::edit::Tool::Callout
+                && let Some(down_pt) = self.down
+            {
+                let dx = (self.cursor.x - down_pt.x) as f32;
+                let dy = (self.cursor.y - down_pt.y) as f32;
+                let outline = ici::marks::outline_for(self.ink.color);
+                if dx.hypot(dy) >= 10.0 {
+                    c.stroke_capsule(
+                        (down_pt.x as f32, down_pt.y as f32),
+                        (self.cursor.x as f32, self.cursor.y as f32),
+                        3.0,
+                        outline,
+                        220,
+                    );
+                    c.stroke_capsule(
+                        (down_pt.x as f32, down_pt.y as f32),
+                        (self.cursor.x as f32, self.cursor.y as f32),
+                        1.8,
+                        self.ink.color,
+                        255,
+                    );
+                }
+                c.fill_circle(down_pt.x as f32, down_pt.y as f32, 6.5, outline, 240);
+                c.fill_circle(down_pt.x as f32, down_pt.y as f32, 4.8, self.ink.color, 255);
+            } else if self.page == Page::Callout
+                && let Some(at) = self.callout_at
+            {
+                let map_pt = |pt: Point| {
+                    let p = source.map(pt, self.view.w, self.view.h);
+                    Point::new(self.view.x + p.x, self.view.y + p.y)
+                };
+                let vp = map_pt(at);
+                let outline = ici::marks::outline_for(self.ink.color);
+                if let Some(tail) = self.callout_tail {
+                    let vt = map_pt(tail);
+                    c.stroke_capsule(
+                        (vt.x as f32, vt.y as f32),
+                        (vp.x as f32, vp.y as f32),
+                        3.0,
+                        outline,
+                        220,
+                    );
+                    c.stroke_capsule(
+                        (vt.x as f32, vt.y as f32),
+                        (vp.x as f32, vp.y as f32),
+                        1.8,
+                        self.ink.color,
+                        255,
+                    );
+                    c.fill_circle(vt.x as f32, vt.y as f32, 6.5, outline, 240);
+                    c.fill_circle(vt.x as f32, vt.y as f32, 4.8, self.ink.color, 255);
+                }
+                c.stroke_circle(vp.x as f32, vp.y as f32, 9.0, 2.0, MINT, 240);
+                c.fill_circle(vp.x as f32, vp.y as f32, 4.5, self.ink.color, 255);
+            }
+
+            // Adaptive-luminance zoom-aware OCR word underlines + selected word / drag box.
             if self.page == Page::Ocr && !self.ocr_words.is_empty() {
-                let bounds = img.bounds();
-                for word in &self.ocr_words {
-                    if let Some(vis) = word.bounds.clip(bounds) {
+                for (w_idx, word) in self.ocr_words.iter().enumerate() {
+                    if let Some(vis) = word.bounds.clip(source) {
                         let sample_pt = Point::new(
                             (vis.x + vis.w / 2).clamp(0, img.w - 1),
                             (vis.bottom() - 1).clamp(0, img.h - 1),
                         );
                         let lum = img.pixel(sample_pt).map_or(128, ici::image::luma);
-                        let (line_col, tint_alpha) = if lum >= 145 {
+                        let selected = self.ocr_selected_word == Some(w_idx);
+                        let (line_col, tint_alpha) = if selected {
+                            (super::ACCENT_A, 64)
+                        } else if lum >= 145 {
                             (MINT_DARK, 28)
                         } else {
                             (MINT, 24)
                         };
-                        let a = bounds.map(Point::new(vis.x, vis.y), self.view.w, self.view.h);
-                        let b = bounds.map(
+                        let a = source.map(Point::new(vis.x, vis.y), self.view.w, self.view.h);
+                        let b = source.map(
                             Point::new(vis.right(), vis.bottom()),
                             self.view.w,
                             self.view.h,
                         );
                         let w_px = (b.x - a.x).max(2);
                         let h_px = (b.y - a.y).max(2);
-                        c.fill_rect(
-                            Area::new(self.view.x + a.x, self.view.y + a.y, w_px, h_px),
-                            line_col,
-                            tint_alpha,
-                        );
-                        c.fill_rect(
-                            Area::new(
-                                self.view.x + a.x,
-                                (self.view.y + b.y).min(self.view.bottom() - 2),
-                                w_px,
-                                2,
-                            ),
-                            line_col,
-                            200,
-                        );
+                        let word_r = Area::new(self.view.x + a.x, self.view.y + a.y, w_px, h_px);
+                        c.fill_rect(word_r, line_col, tint_alpha);
+                        if selected {
+                            c.stroke_rounded_rect(word_r, 3.0, 1.5, MINT, 245);
+                        } else {
+                            c.fill_rect(
+                                Area::new(
+                                    self.view.x + a.x,
+                                    (self.view.y + b.y).min(self.view.bottom() - 2),
+                                    w_px,
+                                    2,
+                                ),
+                                line_col,
+                                200,
+                            );
+                        }
                     }
                 }
+            }
+            if self.page == Page::Ocr
+                && let Some(drag) = self.ocr_drag_rect
+                && let Some(vis) = drag.clip(source)
+            {
+                let a = source.map(Point::new(vis.x, vis.y), self.view.w, self.view.h);
+                let b = source.map(
+                    Point::new(vis.right(), vis.bottom()),
+                    self.view.w,
+                    self.view.h,
+                );
+                let r = Area::new(
+                    self.view.x + a.x,
+                    self.view.y + a.y,
+                    (b.x - a.x).max(2),
+                    (b.y - a.y).max(2),
+                );
+                c.fill_rect(r, MINT, 28);
+                c.stroke_dual_rect(r, 3.0, 1.5, INK, MINT);
             }
 
             if let Some((pos, horizontal, knob)) = inspect_knob {
@@ -733,6 +836,48 @@ impl Session {
             }
         });
 
+        // Decision #4: Display a clear redaction badge whenever a Mask is selected in E mode.
+        if self.page == Page::Edit
+            && self
+                .active_shot()
+                .is_some_and(ici::edit::Shot::selected_is_mask)
+        {
+            let badge_txt = "가림 영역 선택됨 · 모서리 크기 조절 · Del 삭제";
+            let bw =
+                (s.measure_line(badge_txt, px(12), true) + px(28)).min(self.view.w.max(px(180)));
+            let bh = px(26);
+            let badge = Area::new(
+                self.view.x + (self.view.w - bw) / 2,
+                self.view.y + px(10),
+                bw,
+                bh,
+            );
+            s.canvas(|c| {
+                c.fill_rounded_rect(badge, px(8) as f32, DOCK, 240);
+                c.stroke_rounded_rect(badge, px(8) as f32, 1.5, super::CLICK_THROUGH_ACCENT, 245);
+                c.fill_circle(
+                    badge.x as f32 + px(12) as f32,
+                    badge.y as f32 + badge.h as f32 * 0.5,
+                    (px(4) as f32).max(3.0),
+                    super::CLICK_THROUGH_ACCENT,
+                    255,
+                );
+            });
+            s.text(
+                Area::new(
+                    badge.x + px(20),
+                    badge.y,
+                    (badge.w - px(26)).max(1),
+                    badge.h,
+                ),
+                badge_txt,
+                px(12),
+                true,
+                PAPER,
+                LEFT,
+            );
+        }
+
         // Crisp ClearType + monospaced text pass.
         if let Some((crop, cw, ch)) = trim_preview {
             let dim = format!("{cw} × {ch} px");
@@ -1006,17 +1151,31 @@ impl Session {
                 )
             } else if self.tool == ici::edit::Tool::Move {
                 if shot.selected().is_some() {
-                    "드래그 또는 방향키로 이동  ·  Delete 삭제  ·  Z 되돌리기".into()
+                    "드래그·모서리 조절·방향키 이동  ·  V/W 색·굵기  ·  Ctrl+D 복제  ·  Del 삭제"
+                        .into()
                 } else {
-                    "이미지의 표시를 클릭해 선택 · 이동 · 삭제하세요.".into()
+                    "표시를 클릭해 선택 · 더블클릭 말풍선 재편집 · Ctrl+D 복제".into()
+                }
+            } else if self.tool == ici::edit::Tool::Mask {
+                if self.mask_match_bg {
+                    "가림(배경색 맞춤)  ·  R 다시 누르면 진한 단색  ·  내부 픽셀 완전 제거".into()
+                } else {
+                    "가림(진한 단색)  ·  R 다시 누르면 주변 배경색 맞춤  ·  Alt+드래그 즉석 전환"
+                        .into()
+                }
+            } else if self.tool == ici::edit::Tool::Highlight {
+                if self.highlight_spotlight {
+                    "강조(주변 어둡게)  ·  B 다시 누르면 테두리 강조  ·  Shift 정사각형".into()
+                } else {
+                    "강조(테두리)  ·  B 다시 누르면 스포트라이트  ·  Alt+드래그 즉석 전환".into()
                 }
             } else if self.tool == ici::edit::Tool::Callout {
-                "이미지 위 원하는 곳을 클릭해 말풍선 문구를 입력하세요.".into()
+                "클릭해 말풍선 배치  ·  대상에서 드래그하면 지시선 말풍선".into()
             } else if self.tool == ici::edit::Tool::Ruler {
                 if let Some(mark) = self.drag_mark() {
                     ici::edit::ruler_summary(mark.a, mark.b)
                 } else {
-                    "드래그로 거리 측정  ·  빈 공간 클릭으로 자동 간격 측정  ·  Shift 수평/수직"
+                    "드래그(대각선 L자 치수)  ·  클릭 자동 간격(Alt+클릭 축 전환)  ·  Shift 직선"
                         .into()
                 }
             } else if self.tool == ici::edit::Tool::Marker {
@@ -1223,6 +1382,7 @@ impl Session {
             Action::Mark(tool) => self.tool == tool,
             Action::Format(i) => self.ocr_format == i,
             Action::Boost => self.ocr_boosted,
+            Action::OcrAuto => self.language.is_empty(),
             Action::OcrLang(idx) => self
                 .ocr_langs
                 .get(idx)
