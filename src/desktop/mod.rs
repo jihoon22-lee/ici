@@ -273,7 +273,7 @@ impl Drop for App {
                 DeleteObject(self.entry_font);
             }
             if !self.entry_bg_brush.is_null() {
-                ENTRY_BRUSH.with(|c| c.set(null_mut()));
+                let _ = ENTRY_BRUSH.try_with(|c| c.set(null_mut()));
                 DeleteObject(self.entry_bg_brush);
             }
         }

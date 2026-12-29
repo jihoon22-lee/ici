@@ -982,7 +982,7 @@ impl App {
             }
             Page::Edit if self.s.shots.len() == 2 => self.resume()?,
             Page::Inspect => self.s.show(Page::Pair)?,
-            Page::Pair => self.s.edit_shot(1, true)?,
+            Page::Pair => self.s.edit_shot(1, false)?,
             _ => self.finish(),
         }
         Ok(())
