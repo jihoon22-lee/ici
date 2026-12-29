@@ -1,6 +1,6 @@
-//! Owned 32-bit DIB surface with cached ClearType GDI fonts and fast SDF pixel access.
+//! Owned 32-bit DIB surface with cached ClearType/monospaced GDI fonts and fast SDF pixel access.
 use super::super::wide;
-use super::{colorref, font, info};
+use super::{colorref, font, font_antialiased, info, mono_font};
 use ici::{
     canvas::Canvas,
     image::{Area, Image},
@@ -11,6 +11,15 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FontKind {
+    Normal,
+    Bold,
+    Mono,
+    MonoBold,
+    AntiAliasedBold,
+}
+
 /// Owns one top-down, 32-bit bitmap and its memory DC. No stock object is freed.
 pub struct Surface {
     pub(super) dc: HDC,
@@ -18,7 +27,7 @@ pub struct Surface {
     prev: HGDIOBJ,
     bits: *mut u32,
     editing: Cell<bool>,
-    fonts: std::cell::RefCell<Vec<(i32, bool, HFONT)>>,
+    fonts: std::cell::RefCell<Vec<(i32, FontKind, HFONT)>>,
     pub w: i32,
     pub h: i32,
 }
@@ -155,32 +164,36 @@ impl Surface {
         }
     }
 
-    pub fn frame(&self, a: Area, c: u32, t: i32) {
-        self.rect(Area::new(a.x - t, a.y - t, a.w + 2 * t, t), c, 0);
-        self.rect(Area::new(a.x - t, a.bottom(), a.w + 2 * t, t), c, 0);
-        self.rect(Area::new(a.x - t, a.y, t, a.h), c, 0);
-        self.rect(Area::new(a.right(), a.y, t, a.h), c, 0);
-    }
-
-    fn cached_font(&self, size: i32, bold: bool) -> HFONT {
+    fn cached_font(&self, size: i32, kind: FontKind) -> HFONT {
         let mut fonts = self.fonts.borrow_mut();
         if let Some((_, _, handle)) = fonts
             .iter()
-            .find(|(height, weight, _)| *height == size && *weight == bold)
+            .find(|(height, k, _)| *height == size && *k == kind)
         {
             *handle
         } else {
-            let handle = font(size, bold);
+            let handle = match kind {
+                FontKind::Normal => font(size, false),
+                FontKind::Bold => font(size, true),
+                FontKind::Mono => mono_font(size, false),
+                FontKind::MonoBold => mono_font(size, true),
+                FontKind::AntiAliasedBold => font_antialiased(size, true),
+            };
             if !handle.is_null() {
-                fonts.push((size, bold, handle));
+                fonts.push((size, kind, handle));
             }
             handle
         }
     }
 
     pub fn measure_text(&self, s: &str, size: i32, bold: bool, max_w: i32) -> (i32, i32) {
+        let kind = if bold {
+            FontKind::Bold
+        } else {
+            FontKind::Normal
+        };
         unsafe {
-            let old = SelectObject(self.dc, self.cached_font(size, bold));
+            let old = SelectObject(self.dc, self.cached_font(size, kind));
             let mut rect = RECT {
                 left: 0,
                 top: 0,
@@ -202,9 +215,43 @@ impl Surface {
         }
     }
 
-    pub fn text(&self, a: Area, s: &str, size: i32, bold: bool, rgb: u32, align: u32) -> i32 {
+    pub fn measure_line(&self, s: &str, size: i32, bold: bool) -> i32 {
+        let kind = if bold {
+            FontKind::Bold
+        } else {
+            FontKind::Normal
+        };
         unsafe {
-            let old = SelectObject(self.dc, self.cached_font(size, bold));
+            let old = SelectObject(self.dc, self.cached_font(size, kind));
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 8000,
+                bottom: size * 2,
+            };
+            DrawTextW(
+                self.dc,
+                wide(s).as_ptr(),
+                -1,
+                &mut rect,
+                DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+            (rect.right - rect.left).max(8)
+        }
+    }
+
+    fn draw_text_with(
+        &self,
+        a: Area,
+        s: &str,
+        size: i32,
+        kind: FontKind,
+        rgb: u32,
+        align: u32,
+    ) -> i32 {
+        unsafe {
+            let old = SelectObject(self.dc, self.cached_font(size, kind));
             SetTextColor(self.dc, colorref(rgb));
             let mut rect = RECT {
                 left: a.x,
@@ -239,6 +286,40 @@ impl Surface {
             SelectObject(self.dc, old);
             n
         }
+    }
+
+    pub fn text(&self, a: Area, s: &str, size: i32, bold: bool, rgb: u32, align: u32) -> i32 {
+        self.draw_text_with(
+            a,
+            s,
+            size,
+            if bold {
+                FontKind::Bold
+            } else {
+                FontKind::Normal
+            },
+            rgb,
+            align,
+        )
+    }
+
+    pub fn mono_text(&self, a: Area, s: &str, size: i32, bold: bool, rgb: u32, align: u32) -> i32 {
+        self.draw_text_with(
+            a,
+            s,
+            size,
+            if bold {
+                FontKind::MonoBold
+            } else {
+                FontKind::Mono
+            },
+            rgb,
+            align,
+        )
+    }
+
+    pub fn text_aa(&self, a: Area, s: &str, size: i32, rgb: u32, align: u32) -> i32 {
+        self.draw_text_with(a, s, size, FontKind::AntiAliasedBold, rgb, align)
     }
 
     pub fn blit(&self, img: &Image, a: Area) {

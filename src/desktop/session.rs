@@ -139,6 +139,10 @@ pub struct Session {
     pub toast: Option<(String, bool)>,
     pub swatch: Option<u32>,
     pub show_help: bool,
+    pub focused_btn: Option<usize>,
+    pub select_chips: [(Area, Quick); 4],
+    pub ocr_loading: bool,
+    pub ocr_boosted: bool,
     pub entry: Area,
     pub entry_frame: Area,
     pub scale: f64,
@@ -189,6 +193,15 @@ impl Default for Session {
             toast: None,
             swatch: None,
             show_help: false,
+            focused_btn: None,
+            select_chips: [
+                (Area::default(), Quick::Edit),
+                (Area::default(), Quick::Copy),
+                (Area::default(), Quick::Text),
+                (Area::default(), Quick::Pin),
+            ],
+            ocr_loading: false,
+            ocr_boosted: false,
             entry: Area::default(),
             entry_frame: Area::default(),
             scale: 1.,
@@ -255,6 +268,7 @@ impl Session {
         self.toast = None;
         self.swatch = None;
         self.show_help = false;
+        self.focused_btn = None;
         self.layout()
     }
     pub fn nudge(&mut self, dx: i32, dy: i32) {
@@ -561,6 +575,7 @@ impl Session {
         self.page = page;
         self.hint.clear();
         self.show_help = false;
+        self.focused_btn = None;
         self.layout();
         Ok(())
     }
@@ -626,6 +641,55 @@ impl Session {
             .find(|b| b.area.contains(p))
             .map(|b| b.action)
     }
+    pub fn select_chip_hit(&self, p: Point) -> Option<Quick> {
+        if self.page != Page::Select
+            || !self.shots.is_empty()
+            || self.down.is_some()
+            || self.match_size
+            || self.show_help
+        {
+            return None;
+        }
+        self.select_chips
+            .iter()
+            .find(|(a, _)| a.contains(p))
+            .map(|&(_, q)| q)
+    }
+    pub fn cycle_focus(&mut self, backwards: bool) {
+        if self.buttons.is_empty() {
+            self.focused_btn = None;
+            return;
+        }
+        let len = self.buttons.len();
+        let start = match self.focused_btn {
+            Some(i) if i < len => {
+                if backwards {
+                    (i + len - 1) % len
+                } else {
+                    (i + 1) % len
+                }
+            }
+            _ => {
+                if backwards {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        for step in 0..len {
+            let idx = if backwards {
+                (start + len - step) % len
+            } else {
+                (start + step) % len
+            };
+            if self.is_enabled(self.buttons[idx].action) {
+                self.focused_btn = Some(idx);
+                return;
+            }
+        }
+        self.focused_btn = None;
+    }
     pub fn is_input(&self) -> bool {
         matches!(self.page, Page::Ocr | Page::Note | Page::Callout)
     }
@@ -640,6 +704,19 @@ impl Session {
         }
         if self.page == Page::Select {
             let full = Area::new(0, 0, w, h);
+            let chip_w = self.px(78).min((w - self.px(44)) / 4).max(self.px(52));
+            let chip_h = self.px(30);
+            let chip_gap = self.px(5);
+            let total_w = chip_w * 4 + chip_gap * 3;
+            let start_x = (w - total_w) / 2;
+            let y = self.px(16);
+            let modes = [Quick::Edit, Quick::Copy, Quick::Text, Quick::Pin];
+            for (i, mode) in modes.into_iter().enumerate() {
+                self.select_chips[i] = (
+                    Area::new(start_x + i as i32 * (chip_w + chip_gap), y, chip_w, chip_h),
+                    mode,
+                );
+            }
             let Some(img) = self.input.as_ref() else {
                 return;
             };
@@ -654,6 +731,8 @@ impl Session {
         let mut groups: Vec<Vec<Spec>> = vec![];
         match self.page {
             Page::Edit => {
+                // Decision #2: 8 drawing tools + ink color (V) & weight (W) unified on row 1;
+                // Trim (X) moves to row 2 so top-right chrome shrinks cleanly from 6 -> 4 buttons.
                 groups.push(vec![
                     ("선택", "E", Some(Icon::Move), Mark(Tool::Move)),
                     ("화살표", "A", Some(Icon::Arrow), Mark(Tool::Arrow)),
@@ -663,11 +742,13 @@ impl Session {
                     ("번호", "N", Some(Icon::Number), Mark(Tool::Number)),
                     ("말풍선", "K", Some(Icon::Callout), Mark(Tool::Callout)),
                     ("측정", "G", Some(Icon::Ruler), Mark(Tool::Ruler)),
-                    ("자르기", "X", Some(Icon::Trim), Mark(Tool::Trim)),
+                    ("색", "V", None, InkColor),
+                    ("선", "W", None, Weight),
                 ]);
                 groups.push(if self.shots.len() == 2 {
                     vec![
                         ("나란히 보기", "↵", Some(Icon::Accept), Accept),
+                        ("자르기", "X", Some(Icon::Trim), Mark(Tool::Trim)),
                         ("참고 취소", "", Some(Icon::Back), Back),
                         ("취소", "Z", Some(Icon::Undo), Undo),
                         ("다시", "Y", Some(Icon::Redo), Redo),
@@ -679,6 +760,7 @@ impl Session {
                         ("고정", "P", Some(Icon::Pin), Pin),
                         ("메모", "M", Some(Icon::Note), Note),
                         ("참고 +", "F", Some(Icon::Reference), Reference),
+                        ("자르기", "X", Some(Icon::Trim), Mark(Tool::Trim)),
                         ("PNG", "S", Some(Icon::Save), Save),
                         ("취소", "Z", Some(Icon::Undo), Undo),
                         ("다시", "Y", Some(Icon::Redo), Redo),
@@ -698,8 +780,8 @@ impl Session {
                 groups.push(intents);
                 groups.push(vec![
                     ("복사", "↵", Some(Icon::Copy), Copy),
-                    ("문장 복사", "", Some(Icon::Text), Text),
-                    ("A ↔ B", "", Some(Icon::Swap), Swap),
+                    ("문장 복사", "T", Some(Icon::Text), Text),
+                    ("A ↔ B", "X", Some(Icon::Swap), Swap),
                     ("배치", "L", Some(Icon::StackLayout), PairLayout),
                     ("메모", "M", Some(Icon::Note), Note),
                     ("PNG", "S", Some(Icon::Save), Save),
@@ -708,14 +790,14 @@ impl Session {
             }
             Page::Inspect => {
                 let mut modes: Vec<Spec> = vec![
-                    ("분할 보기", "", Some(Icon::Split), Split),
+                    ("분할 보기", "V", Some(Icon::Split), Split),
                     ("겹쳐 보기", "O", Some(Icon::Onion), Onion),
                     ("번갈아", "F", Some(Icon::Flicker), Flicker),
                 ];
                 if self.inspect.as_ref().is_some_and(|i| i.exact) {
                     modes.extend([
-                        ("차이 보기", "␣", Some(Icon::Diff), Highlight),
-                        ("허용차", "", Some(Icon::Tolerance), Tolerance),
+                        ("차이 보기", "D", Some(Icon::Diff), Highlight),
+                        ("허용차", "T", Some(Icon::Tolerance), Tolerance),
                         ("자동 맞춤", "G", Some(Icon::Align), AutoAlign),
                     ]);
                 }
@@ -729,13 +811,13 @@ impl Session {
             }
             Page::Ocr => {
                 groups.push(vec![
-                    ("원문", "1", None, Format(0)),
-                    ("한 줄", "2", None, Format(1)),
-                    ("표 · TSV", "3", None, Format(2)),
-                    ("Markdown", "4", None, Format(3)),
-                    ("작은 글씨 2×", "", Some(Icon::Boost), Boost),
+                    ("원문", "^1", None, Format(0)),
+                    ("한 줄", "^2", None, Format(1)),
+                    ("표 · TSV", "^3", None, Format(2)),
+                    ("Markdown", "^4", None, Format(3)),
+                    ("작은 글씨 2×", "^B", Some(Icon::Boost), Boost),
                 ]);
-                let mut row2: Vec<Spec> = vec![("글자 복사", "↵", Some(Icon::Copy), Copy)];
+                let mut row2: Vec<Spec> = vec![("글자 복사", "^↵", Some(Icon::Copy), Copy)];
                 for i in 0..self.ocr_langs.len().min(3) {
                     row2.push(("", "", None, OcrLang(i)));
                 }
@@ -743,9 +825,10 @@ impl Session {
                 groups.push(row2)
             }
             Page::Note => groups.push(vec![
-                ("메모 적용", "↵", Some(Icon::Accept), Accept),
+                ("메모 적용", "^↵", Some(Icon::Accept), Accept),
                 ("취소", "", Some(Icon::Back), Back),
             ]),
+            // Decision #3: plain Enter immediately places a callout.
             Page::Callout => groups.push(vec![
                 ("말풍선 배치", "↵", Some(Icon::Accept), Accept),
                 ("취소", "", Some(Icon::Back), Back),
@@ -758,11 +841,90 @@ impl Session {
         let dock_pad_y = self.px(5);
         let row_pitch = btn_h + dock_pad_y * 2 + self.px(6);
         let bottom = h - self.px(44) - groups.len() as i32 * row_pitch;
+        let max_row_w = (w - self.px(36)).max(self.px(240));
+        let logical_text_dp = |s: &str| -> i32 {
+            s.chars()
+                .map(|ch| {
+                    if ch.is_ascii() {
+                        8
+                    } else if matches!(ch, '·' | '×' | '↔') {
+                        10
+                    } else {
+                        14
+                    }
+                })
+                .sum()
+        };
         for (j, buttons) in groups.iter().enumerate() {
             let count = buttons.len() as i32;
-            let width = ((w - self.px(52)) / count - gap).min(self.px(152));
-            let row_w = count * width + (count - 1) * gap;
-            let row_x = (w - row_w) / 2;
+            let extra_gap =
+                if self.page == Page::Edit && ((j == 0 && count >= 10) || (j == 1 && count >= 5)) {
+                    self.px(8)
+                } else {
+                    0
+                };
+            let sep_index = if self.page == Page::Edit && j == 0 {
+                Some(8usize)
+            } else if self.page == Page::Edit && j == 1 {
+                Some(buttons.len().saturating_sub(2))
+            } else {
+                None
+            };
+            let ideal: Vec<i32> = buttons
+                .iter()
+                .map(|&(label, shortcut, icon, action)| {
+                    let dyn_label = match action {
+                        OcrLang(idx) => self
+                            .ocr_langs
+                            .get(idx)
+                            .map(|(_, l)| l.as_str())
+                            .unwrap_or("언어"),
+                        Tolerance => "허용차 24",
+                        _ => label,
+                    };
+                    let icon_dp = if icon.is_some() || matches!(action, InkColor | Weight) {
+                        24
+                    } else {
+                        4
+                    };
+                    let key_dp = if shortcut.is_empty() {
+                        0
+                    } else {
+                        (shortcut.chars().count() as i32 * 7 + 16).clamp(24, 42)
+                    };
+                    let dp = (icon_dp + logical_text_dp(dyn_label) + key_dp + 18).clamp(64, 168);
+                    self.px(dp)
+                })
+                .collect();
+            let total_gaps = (count - 1).max(0) * gap + extra_gap;
+            let sum_ideal: i32 = ideal.iter().sum();
+            let avail = (max_row_w - total_gaps).max(count * 24);
+            let widths: Vec<i32> = if sum_ideal <= avail {
+                ideal
+            } else {
+                // Proportional shrink so labels stay balanced on 150-250% DPI or portrait displays.
+                let mut scaled: Vec<i32> = ideal
+                    .iter()
+                    .map(|&bw| {
+                        ((bw as i64 * avail as i64) / sum_ideal.max(1) as i64).max(24) as i32
+                    })
+                    .collect();
+                let mut cur_sum: i32 = scaled.iter().sum();
+                while cur_sum > avail {
+                    if let Some(max_slot) = scaled.iter_mut().max() {
+                        if *max_slot <= 24 {
+                            break;
+                        }
+                        *max_slot -= 1;
+                        cur_sum -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                scaled
+            };
+            let row_w = widths.iter().sum::<i32>() + total_gaps;
+            let row_x = ((w - row_w) / 2).max(self.px(12));
             let row_y = bottom + row_pitch * j as i32 + dock_pad_y;
             self.docks.push(Area::new(
                 (row_x - dock_pad_x).max(self.px(8)),
@@ -770,8 +932,14 @@ impl Session {
                 (row_w + dock_pad_x * 2).min(w - self.px(16)),
                 btn_h + dock_pad_y * 2,
             ));
-            for (i, &(label, shortcut, icon, action)) in buttons.iter().enumerate() {
-                let area = Area::new(row_x + (width + gap) * i as i32, row_y, width, btn_h);
+            let mut x = row_x;
+            for (i, (&(label, shortcut, icon, action), bw)) in
+                buttons.iter().zip(widths).enumerate()
+            {
+                if sep_index == Some(i) {
+                    x += extra_gap;
+                }
+                let area = Area::new(x, row_y, bw, btn_h);
                 self.buttons.push(Button {
                     area,
                     label,
@@ -779,6 +947,7 @@ impl Session {
                     icon,
                     action,
                 });
+                x += bw + gap;
             }
         }
         let scale = self.scale;
@@ -811,14 +980,12 @@ impl Session {
             Close,
             106,
         );
-        push_top("", "F1", Some(Icon::Help), Help, 54);
+        push_top("", "F1", Some(Icon::Help), Help, 56);
         if self.page == Page::Edit {
-            push_top("추출", "C", Some(Icon::Pipette), Color, 106);
-            push_top("선", "W", None, Weight, 74);
-            push_top("색", "V", None, InkColor, 74);
-            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 74);
+            push_top("추출", "C", Some(Icon::Pipette), Color, 126);
+            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 84);
         } else if self.page == Page::Inspect {
-            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 74);
+            push_top("배율", "", Some(Icon::Zoom), ZoomCycle, 84);
         }
         let top = self.px(68);
         let mut space = Area::new(
@@ -827,10 +994,43 @@ impl Session {
             w - self.px(56),
             bottom - top - self.px(20),
         );
+        let Some(pic) = self.preview.as_ref() else {
+            self.entry_frame = Area::default();
+            return;
+        };
         if self.is_input() {
-            let entry_h = (space.h / 3).clamp(self.px(84), self.px(250));
-            let frame = Area::new(space.x, space.bottom() - entry_h, space.w, entry_h);
             let pad = self.px(8).max(4);
+            let side_by_side = self.page == Page::Ocr
+                && space.w >= self.px(1080)
+                && (pic.h as f64 / pic.w.max(1) as f64) > 0.65;
+            if side_by_side {
+                let split_gap = self.px(20);
+                let left_w = ((space.w - split_gap) * 52) / 100;
+                let right_w = (space.w - split_gap - left_w).min(self.px(760));
+                let left_space = Area::new(space.x, space.y, left_w, space.h);
+                let frame = Area::new(left_space.right() + split_gap, space.y, right_w, space.h);
+                self.entry_frame = frame;
+                self.entry = Area::new(
+                    frame.x + pad,
+                    frame.y + pad,
+                    (frame.w - pad * 2).max(1),
+                    (frame.h - pad * 2).max(1),
+                );
+                self.view = left_space.fit(pic.w, pic.h, 2.);
+                return;
+            }
+            let entry_h = if self.page == Page::Callout {
+                self.px(58).min((space.h / 3).max(self.px(44)))
+            } else {
+                (space.h / 3).clamp(self.px(84), self.px(250))
+            };
+            let max_entry_w = if self.page == Page::Callout {
+                self.px(640).min(space.w)
+            } else {
+                self.px(960).min(space.w)
+            };
+            let frame_x = space.x + (space.w - max_entry_w) / 2;
+            let frame = Area::new(frame_x, space.bottom() - entry_h, max_entry_w, entry_h);
             self.entry_frame = frame;
             self.entry = Area::new(
                 frame.x + pad,
@@ -842,9 +1042,6 @@ impl Session {
         } else {
             self.entry_frame = Area::default();
         }
-        let Some(pic) = self.preview.as_ref() else {
-            return;
-        };
         self.view = space.fit(pic.w, pic.h, 2.);
     }
 }
@@ -890,7 +1087,9 @@ mod layout_tests {
             (1280, 720, 120),
             (1366, 768, 144),
             (1920, 1080, 192),
+            (1920, 1080, 240),
             (1080, 1920, 144),
+            (3440, 1440, 96),
         ] {
             let display = Area::new(-w, -h, w, h);
             let mut s = Session::default();

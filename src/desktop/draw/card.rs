@@ -1,5 +1,8 @@
 //! Exportable A/B handoff cards (adaptive horizontal/vertical layout) and callout stamps.
-use super::{CENTER, INK, LEFT, PAPER, RIGHT, Surface};
+use super::{
+    ACCENT_A, ACCENT_B, CARD_BORDER, CARD_BRAND_FG, CARD_FRAME_BG, CARD_SUBTITLE_FG, CENTER, INK,
+    LEFT, PAPER, RIGHT, Surface,
+};
 use ici::image::{Area, Image};
 use windows_sys::Win32::Graphics::Gdi::{DT_CALCRECT, DT_EDITCONTROL, DT_WORDBREAK};
 
@@ -11,7 +14,7 @@ pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String
 }
 
 struct CardSlot<'a> {
-    badge: Area,
+    badge: Option<Area>,
     label_area: Area,
     frame: Area,
     tag: &'static str,
@@ -26,8 +29,9 @@ struct CardMetrics {
     badge_radius: f32,
     frame_radius: f32,
     badge_font: i32,
-    brand_font: i32,
     req_font: i32,
+    sub_font: i32,
+    connector: Option<(i32, i32)>,
 }
 
 pub fn card_with_layout(
@@ -37,7 +41,9 @@ pub fn card_with_layout(
     vertical: bool,
 ) -> Result<Image, String> {
     let max_scale = |img: &Image| if img.w.max(img.h) < 320 { 1.5 } else { 1.0 };
-    let pad = 36;
+    let pad = 32;
+    let header_h = 38;
+    let header_to_frame = 16;
     let err = "이미지 생성에 필요한 메모리가 부족합니다.";
     let style = DT_WORDBREAK | DT_EDITCONTROL;
 
@@ -51,143 +57,205 @@ pub fn card_with_layout(
         };
         let ha = fit_h(a);
         let hb = fit_h(b_img);
-        let y_a = 88;
-        let y_b_header = y_a + ha + 28;
-        let y_b = y_b_header + 54;
+        let y_a_hdr = 24;
+        let y_a = y_a_hdr + header_h + header_to_frame;
+        let y_b_hdr = y_a + ha + 28;
+        let y_b = y_b_hdr + header_h + header_to_frame;
         (
             CardMetrics {
                 w: col + pad * 2,
-                text_top: y_b + hb + 36,
+                text_top: y_b + hb + 30,
                 badge_radius: 10.0,
                 frame_radius: 12.0,
-                badge_font: 24,
-                brand_font: 28,
-                req_font: 30,
+                badge_font: 22,
+                req_font: 28,
+                sub_font: 23,
+                connector: None,
             },
             vec![
                 CardSlot {
-                    badge: Area::new(pad, 24, 40, 40),
-                    label_area: Area::new(pad + 54, 24, col - 140, 40),
+                    badge: Some(Area::new(pad, y_a_hdr, header_h, header_h)),
+                    label_area: Area::new(pad + header_h + 12, y_a_hdr, col - 140, header_h),
                     frame: Area::new(pad, y_a, col, ha),
                     tag: "A",
                     title: "대상 화면",
-                    accent: 0x5943dd,
+                    accent: ACCENT_A,
                     img: a,
                 },
                 CardSlot {
-                    badge: Area::new(pad, y_b_header, 40, 40),
-                    label_area: Area::new(pad + 54, y_b_header, col - 140, 40),
+                    badge: Some(Area::new(pad, y_b_hdr, header_h, header_h)),
+                    label_area: Area::new(pad + header_h + 12, y_b_hdr, col - 140, header_h),
                     frame: Area::new(pad, y_b, col, hb),
                     tag: "B",
                     title: "참고 화면",
-                    accent: 0x00775e,
+                    accent: ACCENT_B,
                     img: b_img,
                 },
             ],
         )
-    } else {
-        let pair = b.is_some();
-        let col = match b {
-            Some(b_img) => a.w.max(b_img.w).clamp(460, 740),
-            None => a.w.clamp(640, 1440),
-        };
-        let gap = 36;
+    } else if let Some(b_img) = b {
+        let col = a.w.max(b_img.w).clamp(460, 740);
+        let gap = 40;
         let media_h = |i: &Image| {
             let s = (col as f64 / i.w.max(1) as f64).min(max_scale(i));
             (i.h as f64 * s).round() as i32
         };
-        let h = media_h(a).max(b.map_or(0, media_h)).clamp(180, 1080);
-        let slots = std::iter::once(a)
-            .chain(b)
+        let h = media_h(a).max(media_h(b_img)).clamp(180, 1080);
+        let y_hdr = 24;
+        let y_frame = y_hdr + header_h + header_to_frame;
+        let slots = [a, b_img]
+            .into_iter()
             .enumerate()
             .map(|(index, img)| {
                 let x = pad + index as i32 * (col + gap);
                 CardSlot {
-                    badge: Area::new(x, 24, 42, 42),
-                    label_area: Area::new(x + 56, 24, col - 140, 42),
-                    frame: Area::new(x, 86, col, h),
+                    badge: Some(Area::new(x, y_hdr, header_h, header_h)),
+                    label_area: Area::new(x + header_h + 12, y_hdr, col - 140, header_h),
+                    frame: Area::new(x, y_frame, col, h),
                     tag: if index == 0 { "A" } else { "B" },
                     title: if index == 0 {
                         "대상 화면"
                     } else {
                         "참고 화면"
                     },
-                    accent: if index == 0 { 0x5943dd } else { 0x00775e },
+                    accent: if index == 0 { ACCENT_A } else { ACCENT_B },
                     img,
                 }
             })
             .collect();
         (
             CardMetrics {
-                w: if pair {
-                    col * 2 + pad * 2 + gap
-                } else {
-                    col + pad * 2
-                },
-                text_top: 88 + h + 36,
-                badge_radius: 11.0,
-                frame_radius: 13.0,
-                badge_font: 25,
-                brand_font: 29,
-                req_font: 31,
+                w: col * 2 + pad * 2 + gap,
+                text_top: y_frame + h + 30,
+                badge_radius: 10.0,
+                frame_radius: 12.0,
+                badge_font: 22,
+                req_font: 29,
+                sub_font: 24,
+                connector: Some((pad + col + gap / 2, y_frame + h / 2)),
             },
             slots,
+        )
+    } else {
+        // Single-shot memo card: omit [A] badge/header completely for a clean handoff card.
+        let col = a.w.clamp(640, 1440);
+        let s = (col as f64 / a.w.max(1) as f64).min(max_scale(a));
+        let h = ((a.h as f64 * s).round() as i32).clamp(180, 1080);
+        let y_frame = pad;
+        (
+            CardMetrics {
+                w: col + pad * 2,
+                text_top: y_frame + h + 28,
+                badge_radius: 10.0,
+                frame_radius: 12.0,
+                badge_font: 22,
+                req_font: 28,
+                sub_font: 23,
+                connector: None,
+            },
+            vec![CardSlot {
+                badge: None,
+                label_area: Area::default(),
+                frame: Area::new(pad, y_frame, col, h),
+                tag: "",
+                title: "",
+                accent: ACCENT_A,
+                img: a,
+            }],
         )
     };
 
     let w = metrics.w;
-    let text_box = Area::new(pad, metrics.text_top, w - pad * 2, 5000);
-    let text_h = if request.trim().is_empty() {
+    let trimmed = request.trim();
+    let (primary_line, secondary_lines) = if let Some((first, rest)) = trimmed.split_once('\n') {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            (first.trim(), "")
+        } else {
+            (first.trim(), rest)
+        }
+    } else {
+        (trimmed, "")
+    };
+
+    let text_w = (w - pad * 2 - 64).max(160);
+    let measure_surf = Surface::new(1, 1).ok_or(err)?;
+    let primary_h = if primary_line.is_empty() {
         0
     } else {
-        Surface::new(1, 1).ok_or(err)?.text(
-            text_box,
-            request,
+        measure_surf.text(
+            Area::new(pad, metrics.text_top, text_w, 4000),
+            primary_line,
             metrics.req_font,
             true,
             INK,
             style | DT_CALCRECT,
         )
     };
-    let total_h = if text_h > 0 {
-        metrics.text_top + text_h + 34
+    let secondary_h = if secondary_lines.is_empty() {
+        0
     } else {
-        metrics.text_top
+        measure_surf.text(
+            Area::new(pad, metrics.text_top, text_w, 4000),
+            secondary_lines,
+            metrics.sub_font,
+            false,
+            CARD_SUBTITLE_FG,
+            style | DT_CALCRECT,
+        )
+    };
+    let text_gap = if primary_h > 0 && secondary_h > 0 {
+        8
+    } else {
+        0
+    };
+    let text_h = primary_h + text_gap + secondary_h;
+    let total_h = if text_h > 0 {
+        metrics.text_top + text_h + 30
+    } else {
+        metrics.text_top + 16
     };
     let surface = Surface::new(w, total_h).ok_or(err)?;
     surface.rect(Area::new(0, 0, w, surface.h), PAPER, 0);
     surface.canvas(|c| {
-        c.stroke_rounded_rect(Area::new(0, 0, w, surface.h), 0.0, 2.0, 0xd8ddd5, 255);
+        c.stroke_rounded_rect(Area::new(0, 0, w, surface.h), 0.0, 2.0, CARD_BORDER, 255);
         for slot in &slots {
-            c.fill_rounded_rect(slot.badge, metrics.badge_radius, slot.accent, 255);
-            c.fill_rounded_rect(slot.frame, metrics.frame_radius, 0xffffff, 255);
-            c.stroke_rounded_rect(slot.frame, metrics.frame_radius, 1.5, 0xd8ddd5, 255);
+            if let Some(badge) = slot.badge {
+                c.fill_rounded_rect(badge, metrics.badge_radius, slot.accent, 255);
+            }
+            c.fill_rounded_rect(slot.frame, metrics.frame_radius, CARD_FRAME_BG, 255);
+            c.stroke_rounded_rect(slot.frame, metrics.frame_radius, 1.5, CARD_BORDER, 255);
+        }
+        if let Some((cx, cy)) = metrics.connector {
+            c.fill_circle(cx as f32, cy as f32, 16.0, PAPER, 255);
+            c.stroke_rounded_rect(
+                Area::new(cx - 16, cy - 16, 32, 32),
+                16.0,
+                1.5,
+                CARD_BORDER,
+                255,
+            );
         }
         if text_h > 0 {
             c.fill_rect(
-                Area::new(pad, metrics.text_top - 16, w - pad * 2, 1),
-                0xd8ddd5,
+                Area::new(pad, metrics.text_top - 14, w - pad * 2, 1),
+                CARD_BORDER,
                 255,
             );
         }
     });
     for slot in &slots {
-        surface.text(
-            slot.badge,
-            slot.tag,
-            metrics.badge_font,
-            true,
-            0xffffff,
-            CENTER,
-        );
-        surface.text(
-            slot.label_area,
-            slot.title,
-            metrics.badge_font,
-            true,
-            INK,
-            LEFT,
-        );
+        if let Some(badge) = slot.badge {
+            surface.text(badge, slot.tag, metrics.badge_font, true, 0xffffff, CENTER);
+            surface.text(
+                slot.label_area,
+                slot.title,
+                metrics.badge_font,
+                true,
+                INK,
+                LEFT,
+            );
+        }
         let inner = Area::new(
             slot.frame.x + 8,
             slot.frame.y + 8,
@@ -199,57 +267,90 @@ pub fn card_with_layout(
             inner.fit(slot.img.w, slot.img.h, max_scale(slot.img)),
         );
     }
+    if let Some((cx, cy)) = metrics.connector {
+        surface.text(
+            Area::new(cx - 16, cy - 16, 32, 32),
+            "→",
+            20,
+            true,
+            CARD_BRAND_FG,
+            CENTER,
+        );
+    }
+    if primary_h > 0 {
+        surface.text(
+            Area::new(pad, metrics.text_top, text_w, primary_h + 12),
+            primary_line,
+            metrics.req_font,
+            true,
+            INK,
+            style,
+        );
+    }
+    if secondary_h > 0 {
+        surface.text(
+            Area::new(
+                pad,
+                metrics.text_top + primary_h + text_gap,
+                text_w,
+                secondary_h + 12,
+            ),
+            secondary_lines,
+            metrics.sub_font,
+            false,
+            CARD_SUBTITLE_FG,
+            style,
+        );
+    }
+    // Subtle brand mark at bottom-right so it never competes with A/B titles.
     surface.text(
-        Area::new(w - pad - 76, 22, 76, 42),
+        Area::new(w - pad - 56, total_h - 32, 56, 22),
         "ici.",
-        metrics.brand_font,
+        17,
         true,
-        0x4b5c53,
+        CARD_BRAND_FG,
         RIGHT,
     );
-    if text_h > 0 {
-        let final_text_box = Area::new(pad, metrics.text_top, w - pad * 2, text_h.max(5000));
-        surface.text(final_text_box, request, metrics.req_font, true, INK, style);
-    }
     surface.image()
 }
 
-/// Pre-render an anti-aliased high-contrast callout label stamp with ClearType Korean text.
+/// Pre-render an anti-aliased high-contrast callout label stamp (grayscale AA
+/// avoids ClearType RGB subpixel fringing on transparent alpha boundaries).
 pub fn render_callout_stamp(
     text: &str,
     ink: ici::marks::Ink,
-    source_edge: i32,
+    img_w: i32,
+    img_h: i32,
 ) -> Option<ici::edit::Stamp> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let font_px = ((source_edge + 350) / 38).clamp(16, 42) + (ink.weight.clamp(1, 3) - 1) * 4;
-    let max_w = (source_edge / 2).clamp(220, 560);
+    let source_edge = img_w.max(img_h).max(64);
+    let max_font_for_h = ((img_h - 14) / 2).clamp(13, 44);
+    let font_px = (((source_edge + 350) / 38).clamp(15, 40) + (ink.weight.clamp(1, 3) - 1) * 4)
+        .min(max_font_for_h);
+    let max_w = (img_w - 24).clamp(120, (source_edge / 2).clamp(220, 560));
     let (tw, th) = Surface::new(1, 1)?.measure_text(trimmed, font_px, true, max_w);
-    let pad_x = (font_px * 7 / 10).max(12);
-    let pad_y = (font_px * 4 / 10).max(8);
-    let pw = (tw + pad_x * 2 + 4).clamp(40, 1200);
-    let ph = (th + pad_y * 2 + 4).clamp(28, 600);
+    let pad_x = (font_px * 7 / 10).max(10);
+    let pad_y = (font_px * 4 / 10).max(6);
+    let pw = (tw + pad_x * 2 + 4).clamp(36, img_w.clamp(120, 1200));
+    let ph = (th + pad_y * 2 + 4).clamp(24, img_h.clamp(48, 600));
     let surface = Surface::new(pw, ph)?;
     let pill = Area::new(1, 1, pw - 2, ph - 2);
-    let radius = (ph as f32 * 0.32).clamp(8.0, 16.0);
+    let radius = (ph as f32 * 0.32).clamp(7.0, 16.0);
     surface.rect(Area::new(0, 0, pw, ph), ink.color, 0);
-    let text_color = if ink.color == ici::marks::PALETTE[4] {
-        0x14171e
-    } else {
-        0xffffff
-    };
-    surface.text(
+    let text_color = ici::marks::text_on(ink.color);
+    let border_color = ici::marks::outline_for(ink.color);
+    surface.text_aa(
         Area::new(1 + pad_x, 1 + pad_y, tw + 4, th + 4),
         trimmed,
         font_px,
-        true,
         text_color,
         DT_WORDBREAK | DT_EDITCONTROL,
     );
     surface.canvas(|c| {
-        c.stroke_rounded_rect(pill, radius, 1.8, 0xffffff, 235);
+        c.stroke_rounded_rect(pill, radius, 1.8, border_color, 235);
     });
     let mut img = surface.image().ok()?;
     let cx = pill.x as f32 + pill.w as f32 * 0.5;
