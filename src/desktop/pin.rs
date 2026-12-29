@@ -14,9 +14,11 @@ const PIN_COLLAPSE: u32 = 206;
 const PIN_CLOSE: u32 = 207;
 const PIN_CLOSE_ALL: u32 = 208;
 
+use std::sync::Arc;
+
 pub struct Pin {
     pub hwnd: HWND,
-    pub image: Image,
+    pub image: Arc<Image>,
     zoom: f64,
     alpha: u8,
     pub click_through: bool,
@@ -135,7 +137,6 @@ impl Pin {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
             SetLayeredWindowAttributes(self.hwnd, 0, self.alpha, LWA_ALPHA);
         }
-        invalidate(self.hwnd);
     }
 
     pub fn toggle_collapse(&mut self) -> Result<(), String> {
@@ -220,7 +221,10 @@ impl Pin {
             *self.cache.borrow_mut() = None;
         } else if control {
             self.alpha = (i32::from(self.alpha) + delta.signum() * 24).clamp(63, 255) as u8;
-            return self.place(old);
+            unsafe {
+                SetLayeredWindowAttributes(self.hwnd, 0, self.alpha, LWA_ALPHA);
+            }
+            return Ok(());
         } else {
             let max = (screen.w as f64 / self.image.w as f64)
                 .min(screen.h as f64 / self.image.h as f64)
@@ -313,20 +317,20 @@ pub fn popup_menu(hwnd: HWND, collapsed: bool, total_pins: usize) -> u32 {
 impl App {
     pub(super) fn add_pin(&mut self) -> Result<(), String> {
         let count = self.pins.len();
-        let output = self.s.output()?;
+        let image = self.s.output_arc()?;
         let current_pixels = self
             .pins
             .iter()
             .map(|p| p.image.pixels.len())
             .sum::<usize>();
-        if !pin_fits_budget(count, current_pixels, output.pixels.len()) {
+        if !pin_fits_budget(count, current_pixels, image.pixels.len()) {
             return Err("고정 한도는 6장, 전체 4천만 픽셀입니다. 기존 고정 창을 닫거나 이 이미지를 더 작게 잘라 주세요.".into());
         }
         let r = self.s.screen;
-        let zoom = (r.w as f64 * 0.65 / output.w as f64)
-            .min(r.h as f64 * 0.65 / output.h as f64)
+        let zoom = (r.w as f64 * 0.65 / image.w as f64)
+            .min(r.h as f64 * 0.65 / image.h as f64)
             .min(1.);
-        let mut dst = size(&output, r, zoom);
+        let mut dst = size(&image, r, zoom);
         let offset = 28 + 28 * count as i32;
         dst.x = r.x + offset.min((r.w - dst.w).max(0));
         dst.y = r.y + (offset + 20).min((r.h - dst.h).max(0));
@@ -351,7 +355,7 @@ impl App {
         }
         let pin = Pin {
             hwnd,
-            image: output.into_owned(),
+            image,
             zoom,
             alpha: 255,
             click_through: false,
@@ -394,11 +398,11 @@ impl App {
             }
             PIN_OCR => {
                 let img = self.pins[idx].image.clone();
-                self.open_image_directly(img, true, true)?;
+                self.open_image_arc_directly(img, true, true)?;
             }
             PIN_EDIT => {
                 let img = self.pins[idx].image.clone();
-                self.open_image_directly(img, false, true)?;
+                self.open_image_arc_directly(img, false, true)?;
             }
             PIN_THROUGH => {
                 self.pins[idx].set_click_through(true);

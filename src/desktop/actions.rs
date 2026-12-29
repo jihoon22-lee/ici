@@ -4,11 +4,26 @@ impl App {
     pub(super) fn waiting(&self) -> bool {
         self.frame.is_some() || self.delay.is_some()
     }
-    fn needs_timer(&self) -> bool {
-        self.delay.is_some()
-            || self.frame.is_some()
-            || self.text.is_some()
-            || self.toast_until.is_some()
+    fn next_timer_ms(&self) -> Option<u32> {
+        let now = Instant::now();
+        let mut soonest: Option<u32> = None;
+        let mut consider = |ms: u32| {
+            let clamped = ms.max(15);
+            soonest = Some(soonest.map_or(clamped, |cur| cur.min(clamped)));
+        };
+        if let Some(until) = self.toast_until {
+            let rem = until.saturating_duration_since(now).as_millis() as u32;
+            consider(rem.saturating_add(16));
+        }
+        if let Some(at) = self.delay {
+            let rem = at.saturating_duration_since(now).as_millis() as u32;
+            consider(rem.saturating_add(16));
+        }
+        // Background tasks wake immediately via WM_APP_TASK; timer only guards timeouts.
+        if self.frame.is_some() || self.text.is_some() {
+            consider(250);
+        }
+        soonest
     }
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.s.toast = Some((msg.into(), is_error));
@@ -16,13 +31,13 @@ impl App {
         let _ = self.sync_timer();
     }
     pub(super) fn sync_timer(&mut self) -> Result<(), String> {
-        let want = self.needs_timer();
-        if want && !self.timer_active {
-            if unsafe { SetTimer(self.hwnd, 1, 25, None) } == 0 {
+        let want = self.next_timer_ms();
+        if let Some(ms) = want {
+            if unsafe { SetTimer(self.hwnd, 1, ms, None) } == 0 {
                 return Err("작업 타이머를 만들지 못했습니다.".into());
             }
             self.timer_active = true;
-        } else if !want && self.timer_active {
+        } else if self.timer_active {
             unsafe {
                 KillTimer(self.hwnd, 1);
             }
@@ -97,25 +112,31 @@ impl App {
                 } else {
                     None
                 };
-                let windows = if auto_crop.is_none() {
-                    native::visible_windows(display.area, self.hwnd as isize)
-                } else {
-                    vec![]
-                };
-                self.frame = Some(task::Task::start(
+                // Start WGC capture first, then enumerate visible windows while WGC waits
+                // for the next compositor vsync (hides 3-15ms DWM LPC latency completely).
+                let notify_hwnd = self.hwnd as isize;
+                self.frame = Some(task::Task::start_with_notify(
                     task::TaskKind::Capture,
                     7,
+                    move || unsafe {
+                        PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+                    },
                     move |cancel| {
                         native::capture(display.handle, cancel).map(|image| CaptureFrame {
                             image,
                             monitor: display,
-                            windows,
                             auto_crop,
                         })
                     },
                 )?);
+                self.pending_windows = if auto_crop.is_none() {
+                    native::visible_windows(display.area, self.hwnd as isize)
+                } else {
+                    vec![]
+                };
                 if let Err(e) = self.sync_timer() {
                     self.frame = None;
+                    self.pending_windows.clear();
                     return Err(e);
                 }
             }
@@ -158,9 +179,9 @@ impl App {
             let CaptureFrame {
                 image: img,
                 monitor: m,
-                windows,
                 auto_crop,
             } = result?;
+            let windows = std::mem::take(&mut self.pending_windows);
             if img.w != m.area.w || img.h != m.area.h {
                 return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
             }
@@ -307,6 +328,15 @@ impl App {
         ocr: bool,
         replace_session: bool,
     ) -> Result<(), String> {
+        self.open_image_arc_directly(std::sync::Arc::new(img), ocr, replace_session)
+    }
+
+    pub(super) fn open_image_arc_directly(
+        &mut self,
+        img: std::sync::Arc<Image>,
+        ocr: bool,
+        replace_session: bool,
+    ) -> Result<(), String> {
         self.stop_capture();
         if self.s.page != Page::Hidden
             || (replace_session && !self.s.shots.is_empty())
@@ -320,7 +350,7 @@ impl App {
         self.capture_origin = CaptureOrigin::None;
         self.s.screen = m.area;
         self.s.scale = Session::compute_scale(m.area, m.dpi);
-        self.s.shots.push(ici::edit::Shot::new(img));
+        self.s.shots.push(ici::edit::Shot::from_arc(img));
         self.s.tool = ici::edit::Tool::Arrow;
         if let Err(e) = self.s.show(Page::Edit) {
             self.finish();
@@ -527,15 +557,23 @@ impl App {
         let Some(shot) = self.s.active_shot() else {
             return Ok(());
         };
-        let image = shot.render(None);
-        self.text = Some(task::Task::start(task::TaskKind::Ocr, 16, move |cancel| {
-            let input = if boost {
-                ici::ocr::enhance(&image)?
-            } else {
-                image
-            };
-            native::recognize_layout(&input, &tag, cancel)
-        })?);
+        let image = shot.visible();
+        let notify_hwnd = self.hwnd as isize;
+        self.text = Some(task::Task::start_with_notify(
+            task::TaskKind::Ocr,
+            16,
+            move || unsafe {
+                PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+            },
+            move |cancel| {
+                if boost {
+                    let enhanced = ici::ocr::enhance(&image)?;
+                    native::recognize_layout(&enhanced, &tag, cancel)
+                } else {
+                    native::recognize_layout(&image, &tag, cancel)
+                }
+            },
+        )?);
         if let Err(e) = self.sync_timer() {
             self.text = None;
             return Err(e);
@@ -554,7 +592,16 @@ impl App {
         self.swatch = None;
         unsafe {
             ReleaseCapture();
-            ShowWindow(self.hwnd, SW_HIDE);
+            // Shrink to 1x1 while hidden so DWM releases any 4K redirection surface when idle.
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                1,
+                1,
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             if IsWindow(self.previous) != 0 {
                 SetForegroundWindow(self.previous);
             }
@@ -660,7 +707,7 @@ impl App {
                 if let Some(view) = &mut self.s.inspect {
                     view.toggle_axis();
                     self.s.preview = Some(view.view());
-                    self.s.scaled.take();
+                    self.s.invalidate_scaled();
                 }
             }
             AutoAlign => {
@@ -668,7 +715,7 @@ impl App {
                     match view.auto_align() {
                         Ok((dx, dy)) => {
                             self.s.preview = Some(view.view());
-                            self.s.scaled.take();
+                            self.s.invalidate_scaled();
                             if (dx, dy) == (0, 0) {
                                 self.show_toast("이미 픽셀 위치가 일치합니다.", false);
                             } else {
@@ -761,7 +808,7 @@ impl App {
                     && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
                 {
                     let stamp = draw::render_callout_stamp(&text, self.s.ink, w.max(h))
-                        .map(std::rc::Rc::new);
+                        .map(std::sync::Arc::new);
                     let pos = if let Some(st) = &stamp {
                         Point::new(
                             (at.x - st.w / 2).clamp(0, (w - st.w).max(0)),

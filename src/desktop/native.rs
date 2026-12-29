@@ -102,6 +102,18 @@ pub fn visible_windows(monitor: Area, skip_hwnd: isize) -> Vec<Area> {
         if ex & WS_EX_TOOLWINDOW != 0 {
             return 1;
         }
+        // Fast local pre-filter before paying two cross-process DWM LPC roundtrips.
+        let mut quick_rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut quick_rect) } != 0 {
+            let m = state.monitor;
+            if i64::from(quick_rect.right) <= i64::from(m.x) - 16
+                || i64::from(quick_rect.left) >= i64::from(m.x) + i64::from(m.w) + 16
+                || i64::from(quick_rect.bottom) <= i64::from(m.y) - 16
+                || i64::from(quick_rect.top) >= i64::from(m.y) + i64::from(m.h) + 16
+            {
+                return 1;
+            }
+        }
         let mut cloaked = 0u32;
         let _ = unsafe {
             DwmGetWindowAttribute(
@@ -587,7 +599,7 @@ fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
         }
         OcrEngine::TryCreateFromLanguage(&lang)?
     };
-    let (padded, pad) = ici::ocr::pad_for_ocr(image, limit)?;
+    let (padded, pad) = ici::ocr::pad_for_ocr_cow(image, limit)?;
     let writer = DataWriter::new()?;
     // u32 BGRA is contiguous on Windows x64; WriteBytes takes a copy.
     let bytes = unsafe {
@@ -600,19 +612,41 @@ fn read(image: &Image, tag: &str, cancel: &AtomicBool) -> Result<Reading> {
         padded.w,
         padded.h,
     )?;
-    if cancel.load(Ordering::Relaxed) {
+    drop(padded);
+    if cancel.load(Ordering::Acquire) {
         return Err("인식 취소".into());
     }
     let op = engine.RecognizeAsync(&bitmap)?;
+    let done: Arc<(
+        Mutex<Option<windows::core::Result<windows::Media::Ocr::OcrResult>>>,
+        Condvar,
+    )> = Arc::new((Mutex::new(None), Condvar::new()));
+    let signal = done.clone();
+    op.when(move |res| {
+        let (lock, cvar) = &*signal;
+        if let Ok(mut slot) = lock.lock() {
+            *slot = Some(res);
+            cvar.notify_all();
+        }
+    })?;
     let started = Instant::now();
-    while op.Status()?.0 == 0 {
-        if cancel.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(12) {
+    let result = loop {
+        if cancel.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(12) {
             let _ = op.Cancel();
             return Err("인식 취소 또는 시간 초과".into());
         }
-        std::thread::sleep(Duration::from_millis(12));
-    }
-    let result = op.GetResults()?;
+        let (lock, cvar) = &*done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(res) = guard.as_ref() {
+            break res.clone()?;
+        }
+        let (guard, _) = cvar
+            .wait_timeout(guard, Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(res) = guard.as_ref() {
+            break res.clone()?;
+        }
+    };
     let mut lines = Vec::new();
     let mut words = Vec::new();
     for line in result.Lines()? {

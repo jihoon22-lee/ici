@@ -7,8 +7,8 @@ use ici::{
     marks::Ink,
 };
 use std::{
-    cell::{OnceCell, RefCell},
-    rc::Rc,
+    cell::{Cell, OnceCell, RefCell},
+    sync::Arc,
 };
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -103,7 +103,7 @@ pub struct Session {
     pub page: Page,
     pub input: Option<Image>,
     pub shots: Vec<Shot>,
-    pub preview: Option<Rc<Image>>,
+    pub preview: Option<Arc<Image>>,
     pub ocr_format: usize,
     pub ocr_drafts: [String; 4],
     pub ocr_words: Vec<ici::ocr::Word>,
@@ -119,7 +119,8 @@ pub struct Session {
     pub last_crop: Option<Area>,
     pub inspect: Option<Inspect>,
     pub shade: OnceCell<super::draw::Surface>,
-    pub scaled: OnceCell<Image>,
+    pub scaled: RefCell<Option<Image>>,
+    pub scaled_dirty: Cell<bool>,
     pub drag_buf: RefCell<Option<Image>>,
     pub ink: Ink,
     pub references: Option<(Image, Image)>,
@@ -168,7 +169,8 @@ impl Default for Session {
             last_crop: None,
             inspect: None,
             shade: OnceCell::new(),
-            scaled: OnceCell::new(),
+            scaled: RefCell::new(None),
+            scaled_dirty: Cell::new(true),
             drag_buf: RefCell::new(None),
             ink: Ink::default(),
             references: None,
@@ -226,9 +228,13 @@ impl Session {
         self.preview.take();
         self.shots.last_mut().map(f)
     }
+    pub fn invalidate_scaled(&self) {
+        self.scaled_dirty.set(true);
+    }
     pub fn begin(&mut self, img: Image, screen: Area, dpi: u32) {
         self.references = None;
-        self.scaled.take();
+        self.scaled.borrow_mut().take();
+        self.scaled_dirty.set(true);
         self.drag_buf.borrow_mut().take();
         self.shade.take();
         self.quick = Quick::Edit;
@@ -361,7 +367,7 @@ impl Session {
             }
             self.hint.clear();
             self.preview = Some(view.view());
-            self.scaled.take();
+            self.invalidate_scaled();
         }
     }
     pub fn inspect_mode(&mut self, highlight: bool, next: bool) {
@@ -488,8 +494,16 @@ impl Session {
         first.request((self.shots.len() == 2).then_some(self.intent))
     }
     pub fn show(&mut self, page: Page) -> Result<(), String> {
-        self.scaled.take();
-        self.drag_buf.borrow_mut().take();
+        self.invalidate_scaled();
+        if page == Page::Hidden {
+            self.scaled.borrow_mut().take();
+            self.drag_buf.borrow_mut().take();
+        }
+        if matches!(page, Page::Pair | Page::Inspect) {
+            for shot in &mut self.shots {
+                shot.clear_checkpoints();
+            }
+        }
         if page != Page::Pair {
             self.references = None;
         }
@@ -515,7 +529,7 @@ impl Session {
                 let Some((a, b)) = self.references.as_ref() else {
                     return Err("미리보기 생성 오류".into());
                 };
-                Some(Rc::new(card_with_layout(
+                Some(Arc::new(card_with_layout(
                     a,
                     Some(b),
                     &self.request(),
@@ -554,7 +568,24 @@ impl Session {
     pub fn refresh_edit_preview(&mut self) {
         if let Some(shot) = self.active_shot() {
             self.preview = Some(shot.visible());
-            self.scaled.take();
+            self.invalidate_scaled();
+        }
+    }
+    /// Zero-copy `Arc<Image>` output when no composite card or inspect wipe is required.
+    pub fn output_arc(&self) -> Result<Arc<Image>, String> {
+        let img = self.preview.as_ref().ok_or("영역을 먼저 선택하세요.")?;
+        if let Some(view) = &self.inspect
+            && matches!(view.mode, InspectMode::Split | InspectMode::Onion)
+        {
+            return Ok(Arc::new(view.output()?));
+        }
+        if self.page == Page::Edit
+            && let Some(shot) = self.active_shot()
+            && !shot.note.trim().is_empty()
+        {
+            Ok(Arc::new(card_with_layout(img, None, &shot.note, false)?))
+        } else {
+            Ok(img.clone())
         }
     }
     pub fn output(&self) -> Result<std::borrow::Cow<'_, Image>, String> {

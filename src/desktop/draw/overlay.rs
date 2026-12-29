@@ -3,13 +3,41 @@ use super::super::session::{Action, Page, Session};
 use super::{
     BG, BTN, BTN_ACTIVE, BTN_DISABLED, BTN_HOVER, CENTER, DANGER, DISABLED_FG, DOCK, DOCK_BORDER,
     ENTRY_BG, INK, KEYCAP_BG, KEYCAP_FG, LEFT, MINT, MINT_HOVER, MUTED, PAPER, RIGHT, Surface,
-    surface::resize,
 };
 use ici::{
-    image::{Area, Point},
+    image::{Area, Image, Point},
     inspect::InspectMode,
 };
 use windows_sys::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC};
+
+/// Resample `src_rect` into a reusable `Option<Image>` slot with zero heap
+/// allocations when viewport dimensions are unchanged.
+fn ensure_resampled(
+    slot: &std::cell::RefCell<Option<Image>>,
+    src: &Image,
+    src_rect: Area,
+    w: i32,
+    h: i32,
+    dirty: bool,
+) -> bool {
+    let mut guard = slot.borrow_mut();
+    let need_alloc = guard.as_ref().is_none_or(|b| b.w != w || b.h != h);
+    if !dirty && !need_alloc {
+        return true;
+    }
+    if need_alloc {
+        let Ok(buf) = Image::new(w, h, 0) else {
+            return false;
+        };
+        *guard = Some(buf);
+    }
+    if let Some(dst) = guard.as_mut() {
+        src.resample_into(src_rect, dst);
+        true
+    } else {
+        false
+    }
+}
 
 const HELP_LEFT: [(&str, &str); 10] = [
     ("Tab / 1~4", "이번에만 복사 · 글자 · 고정으로 시작"),
@@ -40,98 +68,122 @@ const HELP_RIGHT: [(&str, &str); 10] = [
 impl Session {
     pub fn paint(&self, s: &Surface) {
         let px = |i| self.px(i);
-        s.rect(Area::new(0, 0, s.w, s.h), BG, 0);
         if self.page == Page::Select {
             self.paint_select(s);
             return;
         }
+        s.rect(Area::new(0, 0, s.w, s.h), BG, 0);
         let Some(img) = &self.preview else { return };
         // Subtle elevation shadow under the working canvas before blitting.
         s.canvas(|c| {
             c.soft_shadow(self.view, px(4) as f32, px(16).max(6), px(5), 95);
         });
-        // Never allocate a full source-sized copy while the pointer moves.
+        // Never allocate a full source-sized copy while zooming, panning, or dragging.
         let source = self.zoom.source(img.bounds());
-        if self.scaled.get().is_none() {
-            let scaled = if source == img.bounds() {
-                resize(img, self.view.w, self.view.h)
-            } else {
-                img.crop(source)
-                    .ok_or_else(|| "확대 메모리 부족".to_string())
-                    .and_then(|area| resize(&area, self.view.w, self.view.h))
+        let vw = self.view.w;
+        let vh = self.view.h;
+        let scaled_ok = if let Some(state) = &self.inspect {
+            let slot = match state.mode {
+                InspectMode::Diff => &state.diff_preview,
+                InspectMode::Flicker if state.flicker_b => &state.right_preview,
+                _ => &state.left_preview,
             };
-            if let Ok(scaled) = scaled {
-                let _ = self.scaled.set(scaled);
-            }
-        }
-        if let Some(state) = &self.inspect
-            && matches!(state.mode, InspectMode::Split | InspectMode::Onion)
-            && state.right_preview.get().is_none()
-        {
-            let v = self.view;
-            let rhs = if source == state.right_aligned.bounds() {
-                resize(&state.right_aligned, v.w, v.h)
-            } else {
-                state
-                    .right_aligned
-                    .crop(source)
-                    .ok_or_else(|| "확대 메모리 부족".to_string())
-                    .and_then(|area| resize(&area, v.w, v.h))
-            };
-            if let Ok(img) = rhs {
-                let _ = state.right_preview.set(img);
-            }
-        }
-        if let Some(display) = self.scaled.get() {
-            if self.page == Page::Edit
-                && let Some(mut mark) = self.drag_mark()
-            {
-                let mut slot = self.drag_buf.borrow_mut();
-                let scratch = match slot.as_mut() {
-                    Some(buf) if buf.w == display.w && buf.h == display.h => {
-                        buf.pixels.copy_from_slice(&display.pixels);
-                        buf
-                    }
-                    _ => slot.insert(display.clone()),
-                };
-                let project = |p| source.map(p, self.view.w, self.view.h);
-                mark.a = project(mark.a);
-                mark.b = project(mark.b);
-                mark.at_scale(
-                    scratch,
-                    self.ink,
-                    self.active_shot().map_or(1, ici::edit::Shot::next_number),
-                    img.w.max(img.h),
-                    self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
+            let need = slot
+                .borrow()
+                .as_ref()
+                .is_none_or(|b| b.w != vw || b.h != vh);
+            let ok = ensure_resampled(slot, img, source, vw, vh, need);
+            if matches!(state.mode, InspectMode::Split | InspectMode::Onion) {
+                let need_r = state
+                    .right_preview
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|b| b.w != vw || b.h != vh);
+                let _ = ensure_resampled(
+                    &state.right_preview,
+                    &state.right_aligned,
+                    source,
+                    vw,
+                    vh,
+                    need_r,
                 );
-                s.blit(scratch, self.view)
-            } else if let Some(state) = &self.inspect
-                && state.mode == InspectMode::Onion
-                && let Some(rhs) = state.right_preview.get()
-                && rhs.w == display.w
-                && rhs.h == display.h
-            {
-                let mut slot = self.drag_buf.borrow_mut();
-                let scratch = match slot.as_mut() {
-                    Some(buf) if buf.w == display.w && buf.h == display.h => buf,
-                    _ => slot.insert(display.clone()),
-                };
-                ici::compare::blend_into(display, rhs, state.onion_alpha, scratch);
-                s.blit(scratch, self.view);
-            } else {
-                s.blit(display, self.view)
             }
-        } else if self.zoom.level == 0 {
-            s.blit(img, self.view)
+            ok
         } else {
-            s.text(
-                self.view,
-                "확대 메모리 부족   ·   0 전체 보기",
-                px(17),
-                true,
-                MINT,
-                CENTER,
-            );
+            let dirty = self.scaled_dirty.replace(false);
+            ensure_resampled(&self.scaled, img, source, vw, vh, dirty)
+        };
+        let mut blitted = false;
+        if scaled_ok {
+            if let Some(state) = &self.inspect {
+                let slot = match state.mode {
+                    InspectMode::Diff => &state.diff_preview,
+                    InspectMode::Flicker if state.flicker_b => &state.right_preview,
+                    _ => &state.left_preview,
+                };
+                if let Some(display) = slot.borrow().as_ref() {
+                    if state.mode == InspectMode::Onion {
+                        if let Some(rhs) = state.right_preview.borrow().as_ref()
+                            && rhs.w == display.w
+                            && rhs.h == display.h
+                        {
+                            let mut dslot = self.drag_buf.borrow_mut();
+                            let scratch = match dslot.as_mut() {
+                                Some(buf) if buf.w == display.w && buf.h == display.h => buf,
+                                _ => dslot.insert(display.clone()),
+                            };
+                            ici::compare::blend_into(display, rhs, state.onion_alpha, scratch);
+                            s.blit(scratch, self.view);
+                        } else {
+                            s.blit(display, self.view);
+                        }
+                    } else {
+                        s.blit(display, self.view);
+                    }
+                    blitted = true;
+                }
+            } else if let Some(display) = self.scaled.borrow().as_ref() {
+                if self.page == Page::Edit
+                    && let Some(mut mark) = self.drag_mark()
+                {
+                    let mut slot = self.drag_buf.borrow_mut();
+                    let scratch = match slot.as_mut() {
+                        Some(buf) if buf.w == display.w && buf.h == display.h => {
+                            buf.pixels.copy_from_slice(&display.pixels);
+                            buf
+                        }
+                        _ => slot.insert(display.clone()),
+                    };
+                    let project = |p| source.map(p, self.view.w, self.view.h);
+                    mark.a = project(mark.a);
+                    mark.b = project(mark.b);
+                    mark.at_scale(
+                        scratch,
+                        self.ink,
+                        self.active_shot().map_or(1, ici::edit::Shot::next_number),
+                        img.w.max(img.h),
+                        self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
+                    );
+                    s.blit(scratch, self.view);
+                } else {
+                    s.blit(display, self.view);
+                }
+                blitted = true;
+            }
+        }
+        if !blitted {
+            if self.zoom.level == 0 {
+                s.blit(img, self.view)
+            } else {
+                s.text(
+                    self.view,
+                    "확대 메모리 부족   ·   0 전체 보기",
+                    px(17),
+                    true,
+                    MINT,
+                    CENTER,
+                );
+            }
         }
         let inspect_knob = if let Some(state) = &self.inspect
             && state.is_split()
@@ -146,7 +198,8 @@ impl Session {
                         } else {
                             IntersectClipRect(s.dc, pos, v.y, v.right(), v.bottom());
                         }
-                        s.blit(state.right_preview.get().unwrap_or(&state.right_aligned), v);
+                        let rhs_guard = state.right_preview.borrow();
+                        s.blit(rhs_guard.as_ref().unwrap_or(&state.right_aligned), v);
                         RestoreDC(s.dc, saved);
                     }
                 }
@@ -164,7 +217,8 @@ impl Session {
                     source.x >= state.split
                 };
                 if on_b_side {
-                    s.blit(state.right_preview.get().unwrap_or(&state.right_aligned), v);
+                    let rhs_guard = state.right_preview.borrow();
+                    s.blit(rhs_guard.as_ref().unwrap_or(&state.right_aligned), v);
                 }
                 None
             }

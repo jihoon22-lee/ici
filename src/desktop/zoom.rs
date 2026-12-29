@@ -17,9 +17,9 @@ impl Session {
         if !self.zoom.magnify(self.view, pic.bounds(), delta, at) {
             return;
         }
-        self.scaled.take();
+        self.invalidate_scaled();
         if let Some(view) = &mut self.inspect {
-            view.right_preview.take();
+            view.invalidate_previews();
         }
         self.hint.clear();
     }
@@ -31,9 +31,9 @@ impl Session {
     }
     pub fn pan_to(&mut self, p: Point) {
         if self.zoom.pan_to(self.view, p) {
-            self.scaled.take();
+            self.invalidate_scaled();
             if let Some(view) = &mut self.inspect {
-                view.right_preview.take();
+                view.invalidate_previews();
             }
         }
     }

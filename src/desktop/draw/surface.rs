@@ -78,12 +78,21 @@ impl Surface {
     }
 
     pub fn present(&self, dest: HDC) {
+        self.present_rect(dest, Area::new(0, 0, self.w, self.h));
+    }
+
+    pub fn present_rect(&self, dest: HDC, r: Area) {
         assert!(
             !self.editing.get(),
             "Surface cannot be presented while pixel buffer is mutably borrowed"
         );
+        let Some(clip) = Area::new(0, 0, self.w, self.h).clip(r) else {
+            return;
+        };
         unsafe {
-            BitBlt(dest, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
+            BitBlt(
+                dest, clip.x, clip.y, clip.w, clip.h, self.dc, clip.x, clip.y, SRCCOPY,
+            );
         }
     }
 
@@ -131,7 +140,8 @@ impl Surface {
             return;
         }
         unsafe {
-            let brush = CreateSolidBrush(colorref(rgb));
+            let brush = GetStockObject(DC_BRUSH);
+            SetDCBrushColor(self.dc, colorref(rgb));
             FillRect(
                 self.dc,
                 &RECT {
@@ -140,9 +150,8 @@ impl Surface {
                     right: a.right(),
                     bottom: a.bottom(),
                 },
-                brush,
+                brush as HBRUSH,
             );
-            DeleteObject(brush);
         }
     }
 
@@ -203,13 +212,30 @@ impl Surface {
                 right: a.right(),
                 bottom: a.bottom(),
             };
-            let n = DrawTextW(
-                self.dc,
-                wide(s).as_ptr(),
-                -1,
-                &mut rect,
-                align | DT_NOPREFIX,
-            );
+            let mut stack = [0u16; 128];
+            let mut len = 0usize;
+            let mut fits = true;
+            for u in s.encode_utf16() {
+                if len + 1 >= stack.len() {
+                    fits = false;
+                    break;
+                }
+                stack[len] = u;
+                len += 1;
+            }
+            let n = if fits {
+                stack[len] = 0;
+                DrawTextW(
+                    self.dc,
+                    stack.as_ptr(),
+                    len as i32,
+                    &mut rect,
+                    align | DT_NOPREFIX,
+                )
+            } else {
+                let w = wide(s);
+                DrawTextW(self.dc, w.as_ptr(), -1, &mut rect, align | DT_NOPREFIX)
+            };
             SelectObject(self.dc, old);
             n
         }
