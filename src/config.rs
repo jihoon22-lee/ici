@@ -45,9 +45,9 @@ impl Config {
                     let hex = val.strip_prefix('#').unwrap_or(val);
                     if hex.len() == 6
                         && let Ok(rgb) = u32::from_str_radix(hex, 16)
-                        && PALETTE.contains(&rgb)
+                        && let Some(norm) = crate::marks::normalize_palette_color(rgb)
                     {
-                        cfg.ink_color = Some(rgb);
+                        cfg.ink_color = Some(norm);
                     }
                 }
                 "ink_weight" => {

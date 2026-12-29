@@ -100,8 +100,24 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Ocr,
+        keycap: "^B / ^L",
+        desc: "작은 글씨 2× 확대 인식 · 언어 순환",
+    },
+    HelpEntry {
+        page: PageKind::Ocr,
         keycap: "Ctrl+↵ / ^A",
         desc: "글자 복사 · 전체 선택 (Ctrl+C 안전 복사)",
+    },
+    // Note & Callout
+    HelpEntry {
+        page: PageKind::Note,
+        keycap: "Ctrl+↵ / Esc",
+        desc: "하단 메모 적용 · 취소하고 돌아가기",
+    },
+    HelpEntry {
+        page: PageKind::Callout,
+        keycap: "Enter / Esc",
+        desc: "말풍선 즉시 배치 · 취소하고 돌아가기",
     },
     // Pair
     HelpEntry {
@@ -111,8 +127,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Pair,
-        keycap: "D / M / Enter",
-        desc: "정밀 대조 · 메모 · 카드 복사 (Shift 유지)",
+        keycap: "X / T / D",
+        desc: "A↔B 바꾸기 · 요청 문장 복사 · 정밀 대조",
+    },
+    HelpEntry {
+        page: PageKind::Pair,
+        keycap: "M / Enter",
+        desc: "하단 메모 · 카드 복사 (Shift 유지)",
     },
     // Inspect
     HelpEntry {

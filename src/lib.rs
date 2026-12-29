@@ -12,4 +12,5 @@ pub mod ocr;
 pub mod pin_math;
 pub mod save;
 pub mod task;
+pub mod theme;
 pub mod zoom;

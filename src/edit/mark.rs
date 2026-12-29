@@ -145,6 +145,11 @@ impl Mark {
             Tool::Highlight | Tool::Trim => {
                 let mut c = Canvas::from_image(img);
                 let radius = (stroke as f32 * 0.9).min(r.w.min(r.h) as f32 * 0.25);
+                if self.tool == Tool::Highlight {
+                    let outline = crate::marks::outline_for(ink.color);
+                    let outer = Area::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
+                    c.stroke_rounded_rect(outer, radius + 1.0, stroke as f32 + 2.4, outline, 230);
+                }
                 c.stroke_rounded_rect(r, radius, stroke as f32, ink.color, 255);
             }
             Tool::Marker => {
@@ -157,12 +162,13 @@ impl Mark {
                 );
             }
             Tool::Arrow => {
+                let outline = crate::marks::outline_for(ink.color);
                 Canvas::from_image(img).draw_arrow(
                     self.a,
                     self.b,
                     stroke as f32,
                     ink.color,
-                    0xffffff,
+                    outline,
                 );
             }
             Tool::Ruler => {

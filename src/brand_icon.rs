@@ -57,15 +57,16 @@ pub fn render_brand_icon(size: u32) -> Vec<u32> {
         }
     }
 
-    // 2. Crisp `ici` mark blended onto the opaque mint interior.
+    // 2. Crisp `ici` mark blended onto the opaque mint interior with optical
+    // small-size spacing so `i-c-i` stays cleanly separated even at 16px tray DPI.
     let ink = 0x15241c;
-    let stroke = (s * 0.068).max(1.0);
-    let dot_r = (s * 0.072).max(1.1);
-    let lx = s * 0.22;
-    let rx = s * 0.78;
-    let dot_y = s * 0.27;
+    let stroke = (s * 0.055).clamp(0.85, 14.0);
+    let dot_r = (s * 0.062).clamp(0.95, 15.0);
+    let lx = s * 0.20;
+    let rx = s * 0.80;
+    let dot_y = s * 0.25;
     let top_y = s * 0.44;
-    let bot_y = s * 0.74;
+    let bot_y = s * 0.75;
 
     let circle = |pixels: &mut [u32], ux: f32, uy: f32, rad: f32| {
         let pad = rad + 1.5;
@@ -119,9 +120,9 @@ pub fn render_brand_icon(size: u32) -> Vec<u32> {
     circle(&mut pixels, rx, dot_y, dot_r);
     capsule(&mut pixels, rx, top_y, rx, bot_y, stroke);
 
-    // Center 'c' arc
-    let (c_cx, c_cy, c_rad) = (s * 0.52, s * 0.59, s * 0.145);
-    let (start_ang, end_ang) = (0.58f32, std::f32::consts::TAU - 0.58f32);
+    // Center 'c' arc (horizontally symmetric at 0.50 with clean separation from both `i`s).
+    let (c_cx, c_cy, c_rad) = (s * 0.50, s * 0.595, s * 0.125);
+    let (start_ang, end_ang) = (0.62f32, std::f32::consts::TAU - 0.62f32);
     let mut prev = (
         c_cx + c_rad * start_ang.cos(),
         c_cy + c_rad * start_ang.sin(),
@@ -151,7 +152,7 @@ mod tests {
 
     #[test]
     fn brand_icon_renders_squircle_mask_and_ink_at_all_ico_sizes() {
-        for size in [16, 24, 32, 48, 64, 128] {
+        for size in [16, 24, 32, 48, 64, 128, 256] {
             let icon = render_brand_icon(size);
             assert_eq!(icon.len(), (size * size) as usize);
             assert_eq!(icon[0] >> 24, 0, "top-left corner must be transparent");

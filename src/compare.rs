@@ -88,18 +88,19 @@ pub fn highlight_offset(
                     row_left = x;
                 }
                 row_right = x + 1;
-                // Blend vivid coral/amber with local luminance so text inside diffs remains legible.
+                // CVD-safe gold (moderate delta) / magenta (large delta) heatmap with
+                // ~31% local luminance preservation so text inside diffs remains legible.
                 let luma_a = (u32::from(ar) + (u32::from(ag) << 1) + u32::from(ab)) >> 2;
                 let luma_b = (u32::from(br) + (u32::from(bg) << 1) + u32::from(bb)) >> 2;
                 let lum = (luma_a + luma_b) >> 1;
                 let (hr, hg, hb): (u32, u32, u32) = if delta > 48 {
-                    (255, 74, 64)
+                    (242, 28, 134)
                 } else {
-                    (255, 138, 56)
+                    (242, 201, 76)
                 };
-                let r = (hr * 184 + lum * 72) >> 8;
-                let g = (hg * 184 + lum * 72) >> 8;
-                let bl = (hb * 184 + lum * 72) >> 8;
+                let r = (hr * 178 + lum * 78) >> 8;
+                let g = (hg * 178 + lum * 78) >> 8;
+                let bl = (hb * 178 + lum * 78) >> 8;
                 *dst = 0xff000000 | (r << 16) | (g << 8) | bl;
             } else {
                 let v = 24 + ((u32::from(ar) + (u32::from(ag) << 1) + u32::from(ab)) >> 3);
@@ -318,7 +319,7 @@ mod tests {
         assert_eq!(diff.changed, 1);
         let px = view.pixels[23];
         let (r, g, bl) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
-        assert!(r > 190 && r > g + 50 && r > bl + 80);
+        assert!(r > 165 && g > 130 && r > bl + 60);
         assert_eq!(diff.bounds, Some(Area::new(5, 3, 1, 1)));
         assert_eq!(highlight(&a, &b, 9).unwrap().1.bounds, None);
     }
