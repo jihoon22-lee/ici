@@ -64,8 +64,12 @@ if (!$PortableOnly) {
     if (!$sdk) { throw 'Install Windows SDK for MSIX packaging.' }
     Copy-Item -LiteralPath "$PSScriptRoot\AppxManifest.xml" -Destination $stage
     $assets = New-Item -Type Directory -Path "$stage\assets"
-    & "$stage\ici.exe" --export-icons "$($assets.FullName)"
-    if ($LASTEXITCODE) { throw "Failed to generate MSIX icons from brand_icon" }
+    $iconProc = Start-Process -FilePath "$stage\ici.exe" -ArgumentList @('--export-icons', $assets.FullName) -PassThru
+    if (!$iconProc.WaitForExit(30000)) {
+        $iconProc.Kill()
+        throw "Timed out generating MSIX icons from brand_icon"
+    }
+    if ($iconProc.ExitCode) { throw "Failed to generate MSIX icons from brand_icon: $($iconProc.ExitCode)" }
     foreach ($tile in 'store.png','small.png','square.png') {
         if (!(Test-Path "$($assets.FullName)\$tile")) { throw "Missing MSIX asset $tile" }
     }
