@@ -5,7 +5,10 @@ use ici::{
     canvas::Canvas,
     image::{Area, Image},
 };
-use std::ptr::{copy_nonoverlapping, null_mut};
+use std::{
+    cell::Cell,
+    ptr::{copy_nonoverlapping, null_mut},
+};
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
 /// Owns one top-down, 32-bit bitmap and its memory DC. No stock object is freed.
@@ -14,6 +17,7 @@ pub struct Surface {
     bmp: HBITMAP,
     prev: HGDIOBJ,
     bits: *mut u32,
+    editing: Cell<bool>,
     fonts: std::cell::RefCell<Vec<(i32, bool, HFONT)>>,
     pub w: i32,
     pub h: i32,
@@ -34,7 +38,7 @@ impl Drop for Surface {
 
 impl Surface {
     pub fn new(w: i32, h: i32) -> Option<Self> {
-        if w <= 0 || h <= 0 || w as i64 * h as i64 > 36_000_000 {
+        if w <= 0 || h <= 0 || w > 32768 || h > 32768 || w as i64 * h as i64 > 36_000_000 {
             return None;
         }
         unsafe {
@@ -44,11 +48,19 @@ impl Surface {
             }
             let mut bits = null_mut();
             let bmp = CreateDIBSection(dc, &info(w, h), DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bmp.is_null() {
+            if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
                 DeleteDC(dc);
                 return None;
             }
             let prev = SelectObject(dc, bmp);
+            if prev.is_null() || prev as isize == -1 {
+                DeleteObject(bmp);
+                DeleteDC(dc);
+                return None;
+            }
             SetBkMode(dc, TRANSPARENT as _);
             SetStretchBltMode(dc, HALFTONE);
             SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -57,6 +69,7 @@ impl Surface {
                 bmp,
                 prev,
                 bits: bits.cast(),
+                editing: Cell::new(false),
                 fonts: Default::default(),
                 w,
                 h,
@@ -65,12 +78,27 @@ impl Surface {
     }
 
     pub fn present(&self, dest: HDC) {
+        assert!(
+            !self.editing.get(),
+            "Surface cannot be presented while pixel buffer is mutably borrowed"
+        );
         unsafe {
             BitBlt(dest, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
         }
     }
 
     pub fn edit_pixels(&self, f: impl FnOnce(&mut [u32], i32, i32)) {
+        assert!(
+            !self.editing.replace(true),
+            "re-entrant Surface::edit_pixels borrow detected"
+        );
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _guard = Reset(&self.editing);
         unsafe {
             GdiFlush();
             let pixels = std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize);
@@ -188,6 +216,13 @@ impl Surface {
     }
 
     pub fn blit(&self, img: &Image, a: Area) {
+        assert!(
+            !self.editing.get(),
+            "Surface cannot blit while pixel buffer is mutably borrowed"
+        );
+        if a.w <= 0 || a.h <= 0 || img.w <= 0 || img.h <= 0 {
+            return;
+        }
         unsafe {
             if a.w == img.w && a.h == img.h {
                 SetDIBitsToDevice(

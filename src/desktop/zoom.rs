@@ -77,8 +77,8 @@ impl Session {
     }
     pub fn pan_to(&mut self, p: Point) {
         if let Some((start, r)) = self.zoom.pan {
-            let dx = ((start.x - p.x) as i64 * r.w as i64 / self.view.w as i64) as i32;
-            let dy = ((start.y - p.y) as i64 * r.h as i64 / self.view.h as i64) as i32;
+            let dx = ((start.x - p.x) as i64 * r.w as i64 / self.view.w.max(1) as i64) as i32;
+            let dy = ((start.y - p.y) as i64 * r.h as i64 / self.view.h.max(1) as i64) as i32;
             let old = self.zoom.source;
             self.zoom.place(r.x + dx, r.y + dy);
             if old != self.zoom.source {

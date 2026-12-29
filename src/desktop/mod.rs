@@ -28,8 +28,20 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        RemoteDesktop::{
+            NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+            WTSUnRegisterSessionNotification,
+        },
+        Threading::CreateMutexW,
+    },
+    UI::{
+        Controls::{EM_GETSEL, EM_REPLACESEL},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 fn wide(s: &str) -> Vec<u16> {
@@ -80,12 +92,23 @@ fn monitor() -> Result<Monitor, String> {
         let (mut x, mut y) = (96, 96);
         let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         let r = info.rcMonitor;
+        let (w, h_px) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h_px <= 0 {
+            return Err("유효한 모니터 크기를 읽지 못했습니다.".into());
+        }
         Ok(Monitor {
             handle: h as _,
-            area: Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
+            area: Area::new(r.left, r.top, w, h_px),
             dpi: x.max(96),
         })
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureOrigin {
+    None,
+    Monitor(isize),
+    Demo,
+    File,
 }
 enum Source {
     Monitor,
@@ -119,11 +142,13 @@ enum Modal {
         owner: HWND,
         prefix: &'static str,
         pin_hwnd: Option<HWND>,
+        keep_open: bool,
     },
     ConfirmOcr {
         owner: HWND,
         tag: String,
         boost: bool,
+        persist_lang: bool,
     },
     HelpBox {
         text: String,
@@ -134,10 +159,12 @@ enum ModalResult {
     TrayMenu(u32),
     PinMenu(HWND, u32),
     OpenFile(Monitor, Option<PathBuf>),
-    SaveFile(Option<HWND>, Option<PathBuf>),
-    ConfirmOcr(bool, String, bool),
+    SaveFile(Option<HWND>, Option<PathBuf>, bool),
+    ConfirmOcr(bool, String, bool, bool),
     Done,
 }
+
+const TRAY_RESTORE_TIMER: usize = 2;
 
 struct App {
     hwnd: HWND,
@@ -165,8 +192,43 @@ struct App {
     select_pan_mouse: Option<Point>,
     in_modal: bool,
     pending_modal: Option<Modal>,
-    current_monitor: isize,
+    pending_tray_restore: bool,
+    pending_display_change: bool,
+    pending_suspend: bool,
+    tray_restore_retries: u8,
+    wts_registered: bool,
+    capture_origin: CaptureOrigin,
     last_region: Option<(isize, Area)>,
+    demo_last_crop: Option<Area>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.frame = None;
+        self.text = None;
+        self.pins.clear();
+        unsafe {
+            if self.timer_active && !self.hwnd.is_null() {
+                KillTimer(self.hwnd, 1);
+            }
+            if !self.hwnd.is_null() {
+                KillTimer(self.hwnd, TRAY_RESTORE_TIMER);
+            }
+            if self.wts_registered && !self.hwnd.is_null() {
+                let _ = WTSUnRegisterSessionNotification(self.hwnd);
+            }
+            if !self.entry.is_null() && IsWindow(self.entry) != 0 {
+                DestroyWindow(self.entry);
+            }
+            if !self.entry_font.is_null() {
+                DeleteObject(self.entry_font);
+            }
+            if !self.entry_bg_brush.is_null() {
+                ENTRY_BRUSH.with(|c| c.set(null_mut()));
+                DeleteObject(self.entry_bg_brush);
+            }
+        }
+    }
 }
 
 impl App {
@@ -253,18 +315,38 @@ impl App {
                 }
                 _ => return Ok(true),
             },
-            WM_TIMER => self.poll()?,
-            WM_DISPLAYCHANGE | WM_POWERBROADCAST
-                if msg == WM_DISPLAYCHANGE || wp == PBT_APMSUSPEND as usize =>
-            {
-                self.stop_capture();
-                if self.s.page != Page::Hidden {
-                    self.finish()
-                }
-                if msg == WM_DISPLAYCHANGE {
-                    for pin in &mut self.pins {
-                        let _ = pin.clamp_to_display();
+            WM_TIMER if wp == TRAY_RESTORE_TIMER => {
+                if self.tray.update(true, self.s.pending(), "") || self.tray_restore_retries == 0 {
+                    unsafe {
+                        KillTimer(self.hwnd, TRAY_RESTORE_TIMER);
                     }
+                    self.tray_restore_retries = 0;
+                } else {
+                    self.tray_restore_retries -= 1;
+                }
+                return Ok(true);
+            }
+            WM_TIMER => {
+                if !self.poll()? {
+                    return Ok(true);
+                }
+            }
+            WM_DISPLAYCHANGE => self.handle_display_change(),
+            WM_POWERBROADCAST if wp == PBT_APMSUSPEND as usize => self.handle_suspend(),
+            WM_WTSSESSION_CHANGE
+                if matches!(
+                    wp as u32,
+                    WTS_SESSION_LOCK | WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT
+                ) =>
+            {
+                self.handle_suspend();
+            }
+            WM_DPICHANGED => {
+                self.tray.refresh_icon(self.s.pending());
+                if self.s.page != Page::Hidden {
+                    let dpi = (wp & 0xffff).max(96) as u32;
+                    self.s.scale = Session::compute_scale(self.s.screen, dpi);
+                    self.s.layout();
                 }
             }
             WM_CLOSE => self.escape()?,
@@ -416,10 +498,20 @@ impl App {
                     let max_x = down.x.max(prev.x);
                     let min_y = down.y.min(prev.y);
                     let max_y = down.y.max(prev.y);
-                    let dx =
-                        (p.x - anchor.x).clamp(self.s.view.x - min_x, self.s.view.right() - max_x);
-                    let dy =
-                        (p.y - anchor.y).clamp(self.s.view.y - min_y, self.s.view.bottom() - max_y);
+                    let lo_x = self.s.view.x - min_x;
+                    let hi_x = self.s.view.right() - max_x;
+                    let lo_y = self.s.view.y - min_y;
+                    let hi_y = self.s.view.bottom() - max_y;
+                    let dx = if lo_x <= hi_x {
+                        (p.x - anchor.x).clamp(lo_x, hi_x)
+                    } else {
+                        0
+                    };
+                    let dy = if lo_y <= hi_y {
+                        (p.y - anchor.y).clamp(lo_y, hi_y)
+                    } else {
+                        0
+                    };
                     self.s.down = Some(Point::new(down.x + dx, down.y + dy));
                     self.s.cursor = Point::new(prev.x + dx, prev.y + dy);
                     panned_select = true;
@@ -502,12 +594,36 @@ impl App {
                 return Ok(true);
             }
             id if id != 0 && id == self.tray.restart => {
-                self.tray.update(true, self.s.pending(), "");
+                self.restore_tray();
             }
             _ => return Ok(false),
         }
         invalidate(self.hwnd);
         Ok(true)
+    }
+    fn handle_suspend(&mut self) {
+        self.stop_capture();
+        if self.s.page != Page::Hidden {
+            self.finish();
+        }
+    }
+    fn handle_display_change(&mut self) {
+        self.last_region = None;
+        self.stop_capture();
+        if self.s.page != Page::Hidden {
+            self.finish();
+        }
+        for pin in &mut self.pins {
+            let _ = pin.clamp_to_display();
+        }
+    }
+    fn restore_tray(&mut self) {
+        if !self.tray.update(true, self.s.pending(), "") {
+            self.tray_restore_retries = 5;
+            unsafe {
+                SetTimer(self.hwnd, TRAY_RESTORE_TIMER, 500, None);
+            }
+        }
     }
     fn end_drag(&mut self) -> Result<(), String> {
         let selecting = self.s.page == Page::Select;
@@ -517,10 +633,16 @@ impl App {
         self.s.swatch = None;
         self.s.finish_drag()?;
         if selecting && self.s.page == Page::Edit {
-            if self.current_monitor != 0
-                && let Some(rect) = self.s.last_crop
-            {
-                self.last_region = Some((self.current_monitor, rect));
+            if let Some(rect) = self.s.last_crop {
+                match self.capture_origin {
+                    CaptureOrigin::Monitor(mon) => {
+                        self.last_region = Some((mon, rect));
+                    }
+                    CaptureOrigin::Demo => {
+                        self.demo_last_crop = Some(rect);
+                    }
+                    CaptureOrigin::File | CaptureOrigin::None => {}
+                }
             }
             self.paint_buffer.take();
             if self.s.shots.len() == 1
@@ -581,11 +703,12 @@ impl App {
                 }
             }
             0x43 if s.down.is_none() => {
+                let keep_open = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                 self.swatch = s
                     .input
                     .as_ref()
                     .and_then(|img| img.pixel(s.view.map(s.cursor, img.w, img.h)));
-                return self.act(Action::Color);
+                return self.copy_color(keep_open);
             }
             _ => {}
         }
@@ -720,6 +843,9 @@ impl App {
                     {
                         self.s.show(Page::Edit)?;
                         self.show_toast("선택한 표시를 삭제했습니다.", false);
+                    } else {
+                        self.s.refresh_edit_preview();
+                        self.show_toast("변경 이력 한도(300회)에 도달했습니다.", true);
                     }
                     return Ok(());
                 }
@@ -737,40 +863,62 @@ impl App {
                         .is_some_and(|s| s.move_selected(dx, dy))
                     {
                         self.s.refresh_edit_preview();
+                    } else {
+                        self.s.refresh_edit_preview();
+                        self.show_toast("변경 이력 한도(300회)에 도달했습니다.", true);
                     }
                     return Ok(());
                 }
                 _ => {}
             }
         }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as _) < 0 };
+        let shift = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+        let alt = unsafe { GetKeyState(VK_MENU as _) < 0 };
+        let plain = !ctrl && !alt;
         let a = match key {
             VK_ESCAPE => return self.escape(),
-            0x31..=0x34
-                if self.s.page == Page::Ocr && unsafe { GetKeyState(VK_CONTROL as _) < 0 } =>
-            {
+            0x31..=0x34 if self.s.page == Page::Ocr && ctrl && !alt => {
                 Action::Format(key as usize - 0x31)
             }
-            0x43 if unsafe { GetKeyState(VK_CONTROL as _) < 0 } && self.s.page != Page::Select => {
-                Action::Copy
+            0x43 if ctrl && !alt && self.s.page != Page::Select => {
+                if self.s.buttons.iter().any(|b| b.action == Action::Copy) {
+                    self.copy_current(shift)?;
+                }
+                return Ok(());
             }
-            0x56 if unsafe { GetKeyState(VK_CONTROL as _) < 0 }
-                && self.s.page == Page::Edit
-                && self.s.shots.len() == 1 =>
-            {
+            0x56 if ctrl && !alt && self.s.page == Page::Edit && self.s.shots.len() == 1 => {
                 let img = output::read_image(self.hwnd)?;
                 self.s.shots.push(ici::edit::Shot::new(img));
-                self.s.show(Page::Pair)?;
+                if let Err(e) = self.s.show(Page::Pair) {
+                    self.s.shots.pop();
+                    return Err(e);
+                }
                 self.show_toast("클립보드 이미지를 B 참고 화면으로 불러왔습니다.", false);
                 return Ok(());
             }
+            0x53 if ctrl && !alt && !self.s.is_input() => {
+                if self.s.buttons.iter().any(|b| b.action == Action::Save) {
+                    self.save_current(shift);
+                }
+                return Ok(());
+            }
+            0x5a if ctrl && !alt && !self.s.is_input() && shift => Action::Redo,
+            0x5a if ctrl && !alt && !self.s.is_input() => Action::Undo,
+            0x59 if ctrl && !alt && !self.s.is_input() => Action::Redo,
             VK_RETURN
                 if matches!(self.s.page, Page::Note | Page::Callout)
                     || self.s.page == Page::Edit && self.s.shots.len() == 2 =>
             {
                 Action::Accept
             }
-            VK_RETURN => Action::Copy,
-            _ if self.s.is_input() => return Ok(()),
+            VK_RETURN => {
+                if self.s.buttons.iter().any(|b| b.action == Action::Copy) {
+                    self.copy_current(shift && !self.s.is_input())?;
+                }
+                return Ok(());
+            }
+            _ if self.s.is_input() || !plain => return Ok(()),
             0x45 => Action::Mark(ici::edit::Tool::Move),
             0x41 => Action::Mark(ici::edit::Tool::Arrow),
             0x42 => Action::Mark(ici::edit::Tool::Highlight),
@@ -783,10 +931,15 @@ impl App {
             0x56 => Action::InkColor,
             0x57 => Action::Weight,
             0x59 => Action::Redo,
-            0x5a if unsafe { GetKeyState(VK_SHIFT as _) < 0 } => Action::Redo,
+            0x5a if shift => Action::Redo,
             0x5a => Action::Undo,
             0x54 => Action::Ocr,
-            0x53 => Action::Save,
+            0x53 => {
+                if self.s.buttons.iter().any(|b| b.action == Action::Save) {
+                    self.save_current(shift);
+                }
+                return Ok(());
+            }
             0x50 => Action::Pin,
             0x46 => Action::Reference,
             0x44 => Action::Inspect,
@@ -814,6 +967,46 @@ impl App {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static ENTRY_BRUSH: Cell<HBRUSH> = const { Cell::new(null_mut()) };
+    static ORIG_ENTRY_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+}
+
+// Intercept WM_COPY / WM_CUT on the child EDIT control so Ctrl+C and right-click
+// copy always route through output::copy_text with all 3 Windows privacy flags.
+unsafe extern "system" fn entry_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_COPY || msg == WM_CUT {
+        unsafe {
+            let mut start = 0u32;
+            let mut end = 0u32;
+            SendMessageW(
+                hwnd,
+                EM_GETSEL,
+                (&raw mut start) as usize,
+                (&raw mut end) as isize,
+            );
+            if end > start {
+                let len = GetWindowTextLengthW(hwnd);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as _);
+                    if n > 0 {
+                        let s = (start as usize).min(n as usize);
+                        let e = (end as usize).min(n as usize);
+                        if e > s {
+                            let selected = String::from_utf16_lossy(&buf[s..e]);
+                            let owner = GetParent(hwnd);
+                            if output::copy_text(owner, &selected).is_ok() && msg == WM_CUT {
+                                let empty = [0u16];
+                                SendMessageW(hwnd, EM_REPLACESEL, 1, empty.as_ptr() as isize);
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+    }
+    let orig = ORIG_ENTRY_PROC.with(Cell::get);
+    unsafe { CallWindowProcW(orig, hwnd, msg, wp, lp) }
 }
 
 fn run_modal(modal: Modal) -> Result<ModalResult, String> {
@@ -841,11 +1034,18 @@ fn run_modal(modal: Modal) -> Result<ModalResult, String> {
             owner,
             prefix,
             pin_hwnd,
+            keep_open,
         } => Ok(ModalResult::SaveFile(
             pin_hwnd,
             output::choose(owner, true, prefix)?,
+            keep_open,
         )),
-        Modal::ConfirmOcr { owner, tag, boost } => {
+        Modal::ConfirmOcr {
+            owner,
+            tag,
+            boost,
+            persist_lang,
+        } => {
             let ok = cfg!(test)
                 || unsafe {
                     MessageBoxW(
@@ -855,7 +1055,7 @@ fn run_modal(modal: Modal) -> Result<ModalResult, String> {
                         MB_OKCANCEL | MB_ICONQUESTION,
                     ) == IDOK
                 };
-            Ok(ModalResult::ConfirmOcr(ok, tag, boost))
+            Ok(ModalResult::ConfirmOcr(ok, tag, boost, persist_lang))
         }
         Modal::HelpBox { text } => {
             tell(&text);
@@ -915,16 +1115,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
     }
     if msg == WM_PAINT {
         let mut paint = PAINTSTRUCT::default();
+        let mut missed = false;
         unsafe {
             let dc = BeginPaint(hwnd, &mut paint);
-            APP.with(|slot| {
-                if let Ok(state) = slot.try_borrow()
-                    && let Some(app) = state.as_ref()
-                {
-                    app.present(hwnd, dc)
+            APP.with(|slot| match slot.try_borrow() {
+                Ok(state) => {
+                    if let Some(app) = state.as_ref() {
+                        app.present(hwnd, dc);
+                    }
                 }
+                Err(_) => missed = true,
             });
             EndPaint(hwnd, &paint);
+            if missed {
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         return 0;
     }
@@ -936,6 +1141,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             return (Ok(false), None);
         };
         if app.in_modal {
+            if hwnd == app.hwnd {
+                if msg != 0 && msg == app.tray.restart {
+                    app.pending_tray_restore = true;
+                    app.restore_tray();
+                    return (Ok(true), None);
+                }
+                if msg == WM_DISPLAYCHANGE {
+                    app.pending_display_change = true;
+                    return (Ok(true), None);
+                }
+                if (msg == WM_POWERBROADCAST && wp == PBT_APMSUSPEND as usize)
+                    || (msg == WM_WTSSESSION_CHANGE
+                        && matches!(
+                            wp as u32,
+                            WTS_SESSION_LOCK | WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT
+                        ))
+                {
+                    app.pending_suspend = true;
+                    app.stop_capture();
+                    return (Ok(true), None);
+                }
+            }
             let swallow = matches!(
                 msg,
                 WM_CLOSE
@@ -954,7 +1181,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             return (Ok(swallow), None);
         }
         let res = if hwnd != app.hwnd {
-            app.pin_event(hwnd, msg, wp)
+            app.pin_event(hwnd, msg, wp, lp)
         } else {
             app.handle(msg, wp, lp)
         };
@@ -986,6 +1213,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             };
             app.in_modal = false;
             let res = modal_res.and_then(|outcome| app.finish_modal(outcome));
+            if std::mem::take(&mut app.pending_tray_restore) {
+                app.restore_tray();
+            }
+            if std::mem::take(&mut app.pending_display_change) {
+                app.handle_display_change();
+            }
+            if std::mem::take(&mut app.pending_suspend) {
+                app.handle_suspend();
+            }
             let next = app.pending_modal.take();
             (res, next)
         });
@@ -1039,6 +1275,23 @@ fn create_app() -> Result<App, String> {
         if RegisterClassW(&wc) == 0 {
             return Err("창 클래스 등록 오류".into());
         }
+        struct ClassRollback {
+            module: HMODULE,
+            armed: bool,
+        }
+        impl Drop for ClassRollback {
+            fn drop(&mut self) {
+                if self.armed {
+                    unsafe {
+                        UnregisterClassW(wide("IciPoint").as_ptr(), self.module);
+                    }
+                }
+            }
+        }
+        let mut class_guard = ClassRollback {
+            module,
+            armed: true,
+        };
         let window = |name: &str| {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -1056,6 +1309,9 @@ fn create_app() -> Result<App, String> {
             )
         };
         let hwnd = window("ici. Just point.");
+        if hwnd.is_null() {
+            return Err("창 생성 오류".into());
+        }
         let entry = CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),
@@ -1072,8 +1328,17 @@ fn create_app() -> Result<App, String> {
             module,
             null(),
         );
-        if hwnd.is_null() || entry.is_null() {
+        if entry.is_null() {
+            DestroyWindow(hwnd);
             return Err("창 생성 오류".into());
+        }
+        let prev_proc = SetWindowLongPtrW(entry, GWLP_WNDPROC, entry_proc as *const () as isize);
+        if prev_proc != 0 {
+            let orig: WNDPROC = std::mem::transmute::<
+                isize,
+                Option<unsafe extern "system" fn(HWND, u32, usize, isize) -> isize>,
+            >(prev_proc);
+            ORIG_ENTRY_PROC.with(|c| c.set(orig));
         }
         let entry_bg_brush = CreateSolidBrush(draw::colorref(draw::ENTRY_BG));
         ENTRY_BRUSH.with(|c| c.set(entry_bg_brush));
@@ -1082,17 +1347,31 @@ fn create_app() -> Result<App, String> {
         } else {
             ici::config::Config::load_default()
         };
+        let wts_registered =
+            !cfg!(test) && WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
         let mut tray = tray::Tray::new(hwnd, config.shortcut);
-        if !tray.update(
-            true,
-            false,
-            &format!(
+        let start_msg = if tray.has_key() {
+            format!(
                 "{} 로 화면을 선택하세요. 오른쪽 클릭으로 단축키 변경과 종료가 가능합니다.",
                 tray.shortcut()
-            ),
-        ) {
+            )
+        } else {
+            "기본 단축키가 다른 앱과 겹쳐 트레이 아이콘 클릭으로 시작합니다. 오른쪽 클릭으로 단축키를 고를 수 있습니다.".into()
+        };
+        if !tray.update(true, false, &start_msg) {
+            drop(tray);
+            if wts_registered {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
+            DestroyWindow(entry);
+            if !entry_bg_brush.is_null() {
+                ENTRY_BRUSH.with(|c| c.set(null_mut()));
+                DeleteObject(entry_bg_brush);
+            }
+            DestroyWindow(hwnd);
             return Err("트레이 아이콘 등록 실패".into());
         }
+        class_guard.armed = false;
         let mut app = App {
             hwnd,
             pins: vec![],
@@ -1118,8 +1397,14 @@ fn create_app() -> Result<App, String> {
             select_pan_mouse: None,
             in_modal: false,
             pending_modal: None,
-            current_monitor: 0,
+            pending_tray_restore: false,
+            pending_display_change: false,
+            pending_suspend: false,
+            tray_restore_retries: 0,
+            wts_registered,
+            capture_origin: CaptureOrigin::None,
             last_region: None,
+            demo_last_crop: None,
         };
         app.apply_preferences();
         Ok(app)
@@ -1129,17 +1414,22 @@ fn create_app() -> Result<App, String> {
 fn destroy_app(app: App) {
     unsafe {
         let hwnd = app.hwnd;
-        DestroyWindow(app.entry);
-        if !app.entry_font.is_null() {
-            DeleteObject(app.entry_font);
-        }
-        if !app.entry_bg_brush.is_null() {
-            ENTRY_BRUSH.with(|c| c.set(null_mut()));
-            DeleteObject(app.entry_bg_brush);
-        }
         drop(app);
-        DestroyWindow(hwnd);
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
         UnregisterClassW(wide("IciPoint").as_ptr(), GetModuleHandleW(null()));
+    }
+}
+
+struct MutexGuard(HANDLE);
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -1148,8 +1438,13 @@ fn launch(demo: bool) -> Result<(), String> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let lock = CreateMutexW(null(), 0, wide("Local\\ici.point.desktop").as_ptr());
         if lock.is_null() {
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                tell("ici가 이미 실행 중입니다(관리자 권한). 트레이에서 단축키를 확인하세요.");
+                return Ok(());
+            }
             return Err("ici 시작 실패".into());
         }
+        let _lock = MutexGuard(lock);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
             return Ok(());
@@ -1157,15 +1452,20 @@ fn launch(demo: bool) -> Result<(), String> {
         let mut app = create_app()?;
         let hwnd = app.hwnd;
         let entry = app.entry;
-        if demo {
-            app.call(Source::Sample)?
+        if demo && let Err(e) = app.call(Source::Sample) {
+            destroy_app(app);
+            return Err(e);
         }
         APP.with(|a| a.replace(Some(app)));
         invalidate(hwnd);
         let mut m = MSG::default();
+        let mut loop_err: Option<String> = None;
         loop {
             match GetMessageW(&mut m, null_mut(), 0, 0) {
-                -1 => return Err("메시지 처리 오류".into()),
+                -1 => {
+                    loop_err = Some("메시지 처리 오류".into());
+                    break;
+                }
                 0 => break,
                 _ => {}
             }
@@ -1189,7 +1489,9 @@ fn launch(demo: bool) -> Result<(), String> {
         if let Some(app) = APP.with(|s| s.take()) {
             destroy_app(app);
         }
-        CloseHandle(lock);
+        if let Some(e) = loop_err {
+            return Err(e);
+        }
     }
     Ok(())
 }

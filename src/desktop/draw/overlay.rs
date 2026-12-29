@@ -173,8 +173,9 @@ impl Session {
         };
 
         let toast_box = self.toast.as_ref().map(|(msg, _)| {
-            let tw = ((msg.chars().count() as i32 * px(12) + px(52)).clamp(px(200), s.w - px(80)))
-                .min(px(560));
+            let max_w = (s.w - px(80)).max(px(120)).min(px(560));
+            let min_w = px(200).min(max_w);
+            let tw = (msg.chars().count() as i32 * px(12) + px(52)).clamp(min_w, max_w);
             Area::new((s.w - tw) / 2, px(64), tw, px(36))
         });
         let help_card = self.show_help.then(|| {

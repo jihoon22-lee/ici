@@ -1,7 +1,8 @@
 use super::{cursor, wide};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::HWND,
+    System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
         Input::KeyboardAndMouse::*,
@@ -39,8 +40,40 @@ fn write(buf: &mut [u16], s: &str) {
     }
 }
 
+fn create_tray_icon() -> (HICON, bool) {
+    unsafe {
+        let dpi = GetDpiForSystem().max(96);
+        let size = (GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64)) as u32;
+        let pixels = ici::canvas::render_brand_icon(size);
+        let stride = (size.div_ceil(16) * 2) as usize;
+        let mut mask = vec![0u8; stride * size as usize];
+        for y in 0..size as usize {
+            for x in 0..size as usize {
+                if (pixels[y * size as usize + x] >> 24) < 128 {
+                    mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        let icon = CreateIcon(
+            null_mut(),
+            size as i32,
+            size as i32,
+            1,
+            32,
+            mask.as_ptr(),
+            pixels.as_ptr().cast(),
+        );
+        if !icon.is_null() {
+            return (icon, true);
+        }
+        let fallback = LoadIconW(GetModuleHandleW(null()), 101usize as _);
+        (fallback, false)
+    }
+}
+
 pub struct Tray {
     data: NOTIFYICONDATAW,
+    owns_icon: bool,
     key: Option<usize>,
     pub restart: u32,
 }
@@ -49,32 +82,17 @@ impl Tray {
         if cfg!(test) {
             return Self {
                 data: NOTIFYICONDATAW::default(),
+                owns_icon: false,
                 key: None,
                 restart: 0,
             };
         }
         unsafe {
-            let dpi = GetDpiForSystem().max(96);
-            let size = (GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64)) as u32;
-            let pixels = ici::canvas::render_brand_icon(size);
-            let stride = (size.div_ceil(16) * 2) as usize;
-            let mut mask = vec![0u8; stride * size as usize];
-            for y in 0..size as usize {
-                for x in 0..size as usize {
-                    if (pixels[y * size as usize + x] >> 24) < 128 {
-                        mask[y * stride + x / 8] |= 0x80 >> (x % 8);
-                    }
-                }
+            let (icon, owns_icon) = create_tray_icon();
+            let restart = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            if restart != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, restart, MSGFLT_ALLOW, null_mut());
             }
-            let icon = CreateIcon(
-                null_mut(),
-                size as i32,
-                size as i32,
-                1,
-                32,
-                mask.as_ptr(),
-                pixels.as_ptr().cast(),
-            );
             let mut tray = Self {
                 data: NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as _,
@@ -84,8 +102,9 @@ impl Tray {
                     hIcon: icon,
                     ..Default::default()
                 },
+                owns_icon,
                 key: None,
-                restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                restart,
             };
             if let Some(pref) = preferred_key.filter(|&i| i < KEYS.len()) {
                 let _ = tray.set_key(pref);
@@ -99,6 +118,28 @@ impl Tray {
             }
             tray
         }
+    }
+    pub fn refresh_icon(&mut self, pending: bool) {
+        if self.data.hWnd.is_null() || cfg!(test) {
+            return;
+        }
+        let (icon, owns) = create_tray_icon();
+        if icon.is_null() {
+            return;
+        }
+        let old = self.data.hIcon;
+        let old_owned = self.owns_icon;
+        self.data.hIcon = icon;
+        self.owns_icon = owns;
+        let _ = self.update(false, pending, "");
+        if old_owned && !old.is_null() {
+            unsafe {
+                DestroyIcon(old);
+            }
+        }
+    }
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
     }
     pub fn shortcut(&self) -> &'static str {
         self.key.map(|k| KEYS[k].0).unwrap_or("트레이 아이콘 클릭")
@@ -166,6 +207,9 @@ pub struct MenuState {
 pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u32 {
     unsafe {
         let h = CreatePopupMenu();
+        if h.is_null() {
+            return 0;
+        }
         let append = |id: u32, s: &str, flags: u32| {
             AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
         };
@@ -244,7 +288,9 @@ impl Drop for Tray {
                 UnregisterHotKey(self.data.hWnd, KEY as i32 + k as i32);
             }
             Shell_NotifyIconW(NIM_DELETE, &self.data);
-            DestroyIcon(self.data.hIcon);
+            if self.owns_icon && !self.data.hIcon.is_null() {
+                DestroyIcon(self.data.hIcon);
+            }
         }
     }
 }

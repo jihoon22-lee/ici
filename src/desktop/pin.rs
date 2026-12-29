@@ -26,8 +26,12 @@ pub struct Pin {
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        unsafe {
-            DestroyWindow(self.hwnd);
+        if !self.hwnd.is_null() {
+            unsafe {
+                if IsWindow(self.hwnd) != 0 {
+                    DestroyWindow(self.hwnd);
+                }
+            }
         }
     }
 }
@@ -60,6 +64,27 @@ fn clamp_to_area(rect: Area, screen: Area) -> Area {
 }
 
 impl Pin {
+    fn own_monitor(&self) -> Option<(Area, u32)> {
+        unsafe {
+            let h = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as _,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(h, &mut info) == 0 {
+                return None;
+            }
+            let r = info.rcMonitor;
+            let (w, h_px) = (r.right - r.left, r.bottom - r.top);
+            if w <= 0 || h_px <= 0 {
+                return None;
+            }
+            let (mut dx, mut dy) = (96, 96);
+            let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            Some((Area::new(r.left, r.top, w, h_px), dx.max(96)))
+        }
+    }
+
     fn place(&self, rect: Area) -> Result<(), String> {
         unsafe {
             if SetLayeredWindowAttributes(self.hwnd, 0, self.alpha, LWA_ALPHA) == 0
@@ -150,12 +175,16 @@ impl Pin {
             rect.right - rect.left,
             rect.bottom - rect.top,
         );
-        let screen = monitor()?.area;
+        let (screen, dpi) = self
+            .own_monitor()
+            .or_else(|| monitor().ok().map(|m| (m.area, m.dpi)))
+            .ok_or("모니터 정보를 읽지 못했습니다.")?;
+        let dpx = |n: i32| ((n as f64 * dpi as f64) / 96.0).round() as i32;
         *self.cache.borrow_mut() = None;
         if !self.collapsed {
             self.saved_size = Some((cur.w, cur.h));
             self.collapsed = true;
-            let chip = clamp_to_area(Area::new(cur.x, cur.y, 168, 32), screen);
+            let chip = clamp_to_area(Area::new(cur.x, cur.y, dpx(168), dpx(32)), screen);
             self.place(chip)
         } else {
             self.collapsed = false;
@@ -173,16 +202,9 @@ impl Pin {
         if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
             return Ok(());
         }
-        let h = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as _,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(h, &mut info) } == 0 {
+        let Some((screen, _)) = self.own_monitor() else {
             return Ok(());
-        }
-        let r = info.rcMonitor;
-        let screen = Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        };
         let current = Area::new(
             rect.left,
             rect.top,
@@ -213,7 +235,11 @@ impl Pin {
             rect.right - rect.left,
             rect.bottom - rect.top,
         );
-        let screen = monitor()?.area;
+        let screen = self
+            .own_monitor()
+            .map(|(area, _)| area)
+            .or_else(|| monitor().ok().map(|m| m.area))
+            .ok_or("모니터 정보를 읽지 못했습니다.")?;
         if delta == 0 {
             self.zoom = 1.;
             self.alpha = 255;
@@ -267,10 +293,13 @@ pub fn popup_menu(hwnd: HWND, collapsed: bool, total_pins: usize) -> u32 {
     }
     unsafe {
         let h = CreatePopupMenu();
+        if h.is_null() {
+            return 0;
+        }
         let append = |id: u32, s: &str, flags: u32| {
             AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
         };
-        append(PIN_COPY, "원본 해상도로 복사   (Ctrl+클릭)", 0);
+        append(PIN_COPY, "원본 해상도로 복사   (Ctrl+C / Ctrl+클릭)", 0);
         append(PIN_SAVE, "PNG 저장…   (Ctrl+S)", 0);
         append(PIN_OCR, "글자 읽기 (OCR)   (T)", 0);
         append(PIN_EDIT, "다시 편집   (E)", 0);
@@ -357,8 +386,11 @@ impl App {
             saved_size: None,
             cache: RefCell::new(None),
         };
-        pin.place(dst)?;
         self.pins.push(pin);
+        if let Err(e) = self.pins.last().expect("just pushed").place(dst) {
+            self.pins.pop();
+            return Err(e);
+        }
         self.finish();
         invalidate(hwnd);
         self.tray.update(
@@ -381,9 +413,10 @@ impl App {
             }
             PIN_SAVE => {
                 self.pending_modal = Some(Modal::SaveFile {
-                    owner: self.hwnd,
+                    owner: hwnd,
                     prefix: "ici-pin",
                     pin_hwnd: Some(hwnd),
+                    keep_open: false,
                 });
             }
             PIN_OCR => {
@@ -416,12 +449,27 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn pin_event(&mut self, hwnd: HWND, msg: u32, wp: usize) -> Result<bool, String> {
+    pub(super) fn pin_event(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+    ) -> Result<bool, String> {
         let Some(idx) = self.pins.iter().position(|p| p.hwnd == hwnd) else {
             return Ok(false);
         };
         let control = unsafe { GetKeyState(VK_CONTROL as _) < 0 };
         match msg {
+            WM_NCDESTROY => {
+                let mut removed = self.pins.remove(idx);
+                removed.hwnd = null_mut();
+                return Ok(false);
+            }
+            WM_DPICHANGED => {
+                *self.pins[idx].cache.borrow_mut() = None;
+                invalidate(hwnd);
+            }
             WM_CLOSE => {
                 self.pins.remove(idx);
             }
@@ -435,26 +483,32 @@ impl App {
             WM_LBUTTONDBLCLK => {
                 self.pins[idx].toggle_collapse()?;
             }
-            WM_KEYDOWN => match wp as u16 {
-                VK_ESCAPE => {
-                    self.pins.remove(idx);
+            WM_KEYDOWN => {
+                if lp & (1 << 30) != 0 {
+                    return Ok(true);
                 }
-                0x53 if control => self.pin_action_by_hwnd(hwnd, PIN_SAVE)?,
-                0x54 => self.pin_action_by_hwnd(hwnd, PIN_OCR)?,
-                0x45 => self.pin_action_by_hwnd(hwnd, PIN_EDIT)?,
-                0x43 => {
-                    if let Some(rgb) = self.pins[idx].sample_cursor_rgb() {
-                        let hex = format!("#{rgb:06X}");
-                        output::copy_text(self.hwnd, &hex)?;
-                        self.tray.update(
-                            false,
-                            self.s.pending(),
-                            &format!("{hex} 색상을 복사했습니다."),
-                        );
+                match wp as u16 {
+                    VK_ESCAPE => {
+                        self.pins.remove(idx);
                     }
+                    0x53 if control => self.pin_action_by_hwnd(hwnd, PIN_SAVE)?,
+                    0x43 if control => self.pin_action_by_hwnd(hwnd, PIN_COPY)?,
+                    0x54 if !control => self.pin_action_by_hwnd(hwnd, PIN_OCR)?,
+                    0x45 if !control => self.pin_action_by_hwnd(hwnd, PIN_EDIT)?,
+                    0x43 if !control => {
+                        if let Some(rgb) = self.pins[idx].sample_cursor_rgb() {
+                            let hex = format!("#{rgb:06X}");
+                            output::copy_text(self.hwnd, &hex)?;
+                            self.tray.update(
+                                false,
+                                self.s.pending(),
+                                &format!("{hex} 색상을 복사했습니다."),
+                            );
+                        }
+                    }
+                    _ => return Ok(false),
                 }
-                _ => return Ok(false),
-            },
+            }
             WM_LBUTTONDOWN if control => {
                 self.pin_action_by_hwnd(hwnd, PIN_COPY)?;
             }

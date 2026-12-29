@@ -6,6 +6,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=packaging/ici.rc");
+    println!("cargo:rerun-if-changed=packaging/ici.manifest");
     println!("cargo:rerun-if-changed=src/brand_icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=ICI_RC");
@@ -24,6 +25,11 @@ fn main() {
         .replace("$VERSION", version)
         .replace("$NUMERIC", &numeric);
     fs::write(dir.join("ici.rc"), rc).unwrap();
+    fs::write(
+        dir.join("ici.manifest"),
+        include_str!("packaging/ici.manifest"),
+    )
+    .unwrap();
     fs::write(dir.join("ici.ico"), icon()).unwrap();
     let compiler = env::var_os("ICI_RC")
         .map(PathBuf::from)
