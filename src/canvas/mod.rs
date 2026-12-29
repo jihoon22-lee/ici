@@ -549,21 +549,46 @@ impl<'a> Canvas<'a> {
 
     /// Composite an ARGB (0xAARRGGBB) stamp at top-left `at`.
     pub fn blit_argb(&mut self, at: Point, sw: i32, sh: i32, src: &[u32]) {
-        if sw <= 0 || sh <= 0 || src.len() < (sw * sh) as usize {
+        self.blit_argb_scaled(at, sw, sh, src, sw, sh);
+    }
+
+    /// Composite a scaled ARGB (0xAARRGGBB) stamp directly into the clipped destination
+    /// without allocating an intermediate resized buffer.
+    pub fn blit_argb_scaled(
+        &mut self,
+        at: Point,
+        sw: i32,
+        sh: i32,
+        src: &[u32],
+        dst_w: i32,
+        dst_h: i32,
+    ) {
+        if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
             return;
         }
-        let dst_rect = Area::new(at.x, at.y, sw, sh);
+        let Some(src_len) = (sw as usize).checked_mul(sh as usize) else {
+            return;
+        };
+        if src.len() < src_len {
+            return;
+        }
+        let dst_rect = Area::new(at.x, at.y, dst_w, dst_h);
         let Some(clip) = self.bounds().clip(dst_rect) else {
             return;
         };
+        let dw = i64::from(dst_w);
+        let dh = i64::from(dst_h);
+        let sw64 = i64::from(sw);
+        let sh64 = i64::from(sh);
         for y in clip.y..clip.bottom() {
-            let sy = (y - at.y) * sw;
-            let dy = y * self.w;
+            let sy = ((i64::from(y - at.y) * sh64) / dh).clamp(0, sh64 - 1) as usize * sw as usize;
+            let dy = (y * self.w) as usize;
             for x in clip.x..clip.right() {
-                let sp = src[(sy + (x - at.x)) as usize];
+                let sx = ((i64::from(x - at.x) * sw64) / dw).clamp(0, sw64 - 1) as usize;
+                let sp = src[sy + sx];
                 let a = (sp >> 24) as u8;
                 if a != 0 {
-                    let idx = (dy + x) as usize;
+                    let idx = dy + x as usize;
                     self.pixels[idx] = blend_px(self.pixels[idx], sp, a);
                 }
             }

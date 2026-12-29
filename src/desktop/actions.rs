@@ -72,7 +72,7 @@ impl App {
         match source {
             Source::Png => {
                 self.pending_modal = Some(Modal::OpenFile {
-                    owner: self.hwnd,
+                    owner: null_mut(),
                     display,
                 });
             }
@@ -80,7 +80,9 @@ impl App {
                 let img = output::read_image(self.hwnd)?;
                 self.open_image_directly(img, false, false)?
             }
-            Source::Sample => self.open(smoke::sample()?, display, vec![], None)?,
+            Source::Sample => {
+                self.open(smoke::sample()?, display, vec![], None, CaptureOrigin::Demo)?
+            }
             Source::Monitor | Source::Repeat => {
                 let auto_crop = if matches!(source, Source::Repeat) {
                     let Some((mon, rect)) = self.last_region else {
@@ -116,33 +118,39 @@ impl App {
         }
         Ok(())
     }
-    pub(super) fn poll(&mut self) -> Result<(), String> {
+    pub(super) fn poll(&mut self) -> Result<bool, String> {
+        let mut dirty = false;
         if let Some(until) = self.toast_until
             && Instant::now() >= until
         {
             self.toast_until = None;
             self.s.toast = None;
             let _ = self.sync_timer();
-            invalidate(self.hwnd);
+            dirty = true;
         }
         if let Some(at) = self.delay {
             let Some(late) = Instant::now().checked_duration_since(at) else {
-                return Ok(());
+                return Ok(dirty);
             };
             if late > Duration::from_secs(1) {
                 self.stop_capture();
-                return Ok(());
+                return Ok(dirty);
             }
             self.delay = None;
             let _ = self.sync_timer();
-            return self.call(Source::Monitor);
+            self.call(Source::Monitor)?;
+            return Ok(true);
         }
         if let Some(task) = &self.frame {
             let Some(result) = task.take() else {
-                return Ok(());
+                return Ok(dirty);
             };
             self.frame = None;
             let _ = self.sync_timer();
+            if self.s.page != Page::Hidden {
+                // Discard stale frame if another mode (e.g. Pin Edit/OCR) opened while waiting.
+                return Ok(dirty);
+            }
             let CaptureFrame {
                 image: img,
                 monitor: m,
@@ -152,21 +160,29 @@ impl App {
             if img.w != m.area.w || img.h != m.area.h {
                 return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
             }
-            self.open(img, m, windows, auto_crop)?
+            self.open(img, m, windows, auto_crop, CaptureOrigin::Monitor(m.handle))?;
+            dirty = true;
         }
         if let Some(task) = &self.text {
             let Some(result) = task.take() else {
-                return Ok(());
+                return Ok(dirty);
             };
             self.text = None;
             let _ = self.sync_timer();
+            if self.s.page != Page::Ocr {
+                return Ok(dirty);
+            }
+            dirty = true;
             unsafe {
                 EnableWindow(self.entry, 1);
-                SetFocus(self.entry);
+                if !self.s.show_help {
+                    SetFocus(self.entry);
+                }
             }
             match result {
                 Ok(mut reading) if !reading.text.trim().is_empty() => {
                     if self.ocr_boosted {
+                        reading.words.retain(|w| w.bounds.w > 0 && w.bounds.h > 0);
                         for w in &mut reading.words {
                             w.bounds = Area::new(
                                 w.bounds.x / 2,
@@ -204,7 +220,7 @@ impl App {
             }
         }
         let _ = self.sync_timer();
-        Ok(())
+        Ok(dirty)
     }
     pub(super) fn tray_action(&mut self, action: u32) -> Result<(), String> {
         match action {
@@ -250,24 +266,30 @@ impl App {
             ModalResult::PinMenu(hwnd, cmd) if cmd != 0 => self.pin_action_by_hwnd(hwnd, cmd)?,
             ModalResult::OpenFile(display, Some(path)) => {
                 let img = native::read_image_file(&path)?;
-                self.open(img, display, vec![], None)?;
+                self.open(img, display, vec![], None, CaptureOrigin::File)?;
             }
-            ModalResult::SaveFile(Some(pin_hwnd), Some(name)) => {
+            ModalResult::SaveFile(Some(pin_hwnd), Some(name), _) => {
                 if let Some(pin) = self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
-                    ici::save::save_png(&name, &pin.image)?;
+                    ici::save::save_png(&name, &pin.image).map_err(|e| {
+                        format!("PNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
+                    })?;
                     self.tray
                         .update(false, self.s.pending(), "고정 이미지를 PNG로 저장했습니다.");
                 }
             }
-            ModalResult::SaveFile(None, Some(name)) => {
+            ModalResult::SaveFile(None, Some(name), keep_open) => {
                 ici::save::save_png(&name, self.s.output()?.as_ref()).map_err(|e| {
                     format!("PNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
                 })?;
-                self.finish();
-                self.tray.update(false, false, "PNG로 저장했습니다.");
+                if keep_open {
+                    self.show_toast("PNG로 저장했습니다 · 계속 작업", false);
+                } else {
+                    self.finish();
+                    self.tray.update(false, false, "PNG로 저장했습니다.");
+                }
             }
-            ModalResult::ConfirmOcr(true, tag, boost) => {
-                self.start_ocr(tag, boost, true)?;
+            ModalResult::ConfirmOcr(true, tag, boost, persist_lang) => {
+                self.start_ocr(tag, boost, true, persist_lang)?;
             }
             _ => {}
         }
@@ -281,6 +303,7 @@ impl App {
         ocr: bool,
         replace_session: bool,
     ) -> Result<(), String> {
+        self.stop_capture();
         if self.s.page != Page::Hidden
             || (replace_session && !self.s.shots.is_empty())
             || self.s.shots.len() >= 2
@@ -290,13 +313,20 @@ impl App {
         self.previous = unsafe { GetForegroundWindow() };
         let m = monitor()?;
         self.swatch = None;
-        self.current_monitor = 0;
+        self.capture_origin = CaptureOrigin::None;
         self.s.screen = m.area;
         self.s.scale = Session::compute_scale(m.area, m.dpi);
         self.s.shots.push(ici::edit::Shot::new(img));
         self.s.tool = ici::edit::Tool::Arrow;
-        self.s.show(Page::Edit)?;
-        self.display()?;
+        if let Err(e) = self.s.show(Page::Edit) {
+            self.finish();
+            return Err(e);
+        }
+        self.tray.update(false, false, "");
+        if let Err(e) = self.display() {
+            self.finish();
+            return Err(e);
+        }
         if ocr {
             self.act(Action::Ocr)?;
         }
@@ -308,14 +338,22 @@ impl App {
         m: Monitor,
         windows: Vec<Area>,
         auto_crop: Option<Area>,
+        origin: CaptureOrigin,
     ) -> Result<(), String> {
+        self.hide_entry();
         self.swatch = None;
-        self.current_monitor = if self.practice { 0 } else { m.handle };
+        self.capture_origin = origin;
         self.s.begin(img, m.area, m.dpi);
         self.s.windows = windows;
         self.s.window_snap = !self.s.windows.is_empty();
-        if let Some((mon, rect)) = self.last_region
-            && (self.practice || mon == m.handle)
+        let candidate_same = match origin {
+            CaptureOrigin::Demo => self.demo_last_crop,
+            CaptureOrigin::Monitor(handle) => self
+                .last_region
+                .and_then(|(mon, rect)| (mon == handle).then_some(rect)),
+            CaptureOrigin::File | CaptureOrigin::None => None,
+        };
+        if let Some(rect) = candidate_same
             && self
                 .s
                 .input
@@ -324,11 +362,21 @@ impl App {
         {
             self.s.same_rect = Some(rect);
         }
-        if let Some(rect) = auto_crop {
+        if let Some(rect) = auto_crop
+            && self
+                .s
+                .input
+                .as_ref()
+                .is_some_and(|i| i.bounds().clip(rect) == Some(rect))
+        {
             self.s.same_rect = Some(rect);
             if self.s.select_same_rect()? {
                 self.paint_buffer.take();
-                return self.display();
+                if let Err(e) = self.display() {
+                    self.finish();
+                    return Err(e);
+                }
+                return Ok(());
             }
         }
         if self.practice {
@@ -344,7 +392,11 @@ impl App {
         if self.s.view.contains(local) {
             self.s.cursor = local
         }
-        self.display()
+        if let Err(e) = self.display() {
+            self.finish();
+            return Err(e);
+        }
+        Ok(())
     }
     fn display(&self) -> Result<(), String> {
         let r = self.s.screen;
@@ -367,9 +419,16 @@ impl App {
     }
     fn read_entry(&self) -> String {
         unsafe {
-            let mut buf = vec![0; GetWindowTextLengthW(self.entry) as usize + 1];
+            let len = GetWindowTextLengthW(self.entry);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; len as usize + 1];
             let n = GetWindowTextW(self.entry, buf.as_mut_ptr(), buf.len() as _);
-            String::from_utf16_lossy(&buf[..n as usize])
+            if n <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])
         }
     }
     fn hide_entry(&mut self) {
@@ -405,7 +464,7 @@ impl App {
                 match page {
                     Page::Callout => 64,
                     Page::Note => 160,
-                    _ => 65535,
+                    _ => 512 * 1024,
                 },
                 0,
             );
@@ -415,7 +474,13 @@ impl App {
         }
         Ok(())
     }
-    fn start_ocr(&mut self, tag: String, boost: bool, confirmed: bool) -> Result<(), String> {
+    fn start_ocr(
+        &mut self,
+        tag: String,
+        boost: bool,
+        confirmed: bool,
+        persist_lang: bool,
+    ) -> Result<(), String> {
         if self.text.is_some() {
             return Ok(());
         }
@@ -444,8 +509,13 @@ impl App {
                 owner: self.hwnd,
                 tag,
                 boost,
+                persist_lang,
             });
             return Ok(());
+        }
+        if persist_lang {
+            self.config.ocr_lang = Some(tag.clone());
+            self.save_config();
         }
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag.clone();
@@ -490,6 +560,8 @@ impl App {
         self.stop_capture();
         self.toast_until = None;
         self.practice = false;
+        self.capture_origin = CaptureOrigin::None;
+        self.demo_last_crop = None;
         self.mouse_select_drag = false;
         self.select_pan_mouse = None;
         self.hidden();
@@ -501,17 +573,34 @@ impl App {
     pub(super) fn resume(&mut self) -> Result<(), String> {
         self.frame = None;
         let _ = self.sync_timer();
+        self.s.input = None;
+        self.s.shade.take();
+        self.s.windows.clear();
         self.swatch = None;
         self.paint_buffer.take();
         self.s.shots.truncate(1);
-        let m = monitor()?;
+        let m = match monitor() {
+            Ok(m) => m,
+            Err(e) => {
+                self.finish();
+                return Err(e);
+            }
+        };
         self.s.screen = m.area;
         self.s.scale = Session::compute_scale(m.area, m.dpi);
-        self.s.show(Page::Edit)?;
+        if let Err(e) = self.s.show(Page::Edit) {
+            self.finish();
+            return Err(e);
+        }
         self.tray.update(false, false, "");
-        self.display()
+        if let Err(e) = self.display() {
+            self.finish();
+            return Err(e);
+        }
+        Ok(())
     }
     pub(super) fn escape(&mut self) -> Result<(), String> {
+        self.pressed = None;
         if self.s.show_help {
             self.set_help(false);
             return Ok(());
@@ -524,6 +613,9 @@ impl App {
                 ReleaseCapture();
             }
             return Ok(());
+        }
+        unsafe {
+            ReleaseCapture();
         }
         match self.s.page {
             Page::Ocr | Page::Note | Page::Callout => {
@@ -638,9 +730,13 @@ impl App {
                     .into();
                 }
             }
-            Reference if self.practice => {
-                self.open(smoke::reference()?, monitor()?, vec![], None)?
-            }
+            Reference if self.practice => self.open(
+                smoke::reference()?,
+                monitor()?,
+                vec![],
+                None,
+                CaptureOrigin::Demo,
+            )?,
             Reference => {
                 self.s.show(Page::Hidden)?;
                 self.hidden();
@@ -698,11 +794,22 @@ impl App {
                 self.s.show(Page::Pair)?
             }
             PairLayout => {
-                let next = !self.s.is_pair_vertical();
-                self.s.pair_vertical = Some(next);
-                self.config.pair_vertical = Some(next);
+                let auto = self.s.recommended_pair_vertical();
+                let next = match self.s.pair_vertical {
+                    None => Some(!auto),
+                    Some(v) if v != auto => Some(auto),
+                    Some(_) => None,
+                };
+                self.s.pair_vertical = next;
+                self.config.pair_vertical = next;
                 self.save_config();
                 self.s.show(Page::Pair)?;
+                let label = match next {
+                    Some(true) => "위·아래 세로 배치",
+                    Some(false) => "좌·우 가로 배치",
+                    None => "자동 배치 추천으로 복원했습니다.",
+                };
+                self.show_toast(label, false);
             }
             Preset(intent) => {
                 self.s.intent = intent;
@@ -722,18 +829,16 @@ impl App {
             }
             Ocr => {
                 let lang = self.s.language.clone();
-                self.start_ocr(lang, false, false)?
+                self.start_ocr(lang, false, false, false)?
             }
             OcrLang(idx) => {
                 if let Some((tag, _)) = self.s.ocr_langs.get(idx).cloned() {
-                    self.config.ocr_lang = Some(tag.clone());
-                    self.save_config();
-                    self.start_ocr(tag, false, false)?
+                    self.start_ocr(tag, false, false, true)?
                 }
             }
             Boost => {
                 let lang = self.s.language.clone();
-                self.start_ocr(lang, true, false)?
+                self.start_ocr(lang, true, false, false)?
             }
             Format(index) => {
                 if self.text.is_some() || index == self.s.ocr_format || index >= 4 {
@@ -756,51 +861,75 @@ impl App {
                 }
                 .into()
             }
-            Save => {
-                self.pending_modal = Some(Modal::SaveFile {
-                    owner: self.hwnd,
-                    prefix: self.s.save_prefix(),
-                    pin_hwnd: None,
-                });
-            }
+            Save => self.save_current(false),
             Pin => self.add_pin()?,
-            Color => {
-                let Some(rgb) = self.swatch else {
-                    self.s.hint = "이미지 위에서 C 키를 눌러 색상을 복사하세요.".into();
-                    return Ok(());
-                };
-                let hex = format!("#{rgb:06X}");
-                output::copy_text(self.hwnd, &hex)?;
-                self.finish();
-                self.tray
-                    .update(false, false, &format!("{hex} 색상을 복사했습니다."));
-            }
+            Color => self.copy_color(self.s.page == Page::Edit)?,
             Text => {
                 output::copy_text(self.hwnd, &self.s.request())?;
                 self.finish();
                 self.tray.update(false, false, "요청 문장을 복사했습니다.");
             }
-            Copy => {
-                let is_ocr = self.s.page == Page::Ocr;
-                if is_ocr {
-                    if self.text.is_some() {
-                        return Ok(());
-                    }
-                    output::copy_text(self.hwnd, &self.read_entry())?;
-                } else {
-                    output::copy_image(self.hwnd, self.s.output()?.as_ref())?
-                }
-                self.finish();
-                self.tray.update(
-                    false,
-                    false,
-                    if is_ocr {
-                        "글자를 복사했습니다."
-                    } else {
-                        "이미지를 복사했습니다."
-                    },
-                );
+            Copy => self.copy_current(false)?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_color(&mut self, keep_open: bool) -> Result<(), String> {
+        let Some(rgb) = self.swatch else {
+            self.s.hint = "이미지 위에서 C 키를 눌러 색상을 복사하세요.".into();
+            return Ok(());
+        };
+        let hex = format!("#{rgb:06X}");
+        output::copy_text(self.hwnd, &hex)?;
+        if keep_open {
+            self.show_toast(format!("{hex} 색상을 복사했습니다 · 계속 작업"), false);
+        } else {
+            self.finish();
+            self.tray
+                .update(false, false, &format!("{hex} 색상을 복사했습니다."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_current(&mut self, keep_open: bool) {
+        self.pending_modal = Some(Modal::SaveFile {
+            owner: self.hwnd,
+            prefix: self.s.save_prefix(),
+            pin_hwnd: None,
+            keep_open,
+        });
+    }
+
+    pub(super) fn copy_current(&mut self, keep_open: bool) -> Result<(), String> {
+        let is_ocr = self.s.page == Page::Ocr;
+        if is_ocr {
+            if self.text.is_some() {
+                return Ok(());
             }
+            output::copy_text(self.hwnd, &self.read_entry())?;
+        } else {
+            output::copy_image(self.hwnd, self.s.output()?.as_ref())?
+        }
+        if keep_open {
+            self.show_toast(
+                if is_ocr {
+                    "글자를 복사했습니다 · 계속 작업"
+                } else {
+                    "이미지를 복사했습니다 · 계속 작업"
+                },
+                false,
+            );
+        } else {
+            self.finish();
+            self.tray.update(
+                false,
+                false,
+                if is_ocr {
+                    "글자를 복사했습니다."
+                } else {
+                    "이미지를 복사했습니다."
+                },
+            );
         }
         Ok(())
     }

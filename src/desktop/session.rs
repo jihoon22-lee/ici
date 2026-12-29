@@ -248,8 +248,10 @@ impl Session {
     pub fn nudge(&mut self, dx: i32, dy: i32) {
         self.lens = true;
         let end = i32::from(self.down.is_none() || self.match_size);
-        self.cursor.x = (self.cursor.x + dx).clamp(self.view.x, self.view.right() - end);
-        self.cursor.y = (self.cursor.y + dy).clamp(self.view.y, self.view.bottom() - end);
+        let max_x = (self.view.right() - end).max(self.view.x);
+        let max_y = (self.view.bottom() - end).max(self.view.y);
+        self.cursor.x = (self.cursor.x + dx).clamp(self.view.x, max_x);
+        self.cursor.y = (self.cursor.y + dy).clamp(self.view.y, max_y);
     }
     pub fn hovered_window(&self) -> Option<Area> {
         if self.page != Page::Select || !self.window_snap || self.down.is_some() || self.match_size
@@ -316,10 +318,7 @@ impl Session {
             self.hint = "A가 이 화면보다 큽니다. B를 직접 드래그하세요.".into();
         }
     }
-    pub fn is_pair_vertical(&self) -> bool {
-        if let Some(v) = self.pair_vertical {
-            return v;
-        }
+    pub fn recommended_pair_vertical(&self) -> bool {
         if let Some((a, b)) = &self.references {
             return recommend_vertical(a, b);
         }
@@ -327,6 +326,10 @@ impl Session {
             return recommend_vertical(&a.visible(), &b.visible());
         }
         false
+    }
+    pub fn is_pair_vertical(&self) -> bool {
+        self.pair_vertical
+            .unwrap_or_else(|| self.recommended_pair_vertical())
     }
     pub fn move_split(&mut self) {
         if let Some(state) = &mut self.inspect {
@@ -524,6 +527,8 @@ impl Session {
         }
         self.shade.take();
         self.input = None;
+        self.windows.clear();
+        self.window_snap = false;
         if matches!(page, Page::Edit | Page::Inspect) {
             if let Some(pic) = &preview {
                 self.zoom.reset_if_changed(pic.bounds());

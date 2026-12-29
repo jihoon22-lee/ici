@@ -41,12 +41,27 @@ impl Area {
         )
     }
     pub fn clip(self, b: Area) -> Option<Self> {
-        let (x, y) = (self.x.max(b.x), self.y.max(b.y));
-        let (w, h) = (
-            self.right().min(b.right()) - x,
-            self.bottom().min(b.bottom()) - y,
-        );
-        (w > 0 && h > 0).then(|| Self::new(x, y, w, h))
+        let ax0 = i64::from(self.x);
+        let ay0 = i64::from(self.y);
+        let ax1 = ax0 + i64::from(self.w);
+        let ay1 = ay0 + i64::from(self.h);
+        let bx0 = i64::from(b.x);
+        let by0 = i64::from(b.y);
+        let bx1 = bx0 + i64::from(b.w);
+        let by1 = by0 + i64::from(b.h);
+        let x = ax0.max(bx0);
+        let y = ay0.max(by0);
+        let w = ax1.min(bx1) - x;
+        let h = ay1.min(by1) - y;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some(Self::new(
+            i32::try_from(x).ok()?,
+            i32::try_from(y).ok()?,
+            i32::try_from(w).ok()?,
+            i32::try_from(h).ok()?,
+        ))
     }
     pub fn fit(self, w: i32, h: i32, max_scale: f64) -> Self {
         let scale = (self.w as f64 / w as f64)
@@ -60,7 +75,8 @@ impl Area {
     }
     pub fn map(self, p: Point, w: i32, h: i32) -> Point {
         let convert = |n: i32, span: i32, size: i32| {
-            ((n.clamp(0, span) as i64 * size as i64) / span.max(1) as i64) as i32
+            let max_span = span.max(0);
+            ((n.clamp(0, max_span) as i64 * size as i64) / span.max(1) as i64) as i32
         };
         Point::new(
             convert(p.x - self.x, self.w, w),
@@ -121,7 +137,11 @@ impl Image {
         }
     }
     pub fn read_png(source: impl BufRead + Seek) -> Result<Self, String> {
-        let mut decoder = png::Decoder::new(source);
+        // Match ici's 36M pixel cap (up to 36M * 4B = 144 MiB RGBA plus decoder overhead).
+        let limits = png::Limits {
+            bytes: 160 * 1024 * 1024,
+        };
+        let mut decoder = png::Decoder::new_with_limits(source, limits);
         decoder.set_ignore_text_chunk(true);
         decoder.set_ignore_iccp_chunk(true);
         decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -130,7 +150,11 @@ impl Image {
         if info.animation_control.is_some() {
             return Err("애니메이션이 없는 PNG를 선택하세요.".into());
         }
-        let mut out = Self::new(info.width as i32, info.height as i32, 0)?;
+        let w = i32::try_from(info.width)
+            .map_err(|_| "지원 범위를 벗어난 이미지입니다. 3,600만 픽셀 이하를 선택하세요.")?;
+        let h = i32::try_from(info.height)
+            .map_err(|_| "지원 범위를 벗어난 이미지입니다. 3,600만 픽셀 이하를 선택하세요.")?;
+        let mut out = Self::new(w, h, 0)?;
         let size = decoder
             .output_buffer_size()
             .ok_or("메모리 한도를 넘었습니다.")?;
@@ -139,13 +163,16 @@ impl Image {
         buf.resize(size, 0);
         let frame = decoder.next_frame(&mut buf).map_err(|e| e.to_string())?;
         decoder.finish().map_err(|e| e.to_string())?;
-        if frame.width != out.w as u32 || frame.height != out.h as u32 {
+        if frame.width != out.w as u32
+            || frame.height != out.h as u32
+            || frame.buffer_size() != out.pixels.len() * frame.color_type.samples()
+        {
             return Err("정지 PNG를 선택하세요.".into());
         }
         for (dest, p) in out
             .pixels
             .iter_mut()
-            .zip(buf.chunks_exact(frame.color_type.samples()))
+            .zip(buf[..frame.buffer_size()].chunks_exact(frame.color_type.samples()))
         {
             let (r, g, b, a) = match *p {
                 [v] => (v, v, v, 255),
@@ -175,8 +202,12 @@ impl Image {
         let raw_h = read_i32_le(bytes, 8).ok_or_else(header_err)?;
         let top_down = raw_h < 0;
         let h = raw_h.checked_abs().ok_or("비트맵 크기 오류")?;
-        if w <= 0 || h <= 0 {
-            return Err("비트맵 크기 오류".into());
+        if w <= 0 || h <= 0 || w > 32768 || h > 32768 || w as i64 * h as i64 > 36_000_000 {
+            return Err("지원 범위를 벗어난 이미지입니다. 3,600만 픽셀 이하를 선택하세요.".into());
+        }
+        let planes = read_u16_le(bytes, 12).ok_or_else(header_err)?;
+        if planes != 1 {
+            return Err("지원하지 않는 클립보드 비트맵 형식입니다.".into());
         }
         let bpp = read_u16_le(bytes, 14).ok_or_else(header_err)?;
         let compression = read_u32_le(bytes, 16).ok_or_else(header_err)?;
@@ -358,12 +389,20 @@ impl Image {
 }
 
 #[inline(always)]
-fn flatten_white(r: u8, g: u8, b: u8, a: u8) -> u32 {
+pub fn flatten_white(r: u8, g: u8, b: u8, a: u8) -> u32 {
     if a == 255 {
         return 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
     }
     let mix = |v: u8| 255 - (255 - u32::from(v)) * u32::from(a) / 255;
     0xff000000 | (mix(r) << 16) | (mix(g) << 8) | mix(b)
+}
+
+#[inline(always)]
+pub fn luma(rgb: u32) -> u8 {
+    let r = (rgb >> 16) & 0xff;
+    let g = (rgb >> 8) & 0xff;
+    let b = rgb & 0xff;
+    ((77 * r + 150 * g + 29 * b) >> 8) as u8
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +419,7 @@ impl ChannelMask {
         }
         let shift = mask.trailing_zeros();
         let shifted = mask >> shift;
-        if shifted & (shifted + 1) != 0 {
+        if !shifted.checked_add(1).is_some_and(|n| (shifted & n) == 0) {
             return None;
         }
         Some(Self {
@@ -582,5 +621,40 @@ mod tests {
 
         assert!(Image::read_dib(&dib_header(40, 1, i32::MIN, 32, 0)).is_err());
         assert!(Image::read_dib(&dib24[..dib24.len() - 1]).is_err());
+
+        // Regression: r_mask = 0xffff_ffff with g_mask = b_mask = 0 must not overflow shifted + 1.
+        let mut full_mask = dib_header(40, 1, -1, 32, 3);
+        full_mask.extend(0xffff_ffffu32.to_le_bytes());
+        full_mask.extend(0u32.to_le_bytes());
+        full_mask.extend(0u32.to_le_bytes());
+        full_mask.extend([0, 0, 0, 0]);
+        assert!(Image::read_dib(&full_mask).is_err());
+
+        // biPlanes != 1 must be rejected.
+        let mut bad_planes = dib24.clone();
+        bad_planes[12..14].copy_from_slice(&2u16.to_le_bytes());
+        assert!(Image::read_dib(&bad_planes).is_err());
+    }
+
+    #[test]
+    fn area_clip_and_map_handle_extreme_and_negative_spans() {
+        let extreme = Area::new(-2_000_000_000, -10, 2_000_000_500, 50);
+        let mon = Area::new(0, 0, 1920, 1080);
+        assert_eq!(extreme.clip(mon), Some(Area::new(0, 0, 500, 40)));
+        assert_eq!(
+            Area::new(10, 10, -5, -3).map(Point::new(0, 0), 100, 100),
+            Point::new(0, 0)
+        );
+    }
+
+    #[test]
+    fn read_png_supports_large_images_above_64mib_within_36mp_cap() {
+        // 6000x4000 RGB = 72,000,000 bytes (> png crate default 64 MiB limit, <= 36M px cap).
+        let img = Image::new(6000, 4000, 0x224466).unwrap();
+        let bytes = img.png().unwrap();
+        let decoded = Image::read_png(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!((decoded.w, decoded.h), (6000, 4000));
+        assert_eq!(decoded.pixels[0], 0xff224466);
+        assert_eq!(*decoded.pixels.last().unwrap(), 0xff224466);
     }
 }

@@ -131,10 +131,14 @@ fn publish(hwnd: HWND, items: Vec<(u32, Block)>) -> Result<(), String> {
         return Err("Clipboard access disabled in tests".into());
     }
     let exclude = Block::make(&1u32.to_le_bytes())?;
+    let no_history = Block::make(&0u32.to_le_bytes())?;
+    let no_cloud = Block::make(&0u32.to_le_bytes())?;
     unsafe {
-        let format =
+        let fmt_monitor =
             RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
-        if format == 0 {
+        let fmt_history = RegisterClipboardFormatW(wide("CanIncludeInClipboardHistory").as_ptr());
+        let fmt_cloud = RegisterClipboardFormatW(wide("CanUploadClipboardDataToCloud").as_ptr());
+        if fmt_monitor == 0 || fmt_history == 0 || fmt_cloud == 0 {
             return Err("기록 제외 설정 실패".into());
         }
         if !retry_open(
@@ -144,7 +148,11 @@ fn publish(hwnd: HWND, items: Vec<(u32, Block)>) -> Result<(), String> {
             return Err("클립보드 사용 중입니다. 다시 시도하거나 PNG로 저장하세요.".into());
         }
         let mut ok = false;
-        if EmptyClipboard() != 0 && exclude.send(format) {
+        if EmptyClipboard() != 0
+            && exclude.send(fmt_monitor)
+            && no_history.send(fmt_history)
+            && no_cloud.send(fmt_cloud)
+        {
             for (id, b) in items {
                 ok |= b.send(id)
             }
@@ -221,22 +229,45 @@ pub fn read_image(hwnd: HWND) -> Result<Image, String> {
             if raw.is_null() {
                 return None;
             }
-            let copy = std::slice::from_raw_parts(raw.cast::<u8>(), size).to_vec();
+            let mut copy = Vec::new();
+            let result = if copy.try_reserve_exact(size).is_ok() {
+                copy.extend_from_slice(std::slice::from_raw_parts(raw.cast::<u8>(), size));
+                Some(copy)
+            } else {
+                None
+            };
             GlobalUnlock(handle);
-            Some(copy)
+            result
         };
         let png_bytes = read_fmt(png_fmt);
-        let dib_bytes = if png_bytes.is_none() {
-            read_fmt(CF_DIBV5 as u32).or_else(|| read_fmt(CF_DIB as u32))
+        let dibv5_bytes = read_fmt(CF_DIBV5 as u32);
+        let dib_bytes = if dibv5_bytes.is_none() || png_bytes.is_some() {
+            read_fmt(CF_DIB as u32)
         } else {
             None
         };
         CloseClipboard();
+        let mut last_err = None;
         if let Some(bytes) = png_bytes {
-            return Image::read_png(std::io::Cursor::new(bytes));
+            match Image::read_png(std::io::Cursor::new(bytes)) {
+                Ok(img) => return Ok(img),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(bytes) = dibv5_bytes {
+            match parse_dib(&bytes) {
+                Ok(img) => return Ok(img),
+                Err(e) => last_err = Some(e),
+            }
         }
         if let Some(bytes) = dib_bytes {
-            return parse_dib(&bytes);
+            match parse_dib(&bytes) {
+                Ok(img) => return Ok(img),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
         }
     }
     Err("클립보드에 이미지가 없습니다.".into())
@@ -290,10 +321,23 @@ fn isolated_clipboard_roundtrip() {
         unsafe {
             assert_ne!(OpenClipboard(hwnd), 0);
             assert_eq!(GetClipboardOwner(), hwnd);
-            let mask = RegisterClipboardFormatW(
-                wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr(),
-            );
-            assert_ne!(IsClipboardFormatAvailable(mask), 0);
+            for (name, flag_val) in [
+                ("ExcludeClipboardContentFromMonitorProcessing", 1u32),
+                ("CanIncludeInClipboardHistory", 0u32),
+                ("CanUploadClipboardDataToCloud", 0u32),
+            ] {
+                let id = RegisterClipboardFormatW(wide(name).as_ptr());
+                assert_ne!(IsClipboardFormatAvailable(id), 0, "missing {name}");
+                let fh = GetClipboardData(id);
+                assert!(!fh.is_null(), "null data for {name}");
+                assert!(GlobalSize(fh) >= 4);
+                let fp = GlobalLock(fh);
+                assert!(!fp.is_null());
+                let raw_val = std::slice::from_raw_parts(fp.cast::<u8>(), 4);
+                let matches_flag = raw_val == flag_val.to_le_bytes();
+                GlobalUnlock(fh);
+                assert!(matches_flag, "unexpected DWORD for {name}");
+            }
             let handle = GetClipboardData(format);
             assert!(!handle.is_null());
             assert!(GlobalSize(handle) >= expected.len());

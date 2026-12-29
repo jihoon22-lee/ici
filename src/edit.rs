@@ -178,11 +178,10 @@ impl Mark {
                 if let Some(st) = &self.stamp {
                     if (scale - 1.0).abs() < 0.05 {
                         c.blit_argb(self.a, st.w, st.h, &st.pixels);
-                    } else {
-                        let dst_w = ((st.w as f64 * scale).round() as i32).max(1);
-                        let dst_h = ((st.h as f64 * scale).round() as i32).max(1);
-                        let scaled_px = resize_argb_nn(&st.pixels, st.w, st.h, dst_w, dst_h);
-                        c.blit_argb(self.a, dst_w, dst_h, &scaled_px);
+                    } else if scale.is_finite() && scale > 0.0 {
+                        let dst_w = (st.w as f64 * scale).round().clamp(1.0, 32768.0) as i32;
+                        let dst_h = (st.h as f64 * scale).round().clamp(1.0, 32768.0) as i32;
+                        c.blit_argb_scaled(self.a, st.w, st.h, &st.pixels, dst_w, dst_h);
                     }
                 } else {
                     let b = self.bounds(source_edge);
@@ -195,18 +194,6 @@ impl Mark {
             }
         }
     }
-}
-
-fn resize_argb_nn(src: &[u32], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u32> {
-    let mut out = vec![0u32; (dw * dh) as usize];
-    for y in 0..dh {
-        let sy = ((y as i64 * sh as i64) / dh.max(1) as i64).clamp(0, (sh - 1) as i64) as usize;
-        for x in 0..dw {
-            let sx = ((x as i64 * sw as i64) / dw.max(1) as i64).clamp(0, (sw - 1) as i64) as usize;
-            out[(y * dw + x) as usize] = src[sy * sw as usize + sx];
-        }
-    }
-    out
 }
 
 fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {

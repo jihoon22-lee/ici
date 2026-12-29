@@ -26,7 +26,7 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
-            Dxgi::IDXGIDevice,
+            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
             Gdi::HMONITOR,
         },
         System::WinRT::{
@@ -127,15 +127,12 @@ pub fn visible_windows(monitor: Area, skip_hwnd: isize) -> Vec<Area> {
         if !ok {
             return 1;
         }
-        let raw = Area::new(
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-        );
-        if raw.w < 24 || raw.h < 24 {
+        let raw_w = i64::from(rect.right) - i64::from(rect.left);
+        let raw_h = i64::from(rect.bottom) - i64::from(rect.top);
+        if raw_w < 24 || raw_h < 24 || raw_w > i64::from(i32::MAX) || raw_h > i64::from(i32::MAX) {
             return 1;
         }
+        let raw = Area::new(rect.left, rect.top, raw_w as i32, raw_h as i32);
         if let Some(clipped) = raw.clip(state.monitor) {
             let local = Area::new(
                 clipped.x - state.monitor.x,
@@ -160,31 +157,68 @@ pub fn visible_windows(monitor: Area, skip_hwnd: isize) -> Vec<Area> {
     state.out
 }
 
-/// Decode JPEG, BMP, WebP (or fallback PNG) via Windows Imaging Component on an isolated MTA thread.
-/// Enforces the same 36M pixel cap, single-frame limit, and white-background alpha flattening.
-pub fn read_image_file(path: &std::path::Path) -> std::result::Result<Image, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "png" {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        return Image::read_png(std::io::BufReader::new(file));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Png,
+    Jpeg,
+    Bmp,
+    Webp,
+}
+
+fn sniff_image_kind(head: &[u8]) -> Option<ImageKind> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageKind::Png)
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(ImageKind::Jpeg)
+    } else if head.starts_with(b"BM") {
+        Some(ImageKind::Bmp)
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some(ImageKind::Webp)
+    } else {
+        None
     }
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() == 0 || meta.len() > 64 * 1024 * 1024 {
+}
+
+/// Decode PNG, JPEG, BMP, or WebP from disk with TOCTOU-safe 64 MiB limit,
+/// magic-byte sniffing, WIC codec allowlist, 36M pixel cap, single-frame limit,
+/// and white-background alpha flattening.
+pub fn read_image_file(path: &std::path::Path) -> std::result::Result<Image, String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("일반 이미지 파일을 선택하세요.".into());
+    }
+    if meta.len() == 0 || meta.len() > MAX_BYTES {
         return Err("64MB 이하의 이미지 파일을 선택하세요.".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    let reserve = (meta.len() as usize).min(MAX_BYTES as usize);
+    bytes
+        .try_reserve_exact(reserve)
+        .map_err(|_| "이미지 파일 메모리가 부족합니다.")?;
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
+        return Err("64MB 이하의 이미지 파일을 선택하세요.".into());
+    }
+    let kind = sniff_image_kind(&bytes)
+        .ok_or("지원하는 정지 이미지(PNG · JPG · BMP · WebP)를 선택하세요.")?;
+    if kind == ImageKind::Png {
+        return Image::read_png(std::io::Cursor::new(bytes));
+    }
     std::thread::spawn(move || {
-        decode_winrt(&bytes).map_err(|e| format!("이미지를 열지 못했습니다.\n{e}"))
+        decode_winrt(&bytes, kind).map_err(|e| format!("이미지를 열지 못했습니다.\n{e}"))
     })
     .join()
     .map_err(|_| "이미지 디코딩 작업이 중단됐습니다.".to_string())?
 }
 
-fn decode_winrt(bytes: &[u8]) -> Result<Image> {
+fn decode_winrt(bytes: &[u8], kind: ImageKind) -> Result<Image> {
+    const WEBP_DECODER_ID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x7693e886_51c9_4070_8419_9f70738ec8fa);
     let _rt = Runtime::start()?;
     let writer = DataWriter::new()?;
     writer.WriteBytes(bytes)?;
@@ -193,11 +227,23 @@ fn decode_winrt(bytes: &[u8]) -> Result<Image> {
     stream.WriteAsync(&buf)?.join()?;
     stream.Seek(0)?;
     let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    let codec_id = decoder.DecoderInformation()?.CodecId()?;
+    let allowed = [
+        BitmapDecoder::PngDecoderId()?,
+        BitmapDecoder::JpegDecoderId()?,
+        BitmapDecoder::BmpDecoderId()?,
+        WEBP_DECODER_ID,
+    ];
+    if !allowed.contains(&codec_id) {
+        return Err("지원하는 정지 이미지(PNG · JPG · BMP · WebP)를 선택하세요.".into());
+    }
     if decoder.FrameCount()? > 1 {
         return Err("정지 이미지(PNG · JPG · BMP · WebP)를 선택하세요.".into());
     }
-    let w = decoder.OrientedPixelWidth()? as i32;
-    let h = decoder.OrientedPixelHeight()? as i32;
+    let w = i32::try_from(decoder.OrientedPixelWidth()?)
+        .map_err(|_| "지원 범위를 벗어난 이미지입니다.")?;
+    let h = i32::try_from(decoder.OrientedPixelHeight()?)
+        .map_err(|_| "지원 범위를 벗어난 이미지입니다.")?;
     let mut out = Image::new(w, h, 0xffffff)?;
     let transform = BitmapTransform::new()?;
     let provider = decoder
@@ -213,10 +259,17 @@ fn decode_winrt(bytes: &[u8]) -> Result<Image> {
     if raw.len() != out.pixels.len() * 4 {
         return Err("이미지 픽셀 크기가 일치하지 않습니다.".into());
     }
-    for (dest, &[b, g, r, a]) in out.pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
-        // Composite against white so invisible RGB can never resurface on export.
-        let mix = |v: u8| 255 - (255 - u32::from(v)) * u32::from(a) / 255;
-        *dest = 0xff000000 | (mix(r) << 16) | (mix(g) << 8) | mix(b);
+    // Some 32-bit GDI BMPs carry an all-zero alpha channel; treat them as opaque.
+    let preserve_zero_alpha =
+        kind == ImageKind::Bmp && raw.as_chunks::<4>().0.iter().all(|&[_, _, _, a]| a == 0);
+    if preserve_zero_alpha {
+        for (dest, &[b, g, r, _]) in out.pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dest = 0xff000000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        }
+    } else {
+        for (dest, &[b, g, r, a]) in out.pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dest = ici::image::flatten_white(r, g, b, a);
+        }
     }
     Ok(out)
 }
@@ -225,8 +278,9 @@ pub fn capture(monitor: isize, cancel: &AtomicBool) -> std::result::Result<Image
     if cfg!(test) {
         return Err("Monitor capture disabled in tests".into());
     }
-    frame(Target::Monitor(monitor), cancel)
-        .map_err(|e| format!("화면을 가져올 수 없습니다. 트레이에서 PNG를 열 수도 있습니다.\n{e}"))
+    frame(Target::Monitor(monitor), cancel).map_err(|e| {
+        format!("화면을 가져올 수 없습니다. 트레이에서 이미지 파일을 열 수도 있습니다.\n{e}")
+    })
 }
 
 enum Target {
@@ -247,54 +301,78 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
             interop.CreateForWindow(windows::Win32::Foundation::HWND(hwnd as _))?
         },
     };
-    let mut device = None;
-    let mut context = None;
-    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-        if unsafe {
-            D3D11CreateDevice(
-                None,
-                driver,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .is_ok()
-        {
-            break;
-        }
-    }
-    let dev = device.ok_or("그래픽 장치 오류")?;
-    let ctx = context.ok_or("그래픽 컨텍스트 오류")?;
-    let dx: IDXGIDevice = dev.cast()?;
-    let rt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dx)? }.cast()?;
-    // Windows 11 build 26200 can dispatch capture cleanup after the last
-    // apartment has closed (observed GraphicsCapture.dll_unloaded). Keep
-    // only the already activated code module resident, never a frame,
-    // capture session, target window or monitor connection.
-    unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
-        };
-        let mut module = std::ptr::null_mut();
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_PIN,
-            windows_sys::core::w!("GraphicsCapture.dll"),
-            &mut module,
-        );
-    }
     let size = item.Size()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &rt,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1,
-        size,
-    )?;
-    let session = pool.CreateCaptureSession(&item)?;
+    let mut setup = None;
+    let mut last_err: Option<Box<dyn std::error::Error>> = None;
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        let attempt = (|| -> Result<(
+            ID3D11Device,
+            ID3D11DeviceContext,
+            Direct3D11CaptureFramePool,
+            GraphicsCaptureSession,
+        )> {
+            let mut device = None;
+            let mut context = None;
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )?;
+            }
+            let dev = device.ok_or("그래픽 장치 오류")?;
+            let ctx = context.ok_or("그래픽 컨텍스트 오류")?;
+            let dx: IDXGIDevice = dev.cast()?;
+            let rt: IDirect3DDevice =
+                unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dx)? }.cast()?;
+            // Windows 11 build 26200 can dispatch capture cleanup after the last
+            // apartment has closed (observed GraphicsCapture.dll_unloaded). Keep
+            // only the already activated code module resident, never a frame,
+            // capture session, target window or monitor connection.
+            unsafe {
+                use windows_sys::Win32::System::LibraryLoader::{
+                    GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+                };
+                let mut module = std::ptr::null_mut();
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    windows_sys::core::w!("GraphicsCapture.dll"),
+                    &mut module,
+                );
+            }
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &rt,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                1,
+                size,
+            )?;
+            let session = match pool.CreateCaptureSession(&item) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = pool.Close();
+                    return Err(e.into());
+                }
+            };
+            Ok((dev, ctx, pool, session))
+        })();
+        match attempt {
+            Ok(v) => {
+                setup = Some(v);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let (dev, ctx, pool, session) = match setup {
+        Some(v) => v,
+        None => return Err(last_err.unwrap_or_else(|| "그래픽 장치 오류".into())),
+    };
     let ready = Arc::new((Mutex::new(false), Condvar::new()));
     let signal = ready.clone();
     let arrived_token = pool.FrameArrived(&TypedEventHandler::<
@@ -342,18 +420,26 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
         };
         let actual = frame.ContentSize()?;
         if size != actual {
+            let _ = frame.Close();
             return Err("디스플레이 변경 감지".into());
         }
         let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         // SAFETY: the staging texture matches the capture format and device. Read
         // only valid pixels (not driver padding) while the surface is mapped.
-        unsafe {
+        let read_result = unsafe {
             let texture: ID3D11Texture2D = surface.GetInterface()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             let mut image = Image::new(actual.Width, actual.Height, 0)?;
             if desc.Width != image.w as u32 || desc.Height != image.h as u32 {
                 return Err("해상도 변경 감지".into());
+            }
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                || desc.SampleDesc.Count != 1
+                || desc.MipLevels != 1
+                || desc.ArraySize != 1
+            {
+                return Err("지원하지 않는 캡처 픽셀 형식입니다.".into());
             }
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
@@ -365,13 +451,40 @@ fn frame(target: Target, cancel: &AtomicBool) -> Result<Image> {
             ctx.CopyResource(&staging, &texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for (y, row) in image.pixels.chunks_exact_mut(image.w as usize).enumerate() {
-                let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(ptr, row.as_mut_ptr().cast(), row.len() * 4);
+            struct MappedGuard<'a> {
+                ctx: &'a ID3D11DeviceContext,
+                res: &'a ID3D11Texture2D,
             }
-            ctx.Unmap(&staging, 0);
+            impl Drop for MappedGuard<'_> {
+                fn drop(&mut self) {
+                    unsafe {
+                        self.ctx.Unmap(self.res, 0);
+                    }
+                }
+            }
+            let _unmap = MappedGuard {
+                ctx: &ctx,
+                res: &staging,
+            };
+            let row_bytes = (image.w as usize)
+                .checked_mul(4)
+                .ok_or("캡처 버퍼 크기 오류")?;
+            if mapped.pData.is_null() || (mapped.RowPitch as usize) < row_bytes {
+                return Err("캡처 메모리 매핑 오류".into());
+            }
+            let pitch = mapped.RowPitch as usize;
+            for (y, row) in image.pixels.chunks_exact_mut(image.w as usize).enumerate() {
+                let offset = y.checked_mul(pitch).ok_or("캡처 오프셋 오류")?;
+                let ptr = mapped.pData.cast::<u8>().add(offset);
+                std::ptr::copy_nonoverlapping(ptr, row.as_mut_ptr().cast(), row_bytes);
+                for px in row.iter_mut() {
+                    *px |= 0xff000000;
+                }
+            }
             Ok(image)
-        }
+        };
+        let _ = frame.Close();
+        read_result
     })();
     let _ = pool.RemoveFrameArrived(arrived_token);
     let _ = session.Close();
