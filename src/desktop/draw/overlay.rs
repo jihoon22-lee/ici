@@ -1,12 +1,15 @@
-//! Live overlay renderer for Edit, Pair, Inspect, OCR, Note, Callout, and inline F1 help.
+//! Live overlay renderer for Edit, Pair, Inspect, OCR, Note, Callout, and contextual F1 help.
 use super::super::session::{Action, Page, Session};
 use super::{
-    BG, BTN, BTN_ACTIVE, BTN_DISABLED, BTN_HOVER, CENTER, DANGER, DISABLED_FG, DOCK, DOCK_BORDER,
-    ENTRY_BG, INK, KEYCAP_BG, KEYCAP_FG, LEFT, MINT, MINT_HOVER, MUTED, PAPER, RIGHT, Surface,
+    ACCENT_A, ACCENT_B, BG, BORDER_STRONG, BTN, BTN_ACTIVE, BTN_ACTIVE_BORDER, BTN_DISABLED,
+    BTN_HOVER, CENTER, DANGER, DANGER_TEXT, DISABLED_FG, DOCK, DOCK_BORDER, ENTRY_BG, INK,
+    KEYCAP_ACTIVE_BG, KEYCAP_ACTIVE_FG, KEYCAP_BG, KEYCAP_FG, KEYCAP_PRIMARY_BG, LEFT, MINT,
+    MINT_DARK, MINT_HOVER, MUTED, PAPER, RIGHT, Surface,
 };
 use ici::{
     image::{Area, Image, Point},
     inspect::InspectMode,
+    keymap::{self, PageKind},
 };
 use windows_sys::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC};
 
@@ -39,31 +42,18 @@ fn ensure_resampled(
     }
 }
 
-const HELP_LEFT: [(&str, &str); 10] = [
-    ("Tab / 1~4", "이번에만 복사 · 글자 · 고정으로 시작"),
-    ("W / 클릭", "창 자동 스냅 전환 · 창 클릭 한 번에 선택"),
-    ("Space / L", "드래그 중 위치 이동 · 11×11 확대경 · C 색상"),
-    ("방향키", "1px 미세 이동 (Shift 10px · 정사각형)"),
-    ("Enter", "현재 결과 복사 (선택 전 전체 영역)"),
-    ("S / P", "타임스탬프 PNG 저장 · 화면 위 고정"),
-    ("휠 / + −", "편집 · 대조 2× · 4× · 8× 확대 (0 전체)"),
-    ("Ctrl+V", "클립보드 이미지를 B 참고 화면으로 열기"),
-    ("Shift 드래그", "화살표 45° · 정사각형 · 수평/수직 스냅"),
-    ("Esc / F1", "이전 단계 또는 닫기 · 단축키 안내"),
-];
-
-const HELP_RIGHT: [(&str, &str); 10] = [
-    ("E / Del", "표시 선택·드래그/방향키 이동 · 삭제"),
-    ("A / B / H", "화살표 · 강조 상자 · 형광펜"),
-    ("R / N / K", "불투명 가림 · 순번(1~99) · 텍스트 말풍선"),
-    ("G / X", "스마트 픽셀 측정 · 다시 자르기"),
-    ("V / W", "잉크 색 전환 · 선 굵기 1~3단계"),
-    ("Z / Y", "실행 취소 · 다시 실행 (최대 300회)"),
-    ("M / T", "하단 메모 · 로컬 Windows OCR 글자 읽기"),
-    ("Ctrl+1~4", "원문 · 한 줄 · 표(TSV) · Markdown 표"),
-    ("F / Q / G", "참고 B · 같은 크기(Q) · 같은 위치(G)"),
-    ("D / O / F", "대조(분할/겹침/번갈아) · G 자동맞춤 · L 배치"),
-];
+fn page_kind_for(page: Page) -> PageKind {
+    match page {
+        Page::Select => PageKind::Select,
+        Page::Edit => PageKind::Edit,
+        Page::Pair => PageKind::Pair,
+        Page::Inspect => PageKind::Inspect,
+        Page::Ocr => PageKind::Ocr,
+        Page::Note => PageKind::Note,
+        Page::Callout => PageKind::Callout,
+        Page::Hidden => PageKind::Select,
+    }
+}
 
 impl Session {
     pub fn paint(&self, s: &Surface) {
@@ -114,6 +104,7 @@ impl Session {
             ensure_resampled(&self.scaled, img, source, vw, vh, dirty)
         };
         let mut blitted = false;
+        let mut trim_preview: Option<(Area, i32, i32)> = None;
         if scaled_ok {
             if let Some(state) = &self.inspect {
                 let slot = match state.mode {
@@ -146,25 +137,40 @@ impl Session {
                 if self.page == Page::Edit
                     && let Some(mut mark) = self.drag_mark()
                 {
-                    let mut slot = self.drag_buf.borrow_mut();
-                    let scratch = match slot.as_mut() {
-                        Some(buf) if buf.w == display.w && buf.h == display.h => {
-                            buf.pixels.copy_from_slice(&display.pixels);
-                            buf
+                    if mark.tool == ici::edit::Tool::Trim {
+                        // Trim uses a 4-band dark dim crop overlay instead of opaque ink box.
+                        let src_crop = Area::span(mark.a, mark.b);
+                        let p0 = source.map(mark.a, self.view.w, self.view.h);
+                        let p1 = source.map(mark.b, self.view.w, self.view.h);
+                        let vr = Area::span(
+                            Point::new(self.view.x + p0.x, self.view.y + p0.y),
+                            Point::new(self.view.x + p1.x, self.view.y + p1.y),
+                        );
+                        if let Some(clipped) = vr.clip(self.view) {
+                            trim_preview = Some((clipped, src_crop.w, src_crop.h));
                         }
-                        _ => slot.insert(display.clone()),
-                    };
-                    let project = |p| source.map(p, self.view.w, self.view.h);
-                    mark.a = project(mark.a);
-                    mark.b = project(mark.b);
-                    mark.at_scale(
-                        scratch,
-                        self.ink,
-                        self.active_shot().map_or(1, ici::edit::Shot::next_number),
-                        img.w.max(img.h),
-                        self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
-                    );
-                    s.blit(scratch, self.view);
+                        s.blit(display, self.view);
+                    } else {
+                        let mut slot = self.drag_buf.borrow_mut();
+                        let scratch = match slot.as_mut() {
+                            Some(buf) if buf.w == display.w && buf.h == display.h => {
+                                buf.pixels.copy_from_slice(&display.pixels);
+                                buf
+                            }
+                            _ => slot.insert(display.clone()),
+                        };
+                        let project = |p| source.map(p, self.view.w, self.view.h);
+                        mark.a = project(mark.a);
+                        mark.b = project(mark.b);
+                        mark.at_scale(
+                            scratch,
+                            self.ink,
+                            self.active_shot().map_or(1, ici::edit::Shot::next_number),
+                            img.w.max(img.h),
+                            self.view.w.max(self.view.h) as f64 / source.w.max(source.h) as f64,
+                        );
+                        s.blit(scratch, self.view);
+                    }
                 } else {
                     s.blit(display, self.view);
                 }
@@ -203,14 +209,17 @@ impl Session {
                         RestoreDC(s.dc, saved);
                     }
                 }
+                let kw = px(44);
+                let kh = px(30);
                 let knob = if state.horizontal {
-                    Area::new(v.x + v.w / 2 - px(22), pos - px(15), px(44), px(30))
+                    let ky = (pos - kh / 2).clamp(v.y, (v.bottom() - kh).max(v.y));
+                    Area::new(v.x + (v.w - kw) / 2, ky, kw, kh)
                 } else {
-                    Area::new(pos - px(22), v.y + v.h / 2 - px(15), px(44), px(30))
+                    let kx = (pos - kw / 2).clamp(v.x, (v.right() - kw).max(v.x));
+                    Area::new(kx, v.y + (v.h - kh) / 2, kw, kh)
                 };
                 Some((pos, state.horizontal, knob))
             } else {
-                // Entire zoomed viewport lies on the B side of the split line.
                 let on_b_side = if state.horizontal {
                     source.y >= state.split
                 } else {
@@ -226,21 +235,60 @@ impl Session {
             None
         };
 
+        // Toast floats cleanly above the bottom dock so it never covers the top of screenshots.
+        let top_dock_y = self.docks.iter().map(|d| d.y).min().unwrap_or(s.h - px(96));
         let toast_box = self.toast.as_ref().map(|(msg, _)| {
-            let max_w = (s.w - px(80)).max(px(120)).min(px(560));
-            let min_w = px(200).min(max_w);
-            let tw = (msg.chars().count() as i32 * px(12) + px(52)).clamp(min_w, max_w);
-            Area::new((s.w - tw) / 2, px(64), tw, px(36))
+            let max_w = (s.w - px(48)).max(px(160)).min(px(620));
+            let measured = s.measure_line(msg, px(13), true) + px(54);
+            let tw = measured.clamp(px(180).min(max_w), max_w);
+            let th = px(36);
+            let ty = (top_dock_y - th - px(12)).max(px(66));
+            Area::new((s.w - tw) / 2, ty, tw, th)
         });
-        let help_card = self.show_help.then(|| {
-            let cw = px(720).min(s.w - px(40));
-            let ch = px(444).min(s.h - px(40));
-            Area::new((s.w - cw) / 2, (s.h - ch) / 2, cw, ch)
+
+        // Precompute inspect live canvas HUD pills (never included in exported output).
+        let inspect_offset_pill = self.inspect.as_ref().and_then(|st| {
+            (st.offset != (0, 0)).then(|| {
+                let label = format!("정렬 {:+}, {:+} px", st.offset.0, st.offset.1);
+                let pw = s.measure_line(&label, px(12), true) + px(20);
+                let ph = px(24);
+                let r = Area::new(
+                    self.view.x + (self.view.w - pw) / 2,
+                    self.view.y + px(10),
+                    pw,
+                    ph,
+                );
+                (r, label)
+            })
+        });
+        let inspect_diff_legend = self.inspect.as_ref().and_then(|st| {
+            st.is_diff().then(|| {
+                let pw = px(152);
+                let ph = px(24);
+                Area::new(
+                    (self.view.right() - pw - px(10)).max(self.view.x + px(6)),
+                    self.view.y + px(10),
+                    pw,
+                    ph,
+                )
+            })
+        });
+        let inspect_onion_bar = self.inspect.as_ref().and_then(|st| {
+            (st.mode == InspectMode::Onion && self.view.w >= px(240)).then(|| {
+                let bw = px(220).min(self.view.w - px(24));
+                let bh = px(28);
+                let r = Area::new(
+                    self.view.x + (self.view.w - bw) / 2,
+                    (self.view.bottom() - bh - px(10)).max(self.view.y + px(6)),
+                    bw,
+                    bh,
+                );
+                (r, st.onion_alpha)
+            })
         });
 
         // Batched single-flush anti-aliased UI chrome pass.
         s.canvas(|c| {
-            // Crisp hairline around the captured image so dark screenshots stand out from BG.
             let frame = Area::new(
                 self.view.x - 1,
                 self.view.y - 1,
@@ -249,7 +297,68 @@ impl Session {
             );
             c.stroke_rounded_rect(frame, 2.0, 1.0, DOCK_BORDER, 220);
 
-            // Highlight selected non-destructive mark when Move tool is active.
+            // 4-band dark dim crop overlay with corner L-brackets for Tool::Trim.
+            if let Some((crop, _, _)) = trim_preview {
+                let v = self.view;
+                if crop.y > v.y {
+                    c.fill_rect(Area::new(v.x, v.y, v.w, crop.y - v.y), 0x080a0f, 155);
+                }
+                if crop.bottom() < v.bottom() {
+                    c.fill_rect(
+                        Area::new(v.x, crop.bottom(), v.w, v.bottom() - crop.bottom()),
+                        0x080a0f,
+                        155,
+                    );
+                }
+                if crop.x > v.x {
+                    c.fill_rect(Area::new(v.x, crop.y, crop.x - v.x, crop.h), 0x080a0f, 155);
+                }
+                if crop.right() < v.right() {
+                    c.fill_rect(
+                        Area::new(crop.right(), crop.y, v.right() - crop.right(), crop.h),
+                        0x080a0f,
+                        155,
+                    );
+                }
+                c.stroke_dual_rect(crop, 2.0, 1.5, INK, MINT);
+                let arm = px(12).min(crop.w / 2).min(crop.h / 2).max(4);
+                let thick = px(3).max(2);
+                // 4 corner L-brackets
+                c.fill_rect(Area::new(crop.x, crop.y, arm, thick), 0xffffff, 245);
+                c.fill_rect(Area::new(crop.x, crop.y, thick, arm), 0xffffff, 245);
+                c.fill_rect(
+                    Area::new(crop.right() - arm, crop.y, arm, thick),
+                    0xffffff,
+                    245,
+                );
+                c.fill_rect(
+                    Area::new(crop.right() - thick, crop.y, thick, arm),
+                    0xffffff,
+                    245,
+                );
+                c.fill_rect(
+                    Area::new(crop.x, crop.bottom() - thick, arm, thick),
+                    0xffffff,
+                    245,
+                );
+                c.fill_rect(
+                    Area::new(crop.x, crop.bottom() - arm, thick, arm),
+                    0xffffff,
+                    245,
+                );
+                c.fill_rect(
+                    Area::new(crop.right() - arm, crop.bottom() - thick, arm, thick),
+                    0xffffff,
+                    245,
+                );
+                c.fill_rect(
+                    Area::new(crop.right() - thick, crop.bottom() - arm, thick, arm),
+                    0xffffff,
+                    245,
+                );
+            }
+
+            // Dual-contrast highlight for selected non-destructive mark in E mode.
             if self.page == Page::Edit
                 && let Some(bounds) = self
                     .active_shot()
@@ -277,29 +386,48 @@ impl Session {
                         (b.x - a.x).max(8) + 8,
                         (b.y - a.y).max(8) + 8,
                     );
-                    c.stroke_rounded_rect(sel, 5.0, 1.8, MINT, 240);
+                    c.stroke_dual_rect(sel, 5.0, 2.0, INK, MINT);
                 }
             }
 
-            // Subtle OCR recognized-word underlines on the original image for easy proofreading.
+            // Adaptive-luminance OCR word underlines (dark emerald on light pages, mint on dark).
             if self.page == Page::Ocr && !self.ocr_words.is_empty() {
                 let bounds = img.bounds();
                 for word in &self.ocr_words {
                     if let Some(vis) = word.bounds.clip(bounds) {
-                        let a =
-                            bounds.map(Point::new(vis.x, vis.bottom()), self.view.w, self.view.h);
+                        let sample_pt = Point::new(
+                            (vis.x + vis.w / 2).clamp(0, img.w - 1),
+                            (vis.bottom() - 1).clamp(0, img.h - 1),
+                        );
+                        let lum = img.pixel(sample_pt).map_or(128, ici::image::luma);
+                        let (line_col, tint_alpha) = if lum >= 145 {
+                            (MINT_DARK, 28)
+                        } else {
+                            (MINT, 24)
+                        };
+                        let a = bounds.map(Point::new(vis.x, vis.y), self.view.w, self.view.h);
                         let b = bounds.map(
                             Point::new(vis.right(), vis.bottom()),
                             self.view.w,
                             self.view.h,
                         );
-                        let ul = Area::new(
-                            self.view.x + a.x,
-                            (self.view.y + a.y).min(self.view.bottom() - 2),
-                            (b.x - a.x).max(2),
-                            2,
+                        let w_px = (b.x - a.x).max(2);
+                        let h_px = (b.y - a.y).max(2);
+                        c.fill_rect(
+                            Area::new(self.view.x + a.x, self.view.y + a.y, w_px, h_px),
+                            line_col,
+                            tint_alpha,
                         );
-                        c.fill_rect(ul, MINT, 145);
+                        c.fill_rect(
+                            Area::new(
+                                self.view.x + a.x,
+                                (self.view.y + b.y).min(self.view.bottom() - 2),
+                                w_px,
+                                2,
+                            ),
+                            line_col,
+                            200,
+                        );
                     }
                 }
             }
@@ -315,27 +443,105 @@ impl Session {
                 }
                 c.soft_shadow(knob, px(15) as f32, px(8).max(4), px(2), 110);
                 c.fill_rounded_rect(knob, px(15) as f32, MINT, 255);
-                c.stroke_rounded_rect(knob, px(15) as f32, 1.0, 0xffffff, 90);
+                c.stroke_rounded_rect(knob, px(15) as f32, 1.0, 0xffffff, 120);
             }
 
-            if let Some(state) = &self.inspect
-                && state.is_diff()
-                && let Some(bounds) = state.diff_bounds()
-                && let Some(vis) = bounds.clip(source)
-            {
-                let a = source.map(Point::new(vis.x, vis.y), self.view.w, self.view.h);
-                let b = source.map(
-                    Point::new(vis.right(), vis.bottom()),
-                    self.view.w,
-                    self.view.h,
-                );
-                let box_r = Area::new(
-                    self.view.x + a.x - 2,
-                    self.view.y + a.y - 2,
-                    (b.x - a.x).max(4) + 4,
-                    (b.y - a.y).max(4) + 4,
-                );
-                c.stroke_rounded_rect(box_r, 4.0, 1.5, MINT, 215);
+            // Inspect live A/B corner badges, Onion opacity track, Diff legend & alignment chip.
+            if let Some(state) = &self.inspect {
+                let v = self.view;
+                let badge_w = px(28);
+                let badge_h = px(24);
+                let inset = px(10);
+                match state.mode {
+                    InspectMode::Split => {
+                        let a_r = Area::new(v.x + inset, v.y + inset, badge_w, badge_h);
+                        let b_r = if state.horizontal {
+                            Area::new(
+                                v.x + inset,
+                                (v.bottom() - badge_h - inset).max(v.y + inset),
+                                badge_w,
+                                badge_h,
+                            )
+                        } else {
+                            Area::new(
+                                (v.right() - badge_w - inset).max(v.x + inset),
+                                v.y + inset,
+                                badge_w,
+                                badge_h,
+                            )
+                        };
+                        c.fill_rounded_rect(a_r, px(6) as f32, ACCENT_A, 235);
+                        c.stroke_rounded_rect(a_r, px(6) as f32, 1.0, 0xffffff, 120);
+                        c.fill_rounded_rect(b_r, px(6) as f32, ACCENT_B, 235);
+                        c.stroke_rounded_rect(b_r, px(6) as f32, 1.0, 0xffffff, 120);
+                    }
+                    InspectMode::Flicker => {
+                        let badge = Area::new(v.x + inset, v.y + inset, px(54), badge_h);
+                        let accent = if state.flicker_b { ACCENT_B } else { ACCENT_A };
+                        c.fill_rounded_rect(badge, px(6) as f32, accent, 240);
+                        c.stroke_rounded_rect(badge, px(6) as f32, 1.0, 0xffffff, 140);
+                    }
+                    InspectMode::Diff => {
+                        if let Some(bounds) = state.diff_bounds()
+                            && let Some(vis) = bounds.clip(source)
+                        {
+                            let a = source.map(Point::new(vis.x, vis.y), v.w, v.h);
+                            let b = source.map(Point::new(vis.right(), vis.bottom()), v.w, v.h);
+                            let box_r = Area::new(
+                                v.x + a.x - 2,
+                                v.y + a.y - 2,
+                                (b.x - a.x).max(4) + 4,
+                                (b.y - a.y).max(4) + 4,
+                            );
+                            c.stroke_dual_rect(box_r, 4.0, 1.8, INK, MINT);
+                        }
+                        if let Some(leg) = inspect_diff_legend {
+                            c.fill_rounded_rect(leg, px(8) as f32, DOCK, 235);
+                            c.stroke_rounded_rect(leg, px(8) as f32, 1.0, DOCK_BORDER, 220);
+                            let cy = leg.y as f32 + leg.h as f32 * 0.5;
+                            let r = (px(4) as f32).max(3.0);
+                            c.fill_circle(leg.x as f32 + px(14) as f32, cy, r, 0xf2c94c, 255);
+                            c.fill_circle(leg.x as f32 + px(74) as f32, cy, r, 0xf21c86, 255);
+                        }
+                    }
+                    InspectMode::Onion => {
+                        if let Some((bar, alpha)) = inspect_onion_bar {
+                            c.fill_rounded_rect(bar, px(10) as f32, DOCK, 235);
+                            c.stroke_rounded_rect(bar, px(10) as f32, 1.0, DOCK_BORDER, 220);
+                            let track_x = bar.x + px(30);
+                            let track_w = (bar.w - px(92)).max(px(40));
+                            let track_y = bar.y + bar.h / 2 - px(2);
+                            let track_h = px(4).max(3);
+                            c.fill_rounded_rect(
+                                Area::new(track_x, track_y, track_w, track_h),
+                                2.0,
+                                BTN,
+                                255,
+                            );
+                            let fill_w = (track_w * i32::from(alpha)) / 255;
+                            if fill_w > 0 {
+                                c.fill_rounded_rect(
+                                    Area::new(track_x, track_y, fill_w, track_h),
+                                    2.0,
+                                    MINT,
+                                    255,
+                                );
+                            }
+                            let thumb_x = (track_x + fill_w) as f32;
+                            c.fill_circle(
+                                thumb_x,
+                                (bar.y + bar.h / 2) as f32,
+                                (px(5) as f32).max(4.0),
+                                0xffffff,
+                                255,
+                            );
+                        }
+                    }
+                }
+                if let Some((pill, _)) = &inspect_offset_pill {
+                    c.fill_rounded_rect(*pill, px(8) as f32, DOCK, 235);
+                    c.stroke_rounded_rect(*pill, px(8) as f32, 1.0, MINT, 180);
+                }
             }
 
             if self.is_input() && self.entry_frame.w > 0 {
@@ -343,43 +549,102 @@ impl Session {
                 c.soft_shadow(self.entry_frame, rad, px(12).max(4), px(3), 85);
                 c.fill_rounded_rect(self.entry_frame, rad, ENTRY_BG, 255);
                 c.stroke_rounded_rect(self.entry_frame, rad, 1.5, MINT, 180);
+                c.fill_rect(
+                    Area::new(
+                        self.entry_frame.x + px(12),
+                        self.entry_frame.y + 1,
+                        (self.entry_frame.w - px(24)).max(0),
+                        1,
+                    ),
+                    0xffffff,
+                    18,
+                );
             }
 
-            // Floating docks behind bottom button rows.
+            // Floating docks with subtle 1px top specular highlight.
             for &dock in &self.docks {
                 let rad = px(14) as f32;
                 c.soft_shadow(dock, rad, px(12).max(5), px(4), 100);
                 c.fill_rounded_rect(dock, rad, DOCK, 255);
                 c.stroke_rounded_rect(dock, rad, 1.0, DOCK_BORDER, 255);
+                c.fill_rect(
+                    Area::new(dock.x + px(12), dock.y + 1, (dock.w - px(24)).max(0), 1),
+                    0xffffff,
+                    18,
+                );
             }
 
-            // Buttons with icons, swatches, weight preview, and keycaps.
-            for b in &self.buttons {
+            // Vertical dock dividers for Edit tool/style and action/history groups.
+            if self.page == Page::Edit {
+                for b in &self.buttons {
+                    if matches!(b.action, Action::InkColor | Action::Undo) && b.area.y >= px(60) {
+                        let sep_x = b.area.x - px(7);
+                        c.fill_rect(
+                            Area::new(sep_x, b.area.y + px(6), 1, (b.area.h - px(12)).max(6)),
+                            BORDER_STRONG,
+                            180,
+                        );
+                    }
+                }
+            }
+
+            // Buttons with icons, swatches, weight preview, keycaps, active indicator & Tab focus ring.
+            for (btn_idx, b) in self.buttons.iter().enumerate() {
                 let enabled = self.is_enabled(b.action);
                 let on = self.is_active(b.action);
                 let primary = matches!(b.action, Action::Copy | Action::Accept);
                 let hovered = enabled && !self.show_help && b.area.contains(self.cursor);
+                let focused = enabled && !self.show_help && self.focused_btn == Some(btn_idx);
                 let (bg, border, fg) = if !enabled {
                     (BTN_DISABLED, DOCK_BORDER, DISABLED_FG)
                 } else if primary {
                     (if hovered { MINT_HOVER } else { MINT }, MINT, INK)
                 } else if on {
-                    (BTN_ACTIVE, 0x8072f0, 0xffffff)
+                    (BTN_ACTIVE, BTN_ACTIVE_BORDER, 0xffffff)
                 } else if hovered {
-                    (BTN_HOVER, 0x4b566e, 0xffffff)
+                    (BTN_HOVER, BORDER_STRONG, 0xffffff)
                 } else {
                     (BTN, DOCK_BORDER, PAPER)
                 };
                 let rad = px(9) as f32;
                 c.fill_rounded_rect(b.area, rad, bg, 255);
                 c.stroke_rounded_rect(b.area, rad, 1.0, border, if enabled { 220 } else { 110 });
+                if on && !primary {
+                    let bar_w = (b.area.w / 2).clamp(px(14), px(28));
+                    c.fill_rounded_rect(
+                        Area::new(
+                            b.area.x + (b.area.w - bar_w) / 2,
+                            b.area.bottom() - px(3).max(2),
+                            bar_w,
+                            px(2).max(2),
+                        ),
+                        1.0,
+                        MINT,
+                        235,
+                    );
+                }
+                if focused {
+                    c.stroke_rounded_rect(
+                        Area::new(b.area.x - 1, b.area.y - 1, b.area.w + 2, b.area.h + 2),
+                        rad + 1.0,
+                        2.0,
+                        MINT,
+                        255,
+                    );
+                }
 
                 match b.action {
                     Action::InkColor => {
                         let r = (px(6) as f32).max(4.0);
                         let cx = b.area.x as f32 + px(15) as f32;
                         let cy = b.area.y as f32 + b.area.h as f32 * 0.5;
-                        c.fill_circle(cx, cy, r + 1.5, 0xffffff, 220);
+                        c.fill_circle(
+                            cx,
+                            cy,
+                            r + 1.5,
+                            ici::marks::outline_for(self.ink.color),
+                            235,
+                        );
                         c.fill_circle(cx, cy, r, self.ink.color, 255);
                     }
                     Action::Weight => {
@@ -415,14 +680,13 @@ impl Session {
                     }
                 }
 
-                let show_keycap =
-                    !b.shortcut.is_empty() && (b.area.y < px(60) || b.area.w >= px(84));
+                let show_keycap = show_button_keycap(b.area, b.shortcut, self.scale);
                 if show_keycap {
                     let cap = keycap_rect(b.area, b.shortcut, self.scale);
                     let cap_bg = if primary {
-                        0x76d6a4
+                        KEYCAP_PRIMARY_BG
                     } else if on {
-                        0x4939c7
+                        KEYCAP_ACTIVE_BG
                     } else {
                         KEYCAP_BG
                     };
@@ -441,43 +705,56 @@ impl Session {
                 c.soft_shadow(tb, rad, px(12).max(4), px(4), 130);
                 c.fill_rounded_rect(tb, rad, DOCK, 255);
                 c.stroke_rounded_rect(tb, rad, 1.5, accent, 240);
-                let dot_r = (px(4) as f32).max(3.0);
-                c.fill_circle(
-                    tb.x as f32 + px(18) as f32,
-                    tb.y as f32 + tb.h as f32 * 0.5,
-                    dot_r,
-                    accent,
-                    255,
-                );
-            }
-
-            if let Some(card_r) = help_card {
-                c.fill_rect(Area::new(0, 0, s.w, s.h), 0x080a0f, 185);
-                let rad = px(16) as f32;
-                c.soft_shadow(card_r, rad, px(24).max(10), px(8), 165);
-                c.fill_rounded_rect(card_r, rad, DOCK, 255);
-                c.stroke_rounded_rect(card_r, rad, 1.5, DOCK_BORDER, 255);
-                c.fill_rect(
-                    Area::new(card_r.x + px(24), card_r.y + px(54), card_r.w - px(48), 1),
-                    DOCK_BORDER,
-                    255,
-                );
-                let col_w = (card_r.w - px(64)) / 2;
-                let row_h = ((card_r.h - px(82)) / 10).max(px(26));
-                for col in 0..2 {
-                    let gx = card_r.x + px(24) + col * (col_w + px(16));
-                    let items = if col == 0 { &HELP_LEFT } else { &HELP_RIGHT };
-                    for (i, _) in items.iter().enumerate() {
-                        let ry = card_r.y + px(68) + i as i32 * row_h;
-                        let cap = Area::new(gx, ry + px(3), px(82), row_h - px(7));
-                        c.fill_rounded_rect(cap, px(6) as f32, KEYCAP_BG, 255);
-                        c.stroke_rounded_rect(cap, px(6) as f32, 1.0, DOCK_BORDER, 200);
-                    }
+                let cx = tb.x as f32 + px(18) as f32;
+                let cy = tb.y as f32 + tb.h as f32 * 0.5;
+                let r = (px(8) as f32).max(6.0);
+                c.fill_circle(cx, cy, r, accent, 42);
+                if *is_err {
+                    // Exclamation mark (!)
+                    c.stroke_capsule((cx, cy - r * 0.52), (cx, cy + r * 0.12), 1.3, accent, 255);
+                    c.fill_circle(cx, cy + r * 0.48, 1.4, accent, 255);
+                } else {
+                    // Crisp check mark (✓)
+                    c.stroke_capsule(
+                        (cx - r * 0.48, cy + r * 0.02),
+                        (cx - r * 0.1, cy + r * 0.42),
+                        1.4,
+                        accent,
+                        255,
+                    );
+                    c.stroke_capsule(
+                        (cx - r * 0.1, cy + r * 0.42),
+                        (cx + r * 0.52, cy - r * 0.36),
+                        1.4,
+                        accent,
+                        255,
+                    );
                 }
             }
         });
 
-        // Crisp ClearType text pass.
+        // Crisp ClearType + monospaced text pass.
+        if let Some((crop, cw, ch)) = trim_preview {
+            let dim = format!("{cw} × {ch} px");
+            let pw = s.measure_line(&dim, px(12), true) + px(18);
+            let ph = px(24);
+            let px_x = (crop.x + (crop.w - pw) / 2).clamp(
+                self.view.x + 4,
+                (self.view.right() - pw - 4).max(self.view.x + 4),
+            );
+            let px_y = if crop.y >= self.view.y + ph + 8 {
+                crop.y - ph - 6
+            } else {
+                (crop.y + 8).min(self.view.bottom() - ph - 4)
+            };
+            let pill = Area::new(px_x, px_y, pw, ph);
+            s.canvas(|c| {
+                c.fill_rounded_rect(pill, px(7) as f32, DOCK, 235);
+                c.stroke_rounded_rect(pill, px(7) as f32, 1.0, MINT, 210);
+            });
+            s.mono_text(pill, &dim, px(12), true, PAPER, CENTER);
+        }
+
         if let Some((_, horizontal, knob)) = inspect_knob {
             s.text(
                 knob,
@@ -488,6 +765,105 @@ impl Session {
                 CENTER,
             );
         }
+        if let Some(state) = &self.inspect {
+            let v = self.view;
+            let badge_w = px(28);
+            let badge_h = px(24);
+            let inset = px(10);
+            match state.mode {
+                InspectMode::Split => {
+                    let a_r = Area::new(v.x + inset, v.y + inset, badge_w, badge_h);
+                    let b_r = if state.horizontal {
+                        Area::new(
+                            v.x + inset,
+                            (v.bottom() - badge_h - inset).max(v.y + inset),
+                            badge_w,
+                            badge_h,
+                        )
+                    } else {
+                        Area::new(
+                            (v.right() - badge_w - inset).max(v.x + inset),
+                            v.y + inset,
+                            badge_w,
+                            badge_h,
+                        )
+                    };
+                    s.text(a_r, "A", px(13), true, 0xffffff, CENTER);
+                    s.text(b_r, "B", px(13), true, 0xffffff, CENTER);
+                }
+                InspectMode::Flicker => {
+                    let badge = Area::new(v.x + inset, v.y + inset, px(54), badge_h);
+                    s.text(
+                        badge,
+                        if state.flicker_b {
+                            "B 참고"
+                        } else {
+                            "A 대상"
+                        },
+                        px(12),
+                        true,
+                        0xffffff,
+                        CENTER,
+                    );
+                }
+                InspectMode::Diff => {
+                    if let Some(leg) = inspect_diff_legend {
+                        s.text(
+                            Area::new(leg.x + px(22), leg.y, px(44), leg.h),
+                            "미세",
+                            px(11),
+                            true,
+                            PAPER,
+                            LEFT,
+                        );
+                        s.text(
+                            Area::new(leg.x + px(82), leg.y, px(66), leg.h),
+                            "큰 변화",
+                            px(11),
+                            true,
+                            PAPER,
+                            LEFT,
+                        );
+                    }
+                }
+                InspectMode::Onion => {
+                    if let Some((bar, alpha)) = inspect_onion_bar {
+                        let pct = ((u32::from(alpha) * 100) + 127) / 255;
+                        s.text(
+                            Area::new(bar.x + px(8), bar.y, px(18), bar.h),
+                            "A",
+                            px(12),
+                            true,
+                            PAPER,
+                            CENTER,
+                        );
+                        s.mono_text(
+                            Area::new(bar.right() - px(58), bar.y, px(50), bar.h),
+                            &format!("B {pct}%"),
+                            px(11),
+                            true,
+                            MINT,
+                            RIGHT,
+                        );
+                    }
+                }
+            }
+            if let Some((pill, label)) = &inspect_offset_pill {
+                s.mono_text(*pill, label, px(12), true, MINT, CENTER);
+            }
+        }
+
+        if self.page == Page::Ocr && self.ocr_loading && self.entry_frame.w > 0 {
+            s.text(
+                self.entry_frame,
+                "기기에서 글자를 읽고 있습니다…",
+                px(16),
+                true,
+                MINT,
+                CENTER,
+            );
+        }
+
         s.text(
             Area::new(px(24), px(9), px(55), px(44)),
             "ici.",
@@ -503,7 +879,7 @@ impl Session {
             Page::Edit => "A  바꿀 곳  ·  드래그해서 표시하세요",
             Page::Pair => "여기를, 이렇게.  ·  전달할 한 장",
             Page::Inspect => "A / B  ·  화면 대조",
-            Page::Ocr => "글자 복사  ·  원본과 대조하고 아래에서 고치세요",
+            Page::Ocr => "글자 복사  ·  원본과 대조하고 고치세요",
             Page::Note => "메모  ·  전달할 내용을 입력하세요",
             Page::Callout => "말풍선  ·  이미지 위에 올릴 짧은 문구를 입력하세요",
             _ => "",
@@ -545,13 +921,15 @@ impl Session {
                 _ if b.icon.is_some() => px(27),
                 _ => px(8),
             };
-            let show_keycap = !b.shortcut.is_empty() && (b.area.y < px(60) || b.area.w >= px(84));
+            let show_keycap = show_button_keycap(b.area, b.shortcut, self.scale);
             let right_pad = if show_keycap {
                 keycap_rect(b.area, b.shortcut, self.scale).w + px(10)
             } else {
                 px(8)
             };
             let dynamic_label;
+            let use_mono_label = matches!(b.action, Action::ZoomCycle)
+                || (b.action == Action::Color && self.swatch.is_some());
             let text_str = match b.action {
                 Action::ZoomCycle => {
                     dynamic_label = format!("{}%", 100 << self.zoom.level);
@@ -564,6 +942,11 @@ impl Session {
                     } else {
                         b.label
                     }
+                }
+                Action::Tolerance => {
+                    let tol = self.inspect.as_ref().map_or(0, |v| v.tolerance);
+                    dynamic_label = format!("허용차 {tol}");
+                    dynamic_label.as_str()
                 }
                 Action::OcrLang(idx) => self
                     .ocr_langs
@@ -587,14 +970,12 @@ impl Session {
                 } else {
                     CENTER
                 };
-                s.text(
-                    text_area,
-                    text_str,
-                    px(if b.area.y < px(60) { 13 } else { 14 }),
-                    true,
-                    fg,
-                    align,
-                );
+                let font_sz = px(if b.area.y < px(60) { 13 } else { 14 });
+                if use_mono_label {
+                    s.mono_text(text_area, text_str, font_sz, true, fg, align);
+                } else {
+                    s.text(text_area, text_str, font_sz, true, fg, align);
+                }
             }
             if show_keycap {
                 let cap = keycap_rect(b.area, b.shortcut, self.scale);
@@ -603,11 +984,11 @@ impl Session {
                 } else if primary {
                     INK
                 } else if on {
-                    0xe7e4ff
+                    KEYCAP_ACTIVE_FG
                 } else {
                     KEYCAP_FG
                 };
-                s.text(cap, b.shortcut, px(11), true, cap_fg, CENTER);
+                s.mono_text(cap, b.shortcut, px(11), true, cap_fg, CENTER);
             }
         }
         let note = if !self.hint.is_empty() {
@@ -648,10 +1029,12 @@ impl Session {
                 format!("메모   ·   {note}")
             } else {
                 format!(
-                    "{} × {} px    ·    휠 확대    ·    Ctrl + Z 되돌리기    ·    F1 단축키 안내",
+                    "{} × {} px    ·    휠 확대    ·    Tab 포커스    ·    F1 단축키 안내",
                     img.w, img.h
                 )
             }
+        } else if self.page == Page::Callout {
+            "Enter 말풍선 배치    ·    Esc 돌아가기".into()
         } else if self.is_input() {
             "Ctrl + Enter 확인    ·    Esc 돌아가기".into()
         } else {
@@ -670,51 +1053,168 @@ impl Session {
             && let Some((msg, is_err)) = &self.toast
         {
             s.text(
-                Area::new(tb.x + px(30), tb.y, tb.w - px(42), tb.h),
+                Area::new(tb.x + px(34), tb.y, tb.w - px(46), tb.h),
                 msg,
                 px(13),
                 true,
-                if *is_err { 0xffd7d4 } else { PAPER },
+                if *is_err { DANGER_TEXT } else { PAPER },
                 LEFT,
             );
         }
 
-        if let Some(card_r) = help_card {
-            s.text(
-                Area::new(card_r.x + px(24), card_r.y + px(14), px(280), px(32)),
-                "ici.  단축키 안내",
-                px(19),
+        if self.show_help {
+            self.paint_help_card(s);
+        }
+    }
+
+    pub(super) fn paint_help_card(&self, s: &Surface) {
+        let px = |i| self.px(i);
+        let current_kind = page_kind_for(self.page);
+        let mut ordered: Vec<&keymap::HelpEntry> = keymap::HELP_ENTRIES
+            .iter()
+            .filter(|e| e.page == current_kind)
+            .collect();
+        let current_count = ordered.len();
+        ordered.extend(
+            keymap::HELP_ENTRIES
+                .iter()
+                .filter(|e| e.page != current_kind),
+        );
+
+        let two_cols = s.w >= px(760);
+        let max_items = if two_cols { 20 } else { 12 };
+        ordered.truncate(max_items);
+
+        let cw = if two_cols {
+            px(760).min(s.w - px(36))
+        } else {
+            px(460).min(s.w - px(28))
+        };
+        let rows_per_col = if two_cols {
+            ordered.len().div_ceil(2).max(1) as i32
+        } else {
+            ordered.len().max(1) as i32
+        };
+        let desired_h = px(78) + rows_per_col * px(34) + px(18);
+        let ch = desired_h.min(s.h - px(36));
+        let card_r = Area::new((s.w - cw) / 2, (s.h - ch) / 2, cw, ch);
+        let close_btn = Area::new(card_r.right() - px(44), card_r.y + px(14), px(28), px(28));
+        let row_h = ((card_r.h - px(82)) / rows_per_col).clamp(px(24), px(34));
+        let col_w = if two_cols {
+            (card_r.w - px(64)) / 2
+        } else {
+            card_r.w - px(48)
+        };
+        let cap_w = px(94).min(col_w / 3);
+
+        s.canvas(|c| {
+            c.fill_rect(Area::new(0, 0, s.w, s.h), 0x080a0f, 185);
+            let rad = px(16) as f32;
+            c.soft_shadow(card_r, rad, px(24).max(10), px(8), 165);
+            c.fill_rounded_rect(card_r, rad, DOCK, 255);
+            c.stroke_rounded_rect(card_r, rad, 1.5, DOCK_BORDER, 255);
+            c.fill_rect(
+                Area::new(
+                    card_r.x + px(16),
+                    card_r.y + 1,
+                    (card_r.w - px(32)).max(0),
+                    1,
+                ),
+                0xffffff,
+                20,
+            );
+            c.fill_rect(
+                Area::new(card_r.x + px(24), card_r.y + px(54), card_r.w - px(48), 1),
+                DOCK_BORDER,
+                255,
+            );
+            let close_hover = close_btn.contains(self.cursor);
+            c.fill_rounded_rect(
+                close_btn,
+                px(7) as f32,
+                if close_hover { BTN_HOVER } else { BTN },
+                255,
+            );
+            c.stroke_rounded_rect(close_btn, px(7) as f32, 1.0, DOCK_BORDER, 200);
+
+            for (idx, _) in ordered.iter().enumerate() {
+                let (col, row) = if two_cols {
+                    ((idx as i32) / rows_per_col, (idx as i32) % rows_per_col)
+                } else {
+                    (0, idx as i32)
+                };
+                let gx = card_r.x + px(24) + col * (col_w + px(16));
+                let ry = card_r.y + px(66) + row * row_h;
+                let cap = Area::new(gx, ry + px(3), cap_w, row_h - px(7));
+                let is_ctx = idx < current_count;
+                c.fill_rounded_rect(
+                    cap,
+                    px(6) as f32,
+                    if is_ctx { BTN_ACTIVE } else { KEYCAP_BG },
+                    255,
+                );
+                c.stroke_rounded_rect(
+                    cap,
+                    px(6) as f32,
+                    1.0,
+                    if is_ctx {
+                        BTN_ACTIVE_BORDER
+                    } else {
+                        DOCK_BORDER
+                    },
+                    200,
+                );
+            }
+        });
+
+        s.text(
+            Area::new(card_r.x + px(24), card_r.y + px(14), px(260), px(32)),
+            "ici.  단축키 안내",
+            px(19),
+            true,
+            MINT,
+            LEFT,
+        );
+        s.text(
+            Area::new(card_r.right() - px(260), card_r.y + px(16), px(208), px(28)),
+            concat!("v", env!("CARGO_PKG_VERSION"), "  ·  Esc / F1 닫기"),
+            px(12),
+            false,
+            MUTED,
+            RIGHT,
+        );
+        s.text(close_btn, "×", px(16), true, PAPER, CENTER);
+        for (idx, entry) in ordered.iter().enumerate() {
+            let (col, row) = if two_cols {
+                ((idx as i32) / rows_per_col, (idx as i32) % rows_per_col)
+            } else {
+                (0, idx as i32)
+            };
+            let gx = card_r.x + px(24) + col * (col_w + px(16));
+            let ry = card_r.y + px(66) + row * row_h;
+            let cap = Area::new(gx, ry + px(3), cap_w, row_h - px(7));
+            let is_ctx = idx < current_count;
+            s.mono_text(
+                cap,
+                entry.keycap,
+                px(11),
                 true,
-                MINT,
+                if is_ctx { 0xffffff } else { MINT },
+                CENTER,
+            );
+            s.text(
+                Area::new(
+                    gx + cap_w + px(10),
+                    ry,
+                    (col_w - cap_w - px(12)).max(20),
+                    row_h,
+                ),
+                entry.desc,
+                px(13),
+                is_ctx,
+                if is_ctx { 0xffffff } else { PAPER },
                 LEFT,
             );
-            s.text(
-                Area::new(card_r.right() - px(240), card_r.y + px(16), px(216), px(28)),
-                concat!("v", env!("CARGO_PKG_VERSION"), "   ·   Esc / F1 닫기"),
-                px(13),
-                false,
-                MUTED,
-                RIGHT,
-            );
-            let col_w = (card_r.w - px(64)) / 2;
-            let row_h = ((card_r.h - px(82)) / 10).max(px(26));
-            for col in 0..2 {
-                let gx = card_r.x + px(24) + col * (col_w + px(16));
-                let items = if col == 0 { &HELP_LEFT } else { &HELP_RIGHT };
-                for (i, &(keys, desc)) in items.iter().enumerate() {
-                    let ry = card_r.y + px(68) + i as i32 * row_h;
-                    let cap = Area::new(gx, ry + px(3), px(82), row_h - px(7));
-                    s.text(cap, keys, px(11), true, MINT, CENTER);
-                    s.text(
-                        Area::new(gx + px(92), ry, col_w - px(94), row_h),
-                        desc,
-                        px(13),
-                        false,
-                        PAPER,
-                        LEFT,
-                    );
-                }
-            }
         }
     }
 
@@ -722,6 +1222,7 @@ impl Session {
         match action {
             Action::Mark(tool) => self.tool == tool,
             Action::Format(i) => self.ocr_format == i,
+            Action::Boost => self.ocr_boosted,
             Action::OcrLang(idx) => self
                 .ocr_langs
                 .get(idx)
@@ -751,6 +1252,14 @@ impl Session {
             _ => false,
         }
     }
+}
+
+fn show_button_keycap(area: Area, shortcut: &str, scale: f64) -> bool {
+    if shortcut.is_empty() {
+        return false;
+    }
+    let px = |n: i32| (n as f64 * scale).round() as i32;
+    area.y < px(60) || area.w >= px(76)
 }
 
 fn keycap_rect(btn: Area, shortcut: &str, scale: f64) -> Area {

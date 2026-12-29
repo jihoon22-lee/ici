@@ -2,6 +2,10 @@ use super::{cursor, wide};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::{
+        BI_BITFIELDS, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+        GetDC, ReleaseDC,
+    },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
@@ -45,26 +49,54 @@ fn create_tray_icon() -> (HICON, bool) {
         let dpi = GetDpiForSystem().max(96);
         let size = (GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64)) as u32;
         let pixels = ici::canvas::render_brand_icon(size);
-        let stride = (size.div_ceil(16) * 2) as usize;
-        let mut mask = vec![0u8; stride * size as usize];
-        for y in 0..size as usize {
-            for x in 0..size as usize {
-                if (pixels[y * size as usize + x] >> 24) < 128 {
-                    mask[y * stride + x / 8] |= 0x80 >> (x % 8);
-                }
-            }
-        }
-        let icon = CreateIcon(
+        // True 32-bit ARGB icon via CreateIconIndirect for smooth anti-aliased edges
+        // on both light and dark Windows 11 taskbars.
+        let hdr = BITMAPV5HEADER {
+            bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: size as i32,
+            bV5Height: -(size as i32),
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5RedMask: 0x00ff_0000,
+            bV5GreenMask: 0x0000_ff00,
+            bV5BlueMask: 0x0000_00ff,
+            bV5AlphaMask: 0xff00_0000,
+            ..Default::default()
+        };
+        let screen_dc = GetDC(null_mut());
+        let mut bits = null_mut();
+        let color_bmp = CreateDIBSection(
+            screen_dc,
+            (&raw const hdr).cast(),
+            DIB_RGB_COLORS,
+            &mut bits,
             null_mut(),
-            size as i32,
-            size as i32,
-            1,
-            32,
-            mask.as_ptr(),
-            pixels.as_ptr().cast(),
+            0,
         );
-        if !icon.is_null() {
-            return (icon, true);
+        if !screen_dc.is_null() {
+            ReleaseDC(null_mut(), screen_dc);
+        }
+        if !color_bmp.is_null() && !bits.is_null() {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
+            let mask_bmp = CreateBitmap(size as i32, size as i32, 1, 1, null());
+            let info = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
+            let icon = CreateIconIndirect(&info);
+            if !mask_bmp.is_null() {
+                DeleteObject(mask_bmp);
+            }
+            DeleteObject(color_bmp);
+            if !icon.is_null() {
+                return (icon, true);
+            }
+        } else if !color_bmp.is_null() {
+            DeleteObject(color_bmp);
         }
         let fallback = LoadIconW(GetModuleHandleW(null()), 101usize as _);
         (fallback, false)

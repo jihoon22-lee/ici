@@ -36,7 +36,7 @@ use windows_sys::Win32::{
         Threading::CreateMutexW,
     },
     UI::{
-        Controls::{EM_GETSEL, EM_REPLACESEL},
+        Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETMARGINS},
         HiDpi::*,
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
@@ -271,7 +271,7 @@ impl App {
         invalidate(self.hwnd);
     }
     fn help(&mut self) {
-        if self.s.page != Page::Hidden && self.s.page != Page::Select {
+        if self.s.page != Page::Hidden {
             self.set_help(!self.s.show_help);
             return;
         }
@@ -389,8 +389,14 @@ impl App {
             WM_LBUTTONDOWN | WM_LBUTTONUP if self.s.zoom.pan.is_some() => return Ok(true),
             WM_LBUTTONDOWN => {
                 self.s.cursor = p;
+                self.s.focused_btn = None;
                 if self.s.show_help {
                     self.set_help(false);
+                    return Ok(true);
+                }
+                if let Some(mode) = self.s.select_chip_hit(p) {
+                    self.s.quick = mode;
+                    invalidate(self.hwnd);
                     return Ok(true);
                 }
                 self.pressed = self.s.hit(p);
@@ -488,9 +494,11 @@ impl App {
                 if self.s.show_help {
                     return Ok(true);
                 }
+                self.s.focused_btn = None;
                 let prev = self.s.cursor;
                 let prev_swatch = self.swatch;
                 let prev_win = self.s.hovered_window();
+                let prev_chip = self.s.select_chip_hit(prev);
                 self.s.pan_to(p);
                 // Holding Space while mouse-dragging in Select pans the entire selection box.
                 let mut panned_select = false;
@@ -550,7 +558,8 @@ impl App {
                     && self.s.zoom.pan.is_none()
                     && self.s.hit(prev) == self.s.hit(p)
                     && prev_win == self.s.hovered_window()
-                    && !(self.s.page == Page::Select && (self.s.lens || self.s.match_size))
+                    && prev_chip == self.s.select_chip_hit(p)
+                    && !(self.s.page == Page::Select && !self.s.show_help)
                     && hint_area(prev) == hint_area(p)
                 {
                     if self.s.page == Page::Edit
@@ -573,26 +582,63 @@ impl App {
             }
             WM_RBUTTONUP => self.escape()?,
             WM_SETCURSOR => {
-                let cross = !self.s.show_help
-                    && matches!(self.s.page, Page::Select | Page::Edit)
-                    && self.s.view.contains(self.s.cursor);
-                let slide_h = !self.s.show_help
+                let over_button = !self.s.show_help
+                    && (self
+                        .s
+                        .hit(self.s.cursor)
+                        .is_some_and(|a| self.s.is_enabled(a))
+                        || self.s.select_chip_hit(self.s.cursor).is_some());
+                let over_canvas = !self.s.show_help && self.s.view.contains(self.s.cursor);
+                let over_move_mark = over_canvas
+                    && self.s.page == Page::Edit
+                    && self.s.tool == ici::edit::Tool::Move
+                    && self.s.active_shot().is_some_and(|shot| {
+                        let (w, h) = shot.size();
+                        let pt = self
+                            .s
+                            .zoom
+                            .map(self.s.view, Area::new(0, 0, w, h), self.s.cursor);
+                        let tol = ((w.max(h) as f64
+                            / self.s.view.w.max(self.s.view.h).max(1) as f64)
+                            * 10.0)
+                            .round()
+                            .clamp(6.0, 28.0) as i32;
+                        shot.hit_mark(pt, tol).is_some()
+                    });
+                let over_callout = over_canvas
+                    && self.s.page == Page::Edit
+                    && self.s.tool == ici::edit::Tool::Callout;
+                let over_flicker = over_canvas
                     && self
                         .s
                         .inspect
                         .as_ref()
-                        .is_some_and(|v| v.is_split() && v.horizontal)
-                    && self.s.view.contains(self.s.cursor);
-                let slide_w = !self.s.show_help
+                        .is_some_and(|v| v.mode == inspect::InspectMode::Flicker);
+                let cross = over_canvas
+                    && matches!(self.s.page, Page::Select | Page::Edit)
+                    && !over_button
+                    && !over_move_mark
+                    && !over_callout
+                    && !(self.s.page == Page::Edit && self.s.tool == ici::edit::Tool::Move);
+                let slide_h = over_canvas
+                    && self
+                        .s
+                        .inspect
+                        .as_ref()
+                        .is_some_and(|v| v.is_split() && v.horizontal);
+                let slide_w = over_canvas
                     && self.s.inspect.as_ref().is_some_and(|v| {
                         (v.is_split() && !v.horizontal) || v.mode == inspect::InspectMode::Onion
-                    })
-                    && self.s.view.contains(self.s.cursor);
+                    });
                 unsafe {
                     SetCursor(LoadCursorW(
                         null_mut(),
-                        if self.s.zoom.pan.is_some() {
+                        if self.s.zoom.pan.is_some() || over_move_mark {
                             IDC_SIZEALL
+                        } else if over_button || over_flicker {
+                            IDC_HAND
+                        } else if over_callout {
+                            IDC_IBEAM
                         } else if cross {
                             IDC_CROSS
                         } else if slide_h {
@@ -910,11 +956,39 @@ impl App {
         let shift = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
         let alt = unsafe { GetKeyState(VK_MENU as _) < 0 };
         let plain = !ctrl && !alt;
+        if key == VK_TAB
+            && !ctrl
+            && !alt
+            && matches!(self.s.page, Page::Edit | Page::Pair | Page::Inspect)
+        {
+            self.s.cycle_focus(shift);
+            return Ok(());
+        }
+        if matches!(key, VK_SPACE | VK_RETURN)
+            && !ctrl
+            && !alt
+            && let Some(idx) = self.s.focused_btn.take()
+            && let Some(btn) = self.s.buttons.get(idx).copied()
+            && self.s.is_enabled(btn.action)
+        {
+            return self.act(btn.action);
+        }
         let a = match key {
             VK_ESCAPE => return self.escape(),
             0x31..=0x34 if self.s.page == Page::Ocr && ctrl && !alt => {
                 Action::Format(key as usize - 0x31)
             }
+            0x42 if self.s.page == Page::Ocr && ctrl && !alt => Action::Boost,
+            0x4c if self.s.page == Page::Ocr && ctrl && !alt && !self.s.ocr_langs.is_empty() => {
+                let cur = self
+                    .s
+                    .ocr_langs
+                    .iter()
+                    .position(|(tag, _)| tag == &self.s.language)
+                    .unwrap_or(self.s.ocr_langs.len().saturating_sub(1));
+                Action::OcrLang((cur + 1) % self.s.ocr_langs.len().min(3))
+            }
+            0x43 if ctrl && shift && !alt && self.s.page == Page::Pair => Action::Text,
             0x43 if ctrl && !alt && self.s.page != Page::Select => {
                 if self.s.buttons.iter().any(|b| b.action == Action::Copy) {
                     self.copy_current(shift)?;
@@ -961,12 +1035,14 @@ impl App {
             0x4e => Action::Mark(ici::edit::Tool::Number),
             0x4b => Action::Mark(ici::edit::Tool::Callout),
             0x47 => Action::Mark(ici::edit::Tool::Ruler),
+            0x58 if self.s.page == Page::Pair => Action::Swap,
             0x58 => Action::Mark(ici::edit::Tool::Trim),
             0x56 => Action::InkColor,
             0x57 => Action::Weight,
             0x59 => Action::Redo,
             0x5a if shift => Action::Redo,
             0x5a => Action::Undo,
+            0x54 if self.s.page == Page::Pair => Action::Text,
             0x54 => Action::Ocr,
             0x53 => {
                 if self.s.buttons.iter().any(|b| b.action == Action::Save) {
@@ -1002,11 +1078,26 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static ENTRY_BRUSH: Cell<HBRUSH> = const { Cell::new(null_mut()) };
     static ORIG_ENTRY_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+    pub(super) static CALLOUT_PLAIN_ENTER: Cell<bool> = const { Cell::new(false) };
 }
 
 // Intercept WM_COPY / WM_CUT on the child EDIT control so Ctrl+C and right-click
-// copy always route through output::copy_text with all 3 Windows privacy flags.
+// copy always route through output::copy_text with all 3 Windows privacy flags,
+// and forward plain Enter on Page::Callout directly to confirm the callout.
 unsafe extern "system" fn entry_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_KEYDOWN
+        && wp == VK_RETURN as usize
+        && CALLOUT_PLAIN_ENTER.with(Cell::get)
+        && unsafe { GetKeyState(VK_SHIFT as _) >= 0 }
+    {
+        unsafe {
+            let owner = GetParent(hwnd);
+            if !owner.is_null() {
+                SendMessageW(owner, WM_KEYDOWN, wp, lp);
+            }
+        }
+        return 0;
+    }
     if msg == WM_COPY || msg == WM_CUT {
         unsafe {
             let mut start = 0u32;
@@ -1136,7 +1227,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
     if msg == WM_ERASEBKGND {
         return 1;
     }
-    if msg == WM_CTLCOLOREDIT {
+    if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORSTATIC {
         let brush = ENTRY_BRUSH.with(Cell::get);
         if !brush.is_null() {
             unsafe {
@@ -1293,10 +1384,41 @@ pub fn run() {
         }
         return;
     }
+    if arg.as_deref() == Some("--export-icons".as_ref()) {
+        let Some(dir) = args.next() else {
+            std::process::exit(2)
+        };
+        if export_msix_icons(std::path::Path::new(&dir)).is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     if let Err(e) = launch(arg.as_deref() == Some("--demo".as_ref())) {
         tell(&e);
         std::process::exit(1)
     }
+}
+
+fn export_msix_icons(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("아이콘 폴더 생성 실패: {e}"))?;
+    for (name, size) in [("store.png", 50u32), ("small.png", 44), ("square.png", 150)] {
+        let pixels = ici::canvas::render_brand_icon(size);
+        let mut rgba = Vec::with_capacity(pixels.len() * 4);
+        for p in pixels {
+            rgba.push(((p >> 16) & 0xff) as u8);
+            rgba.push(((p >> 8) & 0xff) as u8);
+            rgba.push((p & 0xff) as u8);
+            rgba.push(((p >> 24) & 0xff) as u8);
+        }
+        ici::save::write_atomic(&dir.join(name), |out| {
+            let mut enc = png::Encoder::new(out, size, size);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgba).map_err(|e| e.to_string())
+        })?;
+    }
+    Ok(())
 }
 
 fn create_app() -> Result<App, String> {
@@ -1380,6 +1502,16 @@ fn create_app() -> Result<App, String> {
             >(prev_proc);
             ORIG_ENTRY_PROC.with(|c| c.set(orig));
         }
+        draw::apply_dark_scrollbar(entry);
+        const EC_LEFTMARGIN: usize = 1;
+        const EC_RIGHTMARGIN: usize = 2;
+        let margin_px = 6usize;
+        SendMessageW(
+            entry,
+            EM_SETMARGINS,
+            EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            ((margin_px << 16) | margin_px) as isize,
+        );
         let entry_bg_brush = CreateSolidBrush(draw::colorref(draw::ENTRY_BG));
         ENTRY_BRUSH.with(|c| c.set(entry_bg_brush));
         let config = if cfg!(test) {
@@ -1512,13 +1644,18 @@ fn launch(demo: bool) -> Result<(), String> {
             }
             if m.hwnd == entry && m.message == WM_KEYDOWN {
                 let ctrl = GetKeyState(VK_CONTROL as _) < 0;
+                let shift = GetKeyState(VK_SHIFT as _) < 0;
                 if ctrl && m.wParam == 0x41 {
                     SendMessageW(entry, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
                     continue;
                 }
+                if m.wParam == VK_RETURN as usize && !shift && CALLOUT_PLAIN_ENTER.with(Cell::get) {
+                    SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
+                    continue;
+                }
                 if m.wParam == VK_ESCAPE as usize
                     || m.wParam == VK_F1 as usize
-                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x34)
+                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x34 | 0x42 | 0x4c)
                 {
                     SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
                     continue;

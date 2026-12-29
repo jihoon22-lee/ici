@@ -193,12 +193,14 @@ impl App {
                 return Ok(dirty);
             };
             self.text = None;
+            self.s.ocr_loading = false;
             let _ = self.sync_timer();
             if self.s.page != Page::Ocr {
                 return Ok(dirty);
             }
             dirty = true;
             unsafe {
+                ShowWindow(self.entry, SW_SHOW);
                 EnableWindow(self.entry, 1);
                 if !self.s.show_help {
                     SetFocus(self.entry);
@@ -467,6 +469,9 @@ impl App {
     }
     fn hide_entry(&mut self) {
         self.text = None;
+        self.s.ocr_loading = false;
+        self.s.ocr_boosted = false;
+        CALLOUT_PLAIN_ENTER.with(|c| c.set(false));
         let _ = self.sync_timer();
         self.s.ocr_drafts = Default::default();
         self.s.ocr_words.clear();
@@ -483,6 +488,7 @@ impl App {
         if !self.s.is_input() {
             self.back = self.s.page
         }
+        CALLOUT_PLAIN_ENTER.with(|c| c.set(page == Page::Callout));
         self.s.show(page)?;
         let r = self.s.entry;
         unsafe {
@@ -554,7 +560,10 @@ impl App {
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag.clone();
         self.ocr_boosted = boost;
+        self.s.ocr_boosted = boost;
+        self.s.ocr_loading = true;
         let Some(shot) = self.s.active_shot() else {
+            self.s.ocr_loading = false;
             return Ok(());
         };
         let image = shot.visible();
@@ -576,9 +585,11 @@ impl App {
         )?);
         if let Err(e) = self.sync_timer() {
             self.text = None;
+            self.s.ocr_loading = false;
             return Err(e);
         }
         unsafe {
+            ShowWindow(self.entry, SW_HIDE);
             EnableWindow(self.entry, 0);
             SetFocus(self.hwnd);
         }
@@ -746,10 +757,19 @@ impl App {
                     .iter()
                     .position(|c| *c == self.s.ink.color)
                     .unwrap_or(0);
-                self.s.ink.color = colors[(idx + 1) % colors.len()];
+                let next = (idx + 1) % colors.len();
+                self.s.ink.color = colors[next];
                 self.config.ink_color = Some(self.s.ink.color);
                 self.save_config();
-                self.show_toast("다음 화살표 · 강조 · 번호에 색상이 적용됩니다.", false);
+                self.show_toast(
+                    format!(
+                        "잉크 색: {} ({}/{})",
+                        ici::marks::ink_name(self.s.ink.color),
+                        next + 1,
+                        colors.len()
+                    ),
+                    false,
+                );
             }
             Weight => {
                 self.s.ink.weight = self.s.ink.weight % 3 + 1;
@@ -807,7 +827,7 @@ impl App {
                 if !text.trim().is_empty()
                     && let Some((w, h)) = self.s.active_shot().map(ici::edit::Shot::size)
                 {
-                    let stamp = draw::render_callout_stamp(&text, self.s.ink, w.max(h))
+                    let stamp = draw::render_callout_stamp(&text, self.s.ink, w, h)
                         .map(std::sync::Arc::new);
                     let pos = if let Some(st) = &stamp {
                         Point::new(

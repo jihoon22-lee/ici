@@ -5,12 +5,17 @@ use ici::pin_math::{
     pin_anchor as anchor, pin_clamp_to_area as clamp_to_area, pin_fits_budget, pin_size as size,
 };
 
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+
 const PIN_COPY: u32 = 201;
 const PIN_SAVE: u32 = 202;
 const PIN_OCR: u32 = 203;
 const PIN_EDIT: u32 = 204;
 const PIN_THROUGH: u32 = 205;
 const PIN_COLLAPSE: u32 = 206;
+const PIN_RESET: u32 = 209;
 const PIN_CLOSE: u32 = 207;
 const PIN_CLOSE_ALL: u32 = 208;
 
@@ -87,17 +92,30 @@ impl Pin {
             let Some(buf) = draw::Surface::new(w, h) else {
                 return;
             };
+            let dpi = self.own_monitor().map_or(96, |(_, d)| d);
+            let dpx = |n: i32| ((n as f64 * dpi as f64) / 96.0).round() as i32;
+            let accent = if self.click_through {
+                draw::CLICK_THROUGH_ACCENT
+            } else {
+                draw::MINT
+            };
             let r = Area::new(0, 0, w, h);
             if self.collapsed {
                 buf.rect(r, draw::DOCK, 0);
                 buf.canvas(|c| {
-                    c.stroke_rounded_rect(r, 6.0, 1.5, draw::MINT, 230);
-                    c.fill_circle(16.0, h as f32 * 0.5, 4.0, draw::MINT, 255);
+                    c.stroke_rounded_rect(r, dpx(6) as f32, 1.5, accent, 235);
+                    c.fill_circle(
+                        dpx(16) as f32,
+                        h as f32 * 0.5,
+                        (dpx(4) as f32).max(3.5),
+                        accent,
+                        255,
+                    );
                 });
                 buf.text(
-                    Area::new(26, 0, (w - 32).max(1), h),
+                    Area::new(dpx(26), 0, (w - dpx(32)).max(1), h),
                     "ici. 고정 · 펼치기",
-                    13,
+                    dpx(13),
                     true,
                     draw::PAPER,
                     draw::LEFT,
@@ -108,7 +126,15 @@ impl Pin {
                     &self.image,
                     r.fit(self.image.w, self.image.h, self.zoom.max(1.)),
                 );
-                buf.frame(Area::new(1, 1, w - 2, h - 2), draw::MINT, 1);
+                buf.canvas(|c| {
+                    c.stroke_dual_rect(
+                        Area::new(1, 1, (w - 2).max(1), (h - 2).max(1)),
+                        2.0,
+                        1.5,
+                        draw::INK,
+                        accent,
+                    );
+                });
             }
             *slot = Some(buf);
         }
@@ -127,6 +153,7 @@ impl Pin {
         } else if !enable && self.alpha == 185 {
             self.alpha = 255;
         }
+        *self.cache.borrow_mut() = None;
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let next = if enable {
@@ -137,6 +164,7 @@ impl Pin {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
             SetLayeredWindowAttributes(self.hwnd, 0, self.alpha, LWA_ALPHA);
         }
+        invalidate(self.hwnd);
     }
 
     pub fn toggle_collapse(&mut self) -> Result<(), String> {
@@ -159,7 +187,7 @@ impl Pin {
         if !self.collapsed {
             self.saved_size = Some((cur.w, cur.h));
             self.collapsed = true;
-            let chip = clamp_to_area(Area::new(cur.x, cur.y, dpx(168), dpx(32)), screen);
+            let chip = clamp_to_area(Area::new(cur.x, cur.y, dpx(184), dpx(34)), screen);
             self.place(chip)
         } else {
             self.collapsed = false;
@@ -277,25 +305,26 @@ pub fn popup_menu(hwnd: HWND, collapsed: bool, total_pins: usize) -> u32 {
         let append = |id: u32, s: &str, flags: u32| {
             AppendMenuW(h, flags, id as usize, wide(s).as_ptr());
         };
-        append(PIN_COPY, "원본 해상도로 복사   (Ctrl+C / Ctrl+클릭)", 0);
-        append(PIN_SAVE, "PNG 저장…   (Ctrl+S)", 0);
-        append(PIN_OCR, "글자 읽기 (OCR)   (T)", 0);
-        append(PIN_EDIT, "다시 편집   (E)", 0);
+        append(PIN_COPY, "원본 해상도로 복사\tCtrl+C", 0);
+        append(PIN_SAVE, "PNG 저장…\tCtrl+S", 0);
+        append(PIN_OCR, "글자 읽기 (OCR)\tT", 0);
+        append(PIN_EDIT, "다시 편집\tE", 0);
         append(0, "", MF_SEPARATOR);
-        append(PIN_THROUGH, "클릭 투과 켜기   (트레이에서 해제)", 0);
+        append(PIN_RESET, "배율·투명도 초기화 (100%)\t가운데 클릭", 0);
+        append(PIN_THROUGH, "클릭 투과 켜기 (트레이에서 해제)", 0);
         append(
             PIN_COLLAPSE,
             if collapsed {
-                "펼치기   (더블클릭)"
+                "펼치기\t더블클릭"
             } else {
-                "접기   (더블클릭)"
+                "접기\t더블클릭"
             },
             0,
         );
         append(0, "", MF_SEPARATOR);
-        append(PIN_CLOSE, "이 고정 창 닫기   (Esc)", 0);
+        append(PIN_CLOSE, "이 고정 창 닫기\tEsc", 0);
         if total_pins > 1 {
-            append(PIN_CLOSE_ALL, &format!("모두 닫기  ({total_pins})"), 0);
+            append(PIN_CLOSE_ALL, &format!("모두 닫기 ({total_pins})"), 0);
         }
         let pos = cursor();
         SetForegroundWindow(hwnd);
@@ -353,6 +382,15 @@ impl App {
         if hwnd.is_null() {
             return Err("고정 창 생성 오류".into());
         }
+        unsafe {
+            let pref = DWMWCP_ROUND as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const pref).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
         let pin = Pin {
             hwnd,
             image,
@@ -403,6 +441,9 @@ impl App {
             PIN_EDIT => {
                 let img = self.pins[idx].image.clone();
                 self.open_image_arc_directly(img, false, true)?;
+            }
+            PIN_RESET => {
+                self.pins[idx].adjust(0, false)?;
             }
             PIN_THROUGH => {
                 self.pins[idx].set_click_through(true);

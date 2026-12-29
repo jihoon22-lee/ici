@@ -64,21 +64,14 @@ if (!$PortableOnly) {
     if (!$sdk) { throw 'Install Windows SDK for MSIX packaging.' }
     Copy-Item -LiteralPath "$PSScriptRoot\AppxManifest.xml" -Destination $stage
     $assets = New-Item -Type Directory -Path "$stage\assets"
-    Add-Type -AssemblyName System.Drawing
-    foreach ($asset in @{store=50; small=44; square=150}.GetEnumerator()) {
-        $size = $asset.Value
-        $bitmap = [Drawing.Bitmap]::new($size,$size)
-        $graphics = [Drawing.Graphics]::FromImage($bitmap)
-        $graphics.Clear([Drawing.Color]::FromArgb(146,241,191))
-        $font = [Drawing.Font]::new('Segoe UI', $size * 0.5, [Drawing.FontStyle]::Bold, [Drawing.GraphicsUnit]::Pixel)
-        $sf = [Drawing.StringFormat]::new()
-        $sf.Alignment = $sf.LineAlignment = [Drawing.StringAlignment]::Center
-        $graphics.DrawString('ici.', $font, [Drawing.Brushes]::Black, [Drawing.RectangleF]::new(0,0,$size,$size), $sf)
-        $bitmap.Save("$($assets.FullName)\$($asset.Key).png",[Drawing.Imaging.ImageFormat]::Png)
-        $graphics.Dispose()
-        $sf.Dispose()
-        $font.Dispose()
-        $bitmap.Dispose()
+    $iconProc = Start-Process -FilePath "$stage\ici.exe" -ArgumentList @('--export-icons', $assets.FullName) -PassThru
+    if (!$iconProc.WaitForExit(30000)) {
+        $iconProc.Kill()
+        throw "Timed out generating MSIX icons from brand_icon"
+    }
+    if ($iconProc.ExitCode) { throw "Failed to generate MSIX icons from brand_icon: $($iconProc.ExitCode)" }
+    foreach ($tile in 'store.png','small.png','square.png') {
+        if (!(Test-Path "$($assets.FullName)\$tile")) { throw "Missing MSIX asset $tile" }
     }
     & $sdk.FullName pack /d $stage /p "$prefix-unsigned.msix" /o
     if ($LASTEXITCODE) { throw "MakeAppx pack failed" }

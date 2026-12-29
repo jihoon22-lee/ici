@@ -78,17 +78,24 @@ pub fn multiply_tint_px(dst: u32, src: u32, strength: u8) -> u32 {
     let dr = (dst >> 16) & 0xff;
     let dg = (dst >> 8) & 0xff;
     let db = dst & 0xff;
-    // Multiply keeps dark text crisp on light backgrounds; slight additive lift
-    // keeps highlights visible on dark themes too.
+    // Smoothstep transition across luma [72..128] prevents harsh ringing around
+    // anti-aliased glyphs while keeping dark text crisp on light UIs and glowing on dark UIs.
     let luma = (77 * dr + 150 * dg + 29 * db) >> 8;
+    let w_light = if luma <= 72 {
+        0u32
+    } else if luma >= 128 {
+        255u32
+    } else {
+        let t = (luma - 72) * 255 / 56;
+        (t * t * (765 - 2 * t)) / (255 * 255)
+    };
+    let w_dark = 255 - w_light;
+    let alpha_dark = (s * 2) / 5;
+    let inv_dark = 255 - alpha_dark;
     let mix = |d: u32, c: u32| {
-        if luma >= 96 {
-            let mul = (d * c) / 255;
-            (mul * s + d * inv + 127) / 255
-        } else {
-            let alpha = (s * 2) / 5;
-            (c * alpha + d * (255 - alpha) + 127) / 255
-        }
+        let light_v = div255(div255(d * c) * s + d * inv);
+        let dark_v = div255(c * alpha_dark + d * inv_dark);
+        div255(light_v * w_light + dark_v * w_dark)
     };
     0xff000000 | (mix(dr, sr) << 16) | (mix(dg, sg) << 8) | mix(db, sb)
 }
@@ -727,6 +734,15 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Dual-contrast rounded outline (dark halo + bright core) so selection,
+    /// move boxes, and diff frames remain crisp on both `#FFFFFF` and dark UIs.
+    pub fn stroke_dual_rect(&mut self, a: Area, radius: f32, inner_t: f32, dark: u32, light: u32) {
+        let pad = 1;
+        let outer = Area::new(a.x - pad, a.y - pad, a.w + pad * 2, a.h + pad * 2);
+        self.stroke_rounded_rect(outer, radius + 1.0, inner_t + 2.0, dark, 215);
+        self.stroke_rounded_rect(a, radius, inner_t, light, 255);
+    }
+
     /// Draw a technical dimension ruler line with perpendicular end ticks and crisp label pill.
     pub fn draw_ruler(&mut self, a: Point, b: Point, label: &str, color: u32, scale: f32) {
         let ax = a.x as f32 + 0.5;
@@ -739,8 +755,8 @@ impl<'a> Canvas<'a> {
         let (nx, ny) = (-dy / len, dx / len);
         let line_r = (scale * 1.1).clamp(1.0, 4.0);
         let tick = (scale * 7.5).clamp(6.0, 24.0);
-        // White halo + colored dimension line & end ticks.
-        for (rad, rgb) in [(line_r + 1.2, 0xffffff), (line_r, color)] {
+        let outline = crate::marks::outline_for(color);
+        for (rad, rgb) in [(line_r + 1.2, outline), (line_r, color)] {
             self.stroke_capsule((ax, ay), (bx, by), rad, rgb, 255);
             self.stroke_capsule(
                 (ax - nx * tick, ay - ny * tick),
@@ -757,7 +773,8 @@ impl<'a> Canvas<'a> {
                 255,
             );
         }
-        // Crisp compact ASCII badge at midpoint (digits, 'x', 'p', '.').
+        // Crisp compact ASCII badge at midpoint; offset along normal when segment is short
+        // so tiny UI gaps (12-48px) remain completely unobstructed.
         let glyph_h = (scale * 11.0).clamp(9.0, 28.0);
         let glyph_w = glyph_h * 0.54;
         let gap = glyph_w * 0.30;
@@ -767,10 +784,26 @@ impl<'a> Canvas<'a> {
         let pad_y = (scale * 4.5).clamp(4.0, 12.0);
         let pw = (text_w + pad_x * 2.0).round() as i32;
         let ph = (glyph_h + pad_y * 2.0).round() as i32;
-        let mx = ((ax + bx) * 0.5).round() as i32;
-        let my = ((ay + by) * 0.5).round() as i32;
-        let pill_x = (mx - pw / 2).clamp(2, (self.w - pw - 2).max(2));
-        let pill_y = (my - ph / 2).clamp(2, (self.h - ph - 2).max(2));
+        let mut mx = (ax + bx) * 0.5;
+        let mut my = (ay + by) * 0.5;
+        if len < pw as f32 + 18.0 {
+            let offset = (ph as f32 * 0.5) + tick + 6.0;
+            let cand_x = mx + nx * offset;
+            let cand_y = my + ny * offset;
+            if cand_x - pw as f32 * 0.5 >= 2.0
+                && cand_x + pw as f32 * 0.5 <= self.w as f32 - 2.0
+                && cand_y - ph as f32 * 0.5 >= 2.0
+                && cand_y + ph as f32 * 0.5 <= self.h as f32 - 2.0
+            {
+                mx = cand_x;
+                my = cand_y;
+            } else {
+                mx -= nx * offset;
+                my -= ny * offset;
+            }
+        }
+        let pill_x = (mx.round() as i32 - pw / 2).clamp(2, (self.w - pw - 2).max(2));
+        let pill_y = (my.round() as i32 - ph / 2).clamp(2, (self.h - ph - 2).max(2));
         let pill = Area::new(pill_x, pill_y, pw, ph);
         let rad = (ph as f32 * 0.45).min(12.0);
         self.soft_shadow(pill, rad, 4, 2, 95);
@@ -828,18 +861,15 @@ impl<'a> Canvas<'a> {
         self.fill_circle(cx, cy, (radius - border).max(2.0), color, 255);
 
         let digits = number.to_string();
-        let ink = if color == crate::marks::PALETTE[4] {
-            0x14171e
-        } else {
-            0xffffff
-        };
-        let glyph_h = radius * 0.96;
-        let glyph_w = glyph_h * 0.56;
-        let gap = glyph_w * 0.34;
+        let ink = crate::marks::text_on(color);
+        let two_digit = digits.len() >= 2;
+        let glyph_h = radius * if two_digit { 0.74 } else { 0.94 };
+        let glyph_w = glyph_h * 0.54;
+        let gap = glyph_w * if two_digit { 0.22 } else { 0.30 };
         let total_w = digits.len() as f32 * glyph_w + (digits.len().saturating_sub(1)) as f32 * gap;
         let start_x = cx - total_w * 0.5;
         let top_y = cy - glyph_h * 0.5;
-        let stroke_r = (unit * 0.68).clamp(0.95, 4.5);
+        let stroke_r = (unit * if two_digit { 0.56 } else { 0.68 }).clamp(0.85, 4.2);
 
         for (i, ch) in digits.bytes().enumerate() {
             let ox = start_x + i as f32 * (glyph_w + gap);

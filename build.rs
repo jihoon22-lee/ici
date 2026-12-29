@@ -64,7 +64,7 @@ fn sdk() -> Option<PathBuf> {
 // ICO directory followed by bottom-up, 32-bit, uncompressed ARGB DIBs.
 // Uses the shared `src/brand_icon.rs` SDF renderer so PE and tray icons stay identical.
 fn icon() -> Vec<u8> {
-    const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 128];
+    const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
     let mut out = vec![0, 0, 1, 0, SIZES.len() as u8, 0];
     let mut images = vec![];
     for n in SIZES {
@@ -88,7 +88,8 @@ fn icon() -> Vec<u8> {
             }
         }
         images.extend(mask);
-        out.extend([n as u8, n as u8, 0, 0, 1, 0, 32, 0]);
+        let dir_dim = if n >= 256 { 0u8 } else { n as u8 };
+        out.extend([dir_dim, dir_dim, 0, 0, 1, 0, 32, 0]);
         out.extend(((images.len() - start) as u32).to_le_bytes());
         out.extend((offset as u32).to_le_bytes());
     }

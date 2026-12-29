@@ -5,28 +5,17 @@ mod select;
 mod surface;
 
 pub use card::{card, card_with_layout, recommend_vertical, render_callout_stamp};
+pub use ici::theme::*;
 pub use surface::{Surface, thumbnail};
 
 use super::wide;
-use windows_sys::Win32::Graphics::Gdi::*;
+use std::ptr::null;
+use windows_sys::Win32::{
+    Foundation::{FreeLibrary, HWND},
+    Graphics::Gdi::*,
+    System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+};
 
-pub const BG: u32 = 0x14171e;
-pub const DOCK: u32 = 0x1c202a;
-pub const DOCK_BORDER: u32 = 0x2f3646;
-pub const BTN: u32 = 0x252b38;
-pub const BTN_HOVER: u32 = 0x343c4e;
-pub const BTN_ACTIVE: u32 = 0x5d4ce4;
-pub const BTN_DISABLED: u32 = 0x191d26;
-pub const KEYCAP_BG: u32 = 0x151821;
-pub const KEYCAP_FG: u32 = 0x8f98ab;
-pub const ENTRY_BG: u32 = 0x1b202b;
-pub const PAPER: u32 = 0xf4f5f1;
-pub const MUTED: u32 = 0x98a1b3;
-pub const DISABLED_FG: u32 = 0x565f72;
-pub const MINT: u32 = 0x92f1bf;
-pub const MINT_HOVER: u32 = 0xa9f6ce;
-pub const INK: u32 = 0x13221b;
-pub const DANGER: u32 = 0xff5d52;
 pub const CENTER: u32 = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 pub const LEFT: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 pub const RIGHT: u32 = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
@@ -56,7 +45,7 @@ pub fn font(px: i32, bold: bool) -> HFONT {
             0,
             0,
             0,
-            if bold { 650 } else { 400 },
+            if bold { 700 } else { 400 },
             0,
             0,
             0,
@@ -67,5 +56,66 @@ pub fn font(px: i32, bold: bool) -> HFONT {
             0,
             wide("Malgun Gothic").as_ptr(),
         )
+    }
+}
+
+/// Grayscale anti-aliased Korean UI font for transparent callout stamps
+/// (avoids ClearType RGB subpixel fringing against alpha masks).
+pub fn font_antialiased(px: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            if bold { 700 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as _,
+            0,
+            0,
+            ANTIALIASED_QUALITY as _,
+            0,
+            wide("Malgun Gothic").as_ptr(),
+        )
+    }
+}
+
+/// Fixed-width font for HEX swatches, coordinates, zoom percentages, and keycaps.
+pub fn mono_font(px: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            if bold { 700 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as _,
+            0,
+            0,
+            CLEARTYPE_QUALITY as _,
+            0,
+            wide("Consolas").as_ptr(),
+        )
+    }
+}
+
+/// Best-effort dark themed scrollbar for the child EDIT control on Windows 10/11.
+pub fn apply_dark_scrollbar(hwnd: HWND) {
+    unsafe {
+        let lib = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if lib.is_null() {
+            return;
+        }
+        if let Some(proc) = GetProcAddress(lib, c"SetWindowTheme".as_ptr().cast()) {
+            let set_theme: unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32 =
+                std::mem::transmute(proc);
+            let _ = set_theme(hwnd, wide("DarkMode_Explorer").as_ptr(), null());
+        }
+        FreeLibrary(lib);
     }
 }
