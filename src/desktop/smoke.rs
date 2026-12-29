@@ -58,18 +58,45 @@ pub fn check(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Point::new(500, 282),
         Point::new(578, 181),
     ));
+    let mut smart_mask = Mark::simple(Tool::Mask, Point::new(31, 169), Point::new(240, 229));
+    smart_mask.match_bg = true;
+    shot.add(smart_mask);
+    let mut spotlight = Mark::simple(Tool::Highlight, Point::new(340, 150), Point::new(660, 340));
+    spotlight.spotlight = true;
+    shot.add(spotlight);
+    if let Some(stamp) = render_callout_stamp("여기를 확인", ici::marks::Ink::default(), 720, 376)
+    {
+        shot.add(Mark::callout_with_tail(
+            Point::new(380, 60),
+            Some(Point::new(500, 282)),
+            "여기를 확인",
+            Some(std::sync::Arc::new(stamp)),
+        ));
+    }
+    // Diagonal orthogonal L-ruler.
     shot.add(Mark::simple(
-        Tool::Mask,
-        Point::new(31, 169),
-        Point::new(240, 229),
+        Tool::Ruler,
+        Point::new(60, 40),
+        Point::new(160, 110),
     ));
     let b = shot.render(None);
-    let pic = card(&a, Some(&b), Intent::Layout.text())?;
+    let pic = card_with_options(
+        &a,
+        Some(&b),
+        Intent::Compare.text(),
+        false,
+        ("비교 대상", "비교 기준"),
+    )?;
     let png = pic.png()?;
     if pic.pixels != Image::read_png(std::io::Cursor::new(&png))?.pixels {
         return Err("PNG".into());
     }
     fs::write(path.join("pair.png"), png)?;
+    let vert = card_with_layout(&a, Some(&b), Intent::Layout.text(), true)?;
+    let single = card(&a, None, "단독 메모 카드 확인")?;
+    if vert.w <= 0 || single.w <= 0 {
+        return Err("card".into());
+    }
     fs::write(path.join("mark.png"), b.png()?)?;
     if output::dib(&a).len() != 40 + a.pixels.len() * 4 {
         return Err("DIB".into());
@@ -190,6 +217,20 @@ fn frames(path: &Path, src: &Image) -> Result<(), Box<dyn std::error::Error>> {
             s.paint(&dest);
             fs::write(path.join("difference.png"), dest.image()?.png()?)?;
             fs::write(path.join("delta.png"), s.output()?.png()?)?;
+            // Exercise v0.3.0 Inspect Onion/Flicker/AutoAlign/F1 help rendering.
+            s.inspect_set_mode(ici::inspect::InspectMode::Onion, false);
+            s.paint(&dest);
+            s.inspect_set_mode(ici::inspect::InspectMode::Flicker, false);
+            s.paint(&dest);
+            if let Some(view) = &mut s.inspect {
+                let _ = view.auto_align();
+                if view.summary_text().is_empty() {
+                    return Err("inspect summary".into());
+                }
+            }
+            s.show_help = true;
+            s.paint(&dest);
+            s.show_help = false;
         }
     }
     Ok(())

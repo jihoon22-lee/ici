@@ -67,7 +67,7 @@ pub struct Button {
     pub icon: Option<Icon>,
     pub action: Action,
 }
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Quick {
     #[default]
     Edit,
