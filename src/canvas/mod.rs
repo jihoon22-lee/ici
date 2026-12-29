@@ -834,4 +834,73 @@ mod tests {
             assert_eq!(fast.pixels, brute.pixels, "mismatch for {a:?}->{b:?}");
         }
     }
+
+    #[test]
+    fn all_icons_ruler_badges_and_off_canvas_clipping_stay_opaque_and_safe() {
+        let icons = [
+            Icon::Move,
+            Icon::Arrow,
+            Icon::Highlight,
+            Icon::Marker,
+            Icon::Mask,
+            Icon::Number,
+            Icon::Callout,
+            Icon::Ruler,
+            Icon::Trim,
+            Icon::Copy,
+            Icon::Ocr,
+            Icon::Pin,
+            Icon::Note,
+            Icon::Reference,
+            Icon::Save,
+            Icon::Undo,
+            Icon::Redo,
+            Icon::Inspect,
+            Icon::Split,
+            Icon::Diff,
+            Icon::Onion,
+            Icon::Flicker,
+            Icon::Align,
+            Icon::StackLayout,
+            Icon::Tolerance,
+            Icon::Text,
+            Icon::Swap,
+            Icon::Back,
+            Icon::Accept,
+            Icon::Pipette,
+            Icon::Zoom,
+            Icon::Boost,
+            Icon::Close,
+            Icon::Help,
+        ];
+        let mut img = Image::new(40, 40, 0x14171e).unwrap();
+        for icon in icons {
+            img.fill(img.bounds(), 0x14171e);
+            Canvas::from_image(&mut img).draw_icon(icon, Area::new(8, 8, 24, 24), 0x92f1bf);
+            assert!(
+                img.pixels.iter().any(|&p| p != 0xff14171e),
+                "icon {icon:?} drew nothing"
+            );
+            assert!(
+                img.pixels.iter().all(|&p| (p >> 24) == 0xff),
+                "icon {icon:?} broke opaque alpha"
+            );
+        }
+        let mut canvas_img = Image::new(96, 64, 0xf8f9fb).unwrap();
+        {
+            let mut c = Canvas::from_image(&mut canvas_img);
+            for n in [1, 9, 10, 42, 99] {
+                c.draw_badge(Point::new(20, 20), n, 0xff4d20, 2.0);
+            }
+            c.draw_ruler(
+                Point::new(-20, 30),
+                Point::new(140, 30),
+                "160px",
+                0x5943dd,
+                1.5,
+            );
+            c.blit_argb_scaled(Point::new(-5, -5), 0, 0, &[], 10, 10);
+        }
+        assert!(canvas_img.pixels.iter().all(|&p| (p >> 24) == 0xff));
+    }
 }

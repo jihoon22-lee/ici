@@ -1,12 +1,13 @@
-//! Multi-mode A/B inspection (split wipe, diff heatmap, onion-skin, flicker)
-//! with ±16px auto-alignment and zoom-aware preview caching.
-use super::draw::{BG, Surface};
-use ici::{
+//! Cross-platform multi-mode A/B inspection (split wipe, diff heatmap,
+//! onion-skin, flicker) with auto-alignment and preview caches.
+use crate::{
     align,
     compare::{self, Difference},
     image::{Area, Image},
 };
 use std::{cell::OnceCell, rc::Rc};
+
+pub const INSPECT_BG: u32 = 0x14171e;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InspectMode {
@@ -38,15 +39,8 @@ impl Inspect {
         if !exact {
             let rect =
                 Area::new(0, 0, 1680, 1080).fit(left.w.max(right.w), left.h.max(right.h), 1.);
-            let canvas = |src: &Image| -> Result<Rc<Image>, String> {
-                let buffer = Surface::new(rect.w, rect.h).ok_or("비교 이미지 메모리 부족")?;
-                let area = Area::new(0, 0, rect.w, rect.h);
-                buffer.rect(area, BG, 0);
-                buffer.blit(src, area.fit(src.w, src.h, 1.));
-                Ok(Rc::new(buffer.image()?))
-            };
-            left = canvas(&left)?;
-            right = canvas(&right)?;
+            left = Rc::new(left.fit_on_bg(rect.w, rect.h, INSPECT_BG)?);
+            right = Rc::new(right.fit_on_bg(rect.w, rect.h, INSPECT_BG)?);
         }
         Ok(Self {
             split: left.w / 2,
@@ -71,6 +65,10 @@ impl Inspect {
 
     pub fn is_split(&self) -> bool {
         self.mode == InspectMode::Split
+    }
+
+    pub fn diff_info(&self) -> Option<Difference> {
+        self.diff.as_ref().map(|(_, d)| *d)
     }
 
     pub fn diff_bounds(&self) -> Option<Area> {
@@ -157,13 +155,17 @@ impl Inspect {
             return Ok(());
         }
         self.offset = clamped;
-        self.right_aligned = Rc::new(compare::shifted(&self.right, clamped, BG)?);
+        self.right_aligned = Rc::new(compare::shifted(&self.right, clamped, INSPECT_BG)?);
         self.right_preview.take();
         self.diff = None;
         if self.mode == InspectMode::Diff {
             self.set_mode(InspectMode::Diff, false)?;
         }
         Ok(())
+    }
+
+    pub fn reset_offset(&mut self) -> Result<(), String> {
+        self.set_offset((0, 0))
     }
 
     pub fn nudge_offset(&mut self, dx: i32, dy: i32) -> Result<(), String> {
@@ -218,7 +220,8 @@ impl Inspect {
                     };
                     return format!(
                         "RGB 허용차 {}    ·    달라진 곳 {} px  ({percent})    ·    {region}{offset_note}",
-                        self.tolerance, delta.changed
+                        self.tolerance,
+                        format_thousands(delta.changed)
                     );
                 }
                 String::new()
@@ -282,5 +285,53 @@ impl Inspect {
                         as i32,
             )
         }
+    }
+}
+
+pub fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_and_inexact_inspect_modes_and_alignment_work_cross_platform() {
+        let mut a = Image::new(100, 80, 0xf0f0f0).unwrap();
+        a.fill(Area::new(30, 20, 30, 25), 0x223344);
+        let mut b = Image::new(100, 80, 0xf0f0f0).unwrap();
+        b.fill(Area::new(26, 23, 30, 25), 0x223344);
+        let mut view = Inspect::new(Rc::new(a), Rc::new(b)).unwrap();
+        assert!(view.exact);
+        assert_eq!(view.auto_align().unwrap(), (4, -3));
+        view.set_mode(InspectMode::Diff, false).unwrap();
+        assert_eq!(view.diff_info().unwrap().changed, 0);
+        view.reset_offset().unwrap();
+        assert!(view.diff_info().unwrap().changed > 0);
+        view.set_mode(InspectMode::Onion, false).unwrap();
+        assert_eq!(view.output().unwrap().bounds(), Area::new(0, 0, 100, 80));
+        view.set_mode(InspectMode::Flicker, false).unwrap();
+        assert!(view.flicker_b);
+        view.set_mode(InspectMode::Flicker, false).unwrap();
+        assert!(!view.flicker_b);
+
+        // Inexact sizes must never fabricate pixel diff percentages.
+        let small = Rc::new(Image::new(40, 20, 0x112233).unwrap());
+        let big = Rc::new(Image::new(80, 40, 0x445566).unwrap());
+        let mut inexact = Inspect::new(small, big).unwrap();
+        assert!(!inexact.exact);
+        assert!(inexact.set_mode(InspectMode::Diff, false).is_err());
+        assert!(inexact.auto_align().is_err());
+        assert!(inexact.output().unwrap().w > 0);
+        assert_eq!(format_thousands(61123), "61,123");
     }
 }

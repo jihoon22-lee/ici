@@ -102,14 +102,18 @@ impl App {
                 } else {
                     vec![]
                 };
-                self.frame = Some(task::Task::start(7, move |cancel| {
-                    native::capture(display.handle, cancel).map(|image| CaptureFrame {
-                        image,
-                        monitor: display,
-                        windows,
-                        auto_crop,
-                    })
-                })?);
+                self.frame = Some(task::Task::start(
+                    task::TaskKind::Capture,
+                    7,
+                    move |cancel| {
+                        native::capture(display.handle, cancel).map(|image| CaptureFrame {
+                            image,
+                            monitor: display,
+                            windows,
+                            auto_crop,
+                        })
+                    },
+                )?);
                 if let Err(e) = self.sync_timer() {
                     self.frame = None;
                     return Err(e);
@@ -524,7 +528,7 @@ impl App {
             return Ok(());
         };
         let image = shot.render(None);
-        self.text = Some(task::Task::start(16, move |cancel| {
+        self.text = Some(task::Task::start(task::TaskKind::Ocr, 16, move |cancel| {
             let input = if boost {
                 ici::ocr::enhance(&image)?
             } else {
@@ -711,14 +715,14 @@ impl App {
             }
             Undo | Redo => {
                 self.swatch = None;
-                self.s.preview.take();
-                let Some(shot) = self.s.active_shot_mut() else {
+                let Some(changed) = self.s.mutate_active_shot(|shot| {
+                    if action == Undo {
+                        shot.undo()
+                    } else {
+                        shot.redo()
+                    }
+                }) else {
                     return Ok(());
-                };
-                let changed = if action == Undo {
-                    shot.undo()
-                } else {
-                    shot.redo()
                 };
                 self.s.show(Page::Edit)?;
                 if !changed {

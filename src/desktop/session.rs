@@ -1,9 +1,9 @@
 use super::draw::{card_with_layout, recommend_vertical, thumbnail};
-use super::inspect::{Inspect, InspectMode};
 use ici::{
     canvas::Icon,
     edit::{Intent, Mark, Shot, Tool},
     image::{Area, Image, Point},
+    inspect::{Inspect, InspectMode},
     marks::Ink,
 };
 use std::{
@@ -219,6 +219,12 @@ impl Session {
     }
     pub fn active_shot_mut(&mut self) -> Option<&mut Shot> {
         self.shots.last_mut()
+    }
+    /// Safely drop any shared `preview` handle before mutating the active `Shot`
+    /// so `Rc::get_mut` can update pixels in-place without cloning 4K buffers.
+    pub fn mutate_active_shot<R>(&mut self, f: impl FnOnce(&mut Shot) -> R) -> Option<R> {
+        self.preview.take();
+        self.shots.last_mut().map(f)
     }
     pub fn begin(&mut self, img: Image, screen: Area, dpi: u32) {
         self.references = None;

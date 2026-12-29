@@ -1,347 +1,7 @@
-use crate::canvas::Canvas;
+use super::mark::{Intent, Mark, Tool};
 use crate::image::{Area, Image, Point};
 use crate::marks::Ink;
 use std::rc::Rc;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool {
-    Move,
-    Arrow,
-    Highlight,
-    Marker,
-    Mask,
-    Number,
-    Callout,
-    Ruler,
-    Trim,
-}
-
-/// Pre-rasterized ARGB (0xAARRGGBB) label stamp for `Tool::Callout` so Korean
-/// ClearType text composites identically across preview, undo/redo, move, and PNG.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub w: i32,
-    pub h: i32,
-    pub pixels: Vec<u32>,
-}
-
-#[derive(Clone)]
-pub struct Mark {
-    pub tool: Tool,
-    pub a: Point,
-    pub b: Point,
-    pub label: Option<Rc<str>>,
-    pub stamp: Option<Rc<Stamp>>,
-}
-
-impl Mark {
-    pub fn simple(tool: Tool, a: Point, b: Point) -> Self {
-        Self {
-            tool,
-            a,
-            b,
-            label: None,
-            stamp: None,
-        }
-    }
-
-    pub fn callout(at: Point, label: impl Into<Rc<str>>, stamp: Option<Rc<Stamp>>) -> Self {
-        Self {
-            tool: Tool::Callout,
-            a: at,
-            b: at,
-            label: Some(label.into()),
-            stamp,
-        }
-    }
-
-    pub fn translate(&mut self, dx: i32, dy: i32) {
-        self.a.x += dx;
-        self.a.y += dy;
-        self.b.x += dx;
-        self.b.y += dy;
-    }
-
-    pub fn bounds(&self, source_edge: i32) -> Area {
-        let unit = ((source_edge + 500) / 550).clamp(2, 8);
-        match self.tool {
-            Tool::Number => {
-                let rad = (unit * 8).max(8) + 2;
-                Area::new(self.a.x - rad, self.a.y - rad, rad * 2, rad * 2)
-            }
-            Tool::Callout => {
-                if let Some(st) = &self.stamp {
-                    Area::new(self.a.x, self.a.y, st.w, st.h)
-                } else {
-                    let w = (self.label.as_deref().map_or(4, str::len) as i32 * 10 + 24).max(48);
-                    Area::new(self.a.x, self.a.y, w, 30)
-                }
-            }
-            _ => {
-                let r = Area::span(self.a, self.b);
-                Area::new(r.x, r.y, r.w.max(1), r.h.max(1))
-            }
-        }
-    }
-
-    pub fn hit_test(&self, p: Point, source_edge: i32, tolerance: i32) -> bool {
-        let tol = tolerance.max(6);
-        match self.tool {
-            Tool::Arrow | Tool::Marker | Tool::Ruler => {
-                let dist = point_to_segment_dist(p, self.a, self.b);
-                dist <= (tol as f64 + 6.0)
-            }
-            Tool::Number => {
-                let unit = ((source_edge + 500) / 550).clamp(2, 8);
-                let rad = (unit * 8).max(8) as f64;
-                let dx = (p.x - self.a.x) as f64;
-                let dy = (p.y - self.a.y) as f64;
-                dx.hypot(dy) <= rad + tol as f64
-            }
-            Tool::Callout | Tool::Mask => {
-                let b = self.bounds(source_edge);
-                let expanded = Area::new(b.x - tol, b.y - tol, b.w + tol * 2, b.h + tol * 2);
-                expanded.contains(p)
-            }
-            Tool::Highlight => {
-                let r = Area::span(self.a, self.b);
-                let outer = Area::new(r.x - tol, r.y - tol, r.w + tol * 2, r.h + tol * 2);
-                if !outer.contains(p) {
-                    return false;
-                }
-                if r.w > tol * 4 && r.h > tol * 4 {
-                    let inner = Area::new(r.x + tol, r.y + tol, r.w - tol * 2, r.h - tol * 2);
-                    !inner.contains(p)
-                } else {
-                    true
-                }
-            }
-            Tool::Move | Tool::Trim => false,
-        }
-    }
-
-    pub fn draw(&self, img: &mut Image) {
-        self.styled(img, Ink::default(), 1)
-    }
-
-    pub fn styled(&self, img: &mut Image, ink: Ink, number: usize) {
-        self.at_scale(img, ink, number, img.w.max(img.h), 1.)
-    }
-
-    /// Scale ink from the source, even when viewing a zoomed-in crop.
-    pub fn at_scale(&self, img: &mut Image, ink: Ink, number: usize, source_edge: i32, scale: f64) {
-        let r = Area::span(self.a, self.b);
-        let scaled = |n: i32| ((n as f64 * scale).round() as i32).clamp(1, 1024);
-        let stroke = scaled(((source_edge + 180) / 220).clamp(3, 14) * ink.weight.clamp(1, 3));
-
-        match self.tool {
-            Tool::Move => {}
-            Tool::Mask => img.fill(r, 0x151925),
-            Tool::Number => {
-                let unit = scaled(((source_edge + 500) / 550).clamp(2, 8)) as f32;
-                Canvas::from_image(img).draw_badge(self.a, number, ink.color, unit);
-            }
-            Tool::Highlight | Tool::Trim => {
-                let mut c = Canvas::from_image(img);
-                let radius = (stroke as f32 * 0.9).min(r.w.min(r.h) as f32 * 0.25);
-                c.stroke_rounded_rect(r, radius, stroke as f32, ink.color, 255);
-            }
-            Tool::Marker => {
-                let rad = (stroke as f32 * 1.45).max(5.0);
-                Canvas::from_image(img).stroke_marker(
-                    (self.a.x as f32 + 0.5, self.a.y as f32 + 0.5),
-                    (self.b.x as f32 + 0.5, self.b.y as f32 + 0.5),
-                    rad,
-                    ink.color,
-                );
-            }
-            Tool::Arrow => {
-                Canvas::from_image(img).draw_arrow(
-                    self.a,
-                    self.b,
-                    stroke as f32,
-                    ink.color,
-                    0xffffff,
-                );
-            }
-            Tool::Ruler => {
-                let label = self
-                    .label
-                    .as_deref()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| ruler_label(self.a, self.b));
-                let ruler_scale = ((source_edge as f64 / 900.0) * scale).clamp(0.85, 3.0) as f32;
-                Canvas::from_image(img).draw_ruler(self.a, self.b, &label, ink.color, ruler_scale);
-            }
-            Tool::Callout => {
-                let mut c = Canvas::from_image(img);
-                if let Some(st) = &self.stamp {
-                    if (scale - 1.0).abs() < 0.05 {
-                        c.blit_argb(self.a, st.w, st.h, &st.pixels);
-                    } else if scale.is_finite() && scale > 0.0 {
-                        let dst_w = (st.w as f64 * scale).round().clamp(1.0, 32768.0) as i32;
-                        let dst_h = (st.h as f64 * scale).round().clamp(1.0, 32768.0) as i32;
-                        c.blit_argb_scaled(self.a, st.w, st.h, &st.pixels, dst_w, dst_h);
-                    }
-                } else {
-                    let b = self.bounds(source_edge);
-                    let w = ((b.w as f64 * scale).round() as i32).max(16);
-                    let h = ((b.h as f64 * scale).round() as i32).max(14);
-                    let rect = Area::new(self.a.x, self.a.y, w, h);
-                    c.fill_rounded_rect(rect, 8.0, ink.color, 240);
-                    c.stroke_rounded_rect(rect, 8.0, 1.5, 0xffffff, 220);
-                }
-            }
-        }
-    }
-}
-
-fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {
-    let abx = (b.x - a.x) as f64;
-    let aby = (b.y - a.y) as f64;
-    let len2 = abx * abx + aby * aby;
-    let t = if len2 > 1e-6 {
-        (((p.x - a.x) as f64 * abx + (p.y - a.y) as f64 * aby) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = (p.x - a.x) as f64 - abx * t;
-    let dy = (p.y - a.y) as f64 - aby * t;
-    dx.hypot(dy)
-}
-
-/// Apply Shift constraint to drag endpoint `b` relative to `a`.
-pub fn constrain_drag(tool: Tool, a: Point, b: Point) -> Point {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    match tool {
-        Tool::Arrow => {
-            let angle = (dy as f64).atan2(dx as f64);
-            let snapped =
-                (angle / std::f64::consts::FRAC_PI_4).round() * std::f64::consts::FRAC_PI_4;
-            let len = (dx as f64).hypot(dy as f64);
-            Point::new(
-                a.x + (len * snapped.cos()).round() as i32,
-                a.y + (len * snapped.sin()).round() as i32,
-            )
-        }
-        Tool::Marker | Tool::Ruler => {
-            if dx.abs() >= dy.abs() {
-                Point::new(b.x, a.y)
-            } else {
-                Point::new(a.x, b.y)
-            }
-        }
-        Tool::Highlight | Tool::Mask | Tool::Trim => {
-            let side = dx.abs().max(dy.abs());
-            Point::new(
-                a.x + if dx >= 0 { side } else { -side },
-                a.y + if dy >= 0 { side } else { -side },
-            )
-        }
-        _ => b,
-    }
-}
-
-pub fn ruler_label(a: Point, b: Point) -> String {
-    let dx = (b.x - a.x).abs();
-    let dy = (b.y - a.y).abs();
-    if dx == 0 {
-        format!("{dy}px")
-    } else if dy == 0 {
-        format!("{dx}px")
-    } else {
-        format!("{dx}×{dy}px")
-    }
-}
-
-pub fn ruler_summary(a: Point, b: Point) -> String {
-    let dx = (b.x - a.x).abs();
-    let dy = (b.y - a.y).abs();
-    let dist = (dx as f64).hypot(dy as f64);
-    if dx == 0 || dy == 0 {
-        format!("측정 {} px", dx.max(dy))
-    } else {
-        format!("측정 {dx} × {dy} px (직선 {dist:.1} px)")
-    }
-}
-
-/// Scan horizontally and vertically from `at` until a color edge (>24 RGB delta)
-/// is hit, returning the tighter snapped ruler segment `(a, b)` for UI spacing checks.
-pub fn smart_measure_span(img: &Image, at: Point) -> Option<(Point, Point)> {
-    let seed = img.pixel(at)?;
-    let differs = |rgb: u32| {
-        let [_, sr, sg, sb] = seed.to_be_bytes();
-        let [_, rr, rg, rb] = rgb.to_be_bytes();
-        sr.abs_diff(rr).max(sg.abs_diff(rg)).max(sb.abs_diff(rb)) > 24
-    };
-    let scan = |dx: i32, dy: i32| -> (i32, bool) {
-        let mut step = 1;
-        while step < 2000 {
-            let p = Point::new(at.x + dx * step, at.y + dy * step);
-            let Some(rgb) = img.pixel(p) else {
-                return (step - 1, false);
-            };
-            if differs(rgb) {
-                return (step - 1, true);
-            }
-            step += 1;
-        }
-        (step - 1, false)
-    };
-    let (left, hit_l) = scan(-1, 0);
-    let (right, hit_r) = scan(1, 0);
-    let (up, hit_u) = scan(0, -1);
-    let (down, hit_d) = scan(0, 1);
-    let h_span = left + right + 1;
-    let v_span = up + down + 1;
-    if h_span < 3 && v_span < 3 {
-        return None;
-    }
-    let h_edges = u8::from(hit_l) + u8::from(hit_r);
-    let v_edges = u8::from(hit_u) + u8::from(hit_d);
-    let choose_v =
-        v_span >= 3 && (h_span < 3 || v_edges > h_edges || (v_edges == h_edges && v_span < h_span));
-    if choose_v {
-        Some((
-            Point::new(at.x, at.y - up),
-            Point::new(at.x, at.y + down + 1),
-        ))
-    } else {
-        Some((
-            Point::new(at.x - left, at.y),
-            Point::new(at.x + right + 1, at.y),
-        ))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Intent {
-    #[default]
-    Layout,
-    Color,
-    Spacing,
-    Compare,
-    Custom,
-}
-impl Intent {
-    pub const ALL: [(Self, &'static str); 5] = [
-        (Self::Layout, "배치만"),
-        (Self::Color, "색상만"),
-        (Self::Spacing, "간격만"),
-        (Self::Compare, "비교"),
-        (Self::Custom, "직접 쓰기"),
-    ];
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::Layout => "A의 배치를 B처럼 바꿔 주세요. A의 색상과 문구는 유지해 주세요.",
-            Self::Color => "A의 색상을 B처럼 바꿔 주세요. A의 배치와 문구는 유지해 주세요.",
-            Self::Spacing => "A의 간격을 B에 맞춰 주세요. A의 내용과 순서는 유지해 주세요.",
-            Self::Compare => "A와 B에서 달라진 점을 비교해 주세요.",
-            Self::Custom => "",
-        }
-    }
-}
 
 #[derive(Clone)]
 struct Edit {
@@ -485,13 +145,18 @@ impl Shot {
     }
 
     pub fn move_selected(&mut self, dx: i32, dy: i32) -> bool {
+        self.move_selected_with_coalesce(dx, dy, true)
+    }
+
+    pub fn move_selected_with_coalesce(&mut self, dx: i32, dy: i32, coalesce: bool) -> bool {
         if dx == 0 && dy == 0 {
             return false;
         }
         let Some(idx) = self.selected() else {
             return false;
         };
-        let can_coalesce = self.redo.is_empty()
+        let can_coalesce = coalesce
+            && self.redo.is_empty()
             && matches!(
                 self.history.last(),
                 Some(HistoryOp::Move { idx: last, .. }) if *last == idx
@@ -729,7 +394,10 @@ impl Shot {
 
 #[cfg(test)]
 mod tests {
+    use super::super::mark::Stamp;
+    use super::super::measure::{constrain_drag, ruler_label, smart_measure_span};
     use super::*;
+    use crate::marks::PALETTE;
 
     #[test]
     fn anti_aliased_arrows_cover_endpoints_in_all_directions() {
@@ -809,11 +477,7 @@ mod tests {
         let (a, b) = smart_measure_span(&img, Point::new(35, 20)).unwrap();
         assert_eq!(ruler_label(a, b), "40px");
     }
-}
 
-#[cfg(test)]
-mod history_tests {
-    use super::*;
     fn mark(tool: Tool, a: i32, b: i32) -> Mark {
         Mark::simple(tool, Point::new(a, a), Point::new(b, b))
     }
@@ -849,18 +513,15 @@ mod history_tests {
         assert_eq!(s.hit_mark(Point::new(70, 70), 8), Some(1));
         assert_eq!(s.hit_mark(Point::new(20, 20), 8), Some(0));
 
-        // Move the opaque mask right by 40px and verify original pixels return.
         s.select(Some(0));
         assert!(s.move_selected(40, 0));
         assert_eq!(s.visible().pixel(Point::new(20, 20)), Some(0xf0f0f0));
         assert_eq!(s.visible().pixel(Point::new(60, 20)), Some(0x151925));
 
-        // Undo restores the mask at its original position.
         assert!(s.undo());
         assert_eq!(s.visible().pixel(Point::new(20, 20)), Some(0x151925));
         assert_eq!(s.visible().pixel(Point::new(60, 20)), Some(0xf0f0f0));
 
-        // Consecutive 1px nudges coalesce into a single undoable move.
         s.select(Some(0));
         let before = s.count();
         for _ in 0..10 {
@@ -872,7 +533,6 @@ mod history_tests {
         assert_eq!(s.visible().pixel(Point::new(20, 20)), Some(0x151925));
         assert_eq!(s.visible().pixel(Point::new(40, 20)), Some(0xf0f0f0));
 
-        // Redo moves it again, then delete only the number badge.
         assert!(s.redo());
         assert_eq!(s.visible().pixel(Point::new(40, 20)), Some(0x151925));
         s.select(Some(1));
@@ -949,11 +609,98 @@ mod history_tests {
         s.add(mark(Tool::Mask, 1, 30));
         s.add(mark(Tool::Number, 35, 35));
         let good = s.visible();
-        // Force the same failure path as a crop allocation that didn't succeed.
         s.marks[0].mark = mark(Tool::Trim, 61, 80);
         assert!(!s.undo());
         assert!(Rc::ptr_eq(&good, &s.visible()));
         assert_eq!(s.count(), 3);
         assert!(!s.can_redo());
+    }
+
+    #[test]
+    fn checkpoint_oracle_matches_from_scratch_replay_over_500_random_ops() {
+        let base = Image::new(96, 72, 0xe8eef4).unwrap();
+        let mut shot = Shot::new(base.clone());
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let tools = [
+            Tool::Arrow,
+            Tool::Highlight,
+            Tool::Marker,
+            Tool::Mask,
+            Tool::Number,
+            Tool::Ruler,
+        ];
+        for step in 0..500 {
+            let (w, h) = shot.size();
+            match next() % 10 {
+                0..=5 => {
+                    let tool = tools[(next() as usize) % tools.len()];
+                    let ax = (next() % w.max(1) as u64) as i32;
+                    let ay = (next() % h.max(1) as u64) as i32;
+                    let bx = (next() % w.max(1) as u64) as i32;
+                    let by = (next() % h.max(1) as u64) as i32;
+                    let ink = Ink {
+                        color: PALETTE[(next() as usize) % PALETTE.len()],
+                        weight: (next() % 3) as i32 + 1,
+                    };
+                    shot.commit(
+                        Mark::simple(tool, Point::new(ax, ay), Point::new(bx, by)),
+                        ink,
+                    );
+                }
+                6 => {
+                    if !shot.marks.is_empty() {
+                        let start = shot.editable_start();
+                        if start < shot.marks.len() {
+                            let idx = start + (next() as usize) % (shot.marks.len() - start);
+                            shot.select(Some(idx));
+                            let dx = (next() % 9) as i32 - 4;
+                            let dy = (next() % 9) as i32 - 4;
+                            let coalesce = (next() & 1) == 0;
+                            let _ = shot.move_selected_with_coalesce(dx, dy, coalesce);
+                        }
+                    }
+                }
+                7 => {
+                    if !shot.marks.is_empty() {
+                        let start = shot.editable_start();
+                        if start < shot.marks.len() {
+                            let idx = start + (next() as usize) % (shot.marks.len() - start);
+                            shot.select(Some(idx));
+                            let _ = shot.delete_selected();
+                        }
+                    }
+                }
+                8 => {
+                    let _ = shot.undo();
+                }
+                _ => {
+                    let _ = shot.redo();
+                }
+            }
+            // Occasionally verify bit-exact equivalence against full from-scratch replay.
+            if step % 17 == 0 || step == 499 {
+                let mut oracle = base.clone();
+                let mut num = 0usize;
+                for edit in &shot.marks {
+                    if edit.mark.tool == Tool::Trim {
+                        oracle = oracle.crop(Area::span(edit.mark.a, edit.mark.b)).unwrap();
+                    } else {
+                        if edit.mark.tool == Tool::Number {
+                            num += 1;
+                        }
+                        edit.mark.styled(&mut oracle, edit.ink, num);
+                    }
+                }
+                let actual = shot.visible();
+                assert_eq!(actual.bounds(), oracle.bounds(), "step {step} bounds");
+                assert_eq!(actual.pixels, oracle.pixels, "step {step} pixels");
+            }
+        }
     }
 }

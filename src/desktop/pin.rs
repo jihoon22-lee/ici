@@ -1,8 +1,9 @@
 //! Topmost references are temporary and individually owned. Only a direct
 //! user action creates a pin. Never evict an existing reference silently.
 use super::*;
-pub const LIMIT: usize = 6;
-const TOTAL_PIXELS: usize = 40_000_000;
+use ici::pin_math::{
+    pin_anchor as anchor, pin_clamp_to_area as clamp_to_area, pin_fits_budget, pin_size as size,
+};
 
 const PIN_COPY: u32 = 201;
 const PIN_SAVE: u32 = 202;
@@ -34,33 +35,6 @@ impl Drop for Pin {
             }
         }
     }
-}
-
-fn size(img: &Image, screen: Area, zoom: f64) -> Area {
-    let fit = Area::new(0, 0, screen.w, screen.h).fit(img.w, img.h, zoom);
-    Area::new(0, 0, fit.w.max(42), fit.h.max(30))
-}
-
-fn anchor(old: Area, mouse: Point, new: Area, screen: Area) -> Area {
-    let adjust = |origin: i32, source: i32, dest: i32, at: i32, start: i32, length: i32| {
-        let edge = at
-            - ((at - origin).clamp(0, source) as i64 * dest as i64 / source.max(1) as i64) as i32;
-        edge.clamp(start, start + (length - dest).max(0))
-    };
-    Area::new(
-        adjust(old.x, old.w, new.w, mouse.x, screen.x, screen.w),
-        adjust(old.y, old.h, new.h, mouse.y, screen.y, screen.h),
-        new.w,
-        new.h,
-    )
-}
-
-fn clamp_to_area(rect: Area, screen: Area) -> Area {
-    let w = rect.w.min(screen.w).max(1);
-    let h = rect.h.min(screen.h).max(1);
-    let x = rect.x.clamp(screen.x, screen.x + (screen.w - w).max(0));
-    let y = rect.y.clamp(screen.y, screen.y + (screen.h - h).max(0));
-    Area::new(x, y, w, h)
 }
 
 impl Pin {
@@ -340,13 +314,12 @@ impl App {
     pub(super) fn add_pin(&mut self) -> Result<(), String> {
         let count = self.pins.len();
         let output = self.s.output()?;
-        let total = self
+        let current_pixels = self
             .pins
             .iter()
             .map(|p| p.image.pixels.len())
-            .sum::<usize>()
-            + output.pixels.len();
-        if count >= LIMIT || total > TOTAL_PIXELS {
+            .sum::<usize>();
+        if !pin_fits_budget(count, current_pixels, output.pixels.len()) {
             return Err("고정 한도는 6장, 전체 4천만 픽셀입니다. 기존 고정 창을 닫거나 이 이미지를 더 작게 잘라 주세요.".into());
         }
         let r = self.s.screen;

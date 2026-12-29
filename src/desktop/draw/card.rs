@@ -3,11 +3,7 @@ use super::{CENTER, INK, LEFT, PAPER, RIGHT, Surface};
 use ici::image::{Area, Image};
 use windows_sys::Win32::Graphics::Gdi::{DT_CALCRECT, DT_EDITCONTROL, DT_WORDBREAK};
 
-pub fn recommend_vertical(a: &Image, b: &Image) -> bool {
-    let ra = a.w as f64 / a.h.max(1) as f64;
-    let rb = b.w as f64 / b.h.max(1) as f64;
-    (ra >= 2.2 && rb >= 2.2) || (ra + rb) >= 4.8
-}
+pub use ici::pin_math::recommend_vertical;
 
 /// The preview, clipboard and file all consume the same flattened image.
 pub fn card(a: &Image, b: Option<&Image>, request: &str) -> Result<Image, String> {
@@ -212,7 +208,8 @@ pub fn card_with_layout(
         RIGHT,
     );
     if text_h > 0 {
-        surface.text(text_box, request, metrics.req_font, true, INK, style);
+        let final_text_box = Area::new(pad, metrics.text_top, w - pad * 2, text_h.max(5000));
+        surface.text(final_text_box, request, metrics.req_font, true, INK, style);
     }
     surface.image()
 }
