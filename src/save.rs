@@ -2,7 +2,7 @@
 use crate::image::Image;
 use std::{
     fs::{self, File},
-    io::{self, ErrorKind},
+    io::{self, BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     thread,
@@ -16,7 +16,11 @@ pub fn save_png(path: &Path, img: &Image) -> Result<(), String> {
     {
         return Err("이름이 .png로 끝나는 파일을 선택하세요.".into());
     }
-    write_atomic(path, |out| img.write_png(out))
+    write_atomic(path, |out| {
+        let mut writer = BufWriter::with_capacity(128 * 1024, out);
+        img.write_png(&mut writer)?;
+        writer.flush().map_err(|e| e.to_string())
+    })
 }
 
 pub fn format_filename(

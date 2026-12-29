@@ -1,7 +1,7 @@
 use super::mark::{Intent, Mark, Tool};
 use crate::image::{Area, Image, Point};
 use crate::marks::Ink;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct Edit {
@@ -19,20 +19,24 @@ enum HistoryOp {
 const CHECKPOINT_STRIDE: usize = 16;
 
 pub struct Shot {
-    src: Rc<Image>,
+    src: Arc<Image>,
     marks: Vec<Edit>,
     history: Vec<HistoryOp>,
     redo: Vec<HistoryOp>,
-    visible: Option<Rc<Image>>,
-    checkpoints: Vec<(usize, Rc<Image>)>,
+    visible: Option<Arc<Image>>,
+    checkpoints: Vec<(usize, Arc<Image>)>,
     selected: Option<usize>,
     pub note: String,
 }
 
 impl Shot {
     pub fn new(src: Image) -> Self {
+        Self::from_arc(Arc::new(src))
+    }
+
+    pub fn from_arc(src: Arc<Image>) -> Self {
         Self {
-            src: Rc::new(src),
+            src,
             marks: Vec::new(),
             history: Vec::new(),
             redo: Vec::new(),
@@ -43,23 +47,27 @@ impl Shot {
         }
     }
 
-    fn max_checkpoints(&self) -> usize {
-        if self.src.pixels.len() > 2_500_000 {
-            2
-        } else {
-            6
-        }
+    /// Release intermediate undo checkpoints (e.g. when entering Pair/Inspect)
+    /// to cut peak memory footprint on 4K/36MP captures in half.
+    pub fn clear_checkpoints(&mut self) {
+        self.checkpoints.clear();
     }
 
-    fn record_checkpoint(&mut self, len: usize, img: Rc<Image>) {
-        if len == 0 || !len.is_multiple_of(CHECKPOINT_STRIDE) {
+    fn max_checkpoints(&self) -> usize {
+        // Cap checkpoint RAM per shot to <= 64 MiB (16M pixels).
+        let px = self.src.pixels.len().max(1);
+        (16_000_000 / px).clamp(0, 6)
+    }
+
+    fn record_checkpoint(&mut self, len: usize, img: Arc<Image>) {
+        let max = self.max_checkpoints();
+        if max == 0 || len == 0 || !len.is_multiple_of(CHECKPOINT_STRIDE) {
             return;
         }
         if let Some(existing) = self.checkpoints.iter_mut().find(|(l, _)| *l == len) {
             existing.1 = img;
             return;
         }
-        let max = self.max_checkpoints();
         if self.checkpoints.len() >= max {
             self.checkpoints.remove(0);
         }
@@ -216,16 +224,16 @@ impl Shot {
                 self.visible = Some(next);
                 return false;
             };
-            next = Rc::new(crop);
+            next = Arc::new(crop);
         } else {
-            if Rc::get_mut(&mut next).is_none() {
+            if Arc::get_mut(&mut next).is_none() {
                 let Some(copy) = next.crop(next.bounds()) else {
                     self.visible = Some(next);
                     return false;
                 };
-                next = Rc::new(copy);
+                next = Arc::new(copy);
             }
-            edit.mark.styled(Rc::make_mut(&mut next), edit.ink, number);
+            edit.mark.styled(Arc::make_mut(&mut next), edit.ink, number);
         }
         self.marks.push(edit);
         let len = self.marks.len();
@@ -250,26 +258,27 @@ impl Shot {
             .filter(|e| e.mark.tool == Tool::Number)
             .count();
         let mut current = base_img;
-        let save_cps = self.marks.len() - start >= CHECKPOINT_STRIDE * 2;
-        let mut rebuilt_cps: Vec<(usize, Rc<Image>)> = Vec::new();
+        let save_cps =
+            self.max_checkpoints() > 0 && self.marks.len() - start >= CHECKPOINT_STRIDE * 2;
+        let mut rebuilt_cps: Vec<(usize, Arc<Image>)> = Vec::new();
         for (offset, edit) in self.marks[start..].iter().enumerate() {
             if edit.mark.tool == Tool::Trim {
                 let Some(crop) = current.crop(Area::span(edit.mark.a, edit.mark.b)) else {
                     return Err(());
                 };
-                current = Rc::new(crop);
+                current = Arc::new(crop);
             } else {
-                if Rc::get_mut(&mut current).is_none() {
+                if Arc::get_mut(&mut current).is_none() {
                     let Some(copy) = current.crop(current.bounds()) else {
                         return Err(());
                     };
-                    current = Rc::new(copy);
+                    current = Arc::new(copy);
                 }
                 if edit.mark.tool == Tool::Number {
                     number_count += 1;
                 }
                 edit.mark
-                    .styled(Rc::make_mut(&mut current), edit.ink, number_count);
+                    .styled(Arc::make_mut(&mut current), edit.ink, number_count);
             }
             let len = start + offset + 1;
             if save_cps && len.is_multiple_of(CHECKPOINT_STRIDE) && len < self.marks.len() {
@@ -368,7 +377,7 @@ impl Shot {
         true
     }
 
-    pub fn visible(&self) -> Rc<Image> {
+    pub fn visible(&self) -> Arc<Image> {
         self.visible.as_ref().unwrap_or(&self.src).clone()
     }
 
@@ -544,7 +553,7 @@ mod tests {
 
     #[test]
     fn callout_stamp_moves_and_renders_cleanly() {
-        let stamp = Rc::new(Stamp {
+        let stamp = Arc::new(Stamp {
             w: 10,
             h: 6,
             pixels: vec![0xff008844; 60],
@@ -564,7 +573,7 @@ mod tests {
     #[test]
     fn history_keeps_ink_and_reuses_unchanged_pixels() {
         let mut s = Shot::new(Image::new(80, 80, 0x111111).unwrap());
-        assert!(Rc::ptr_eq(&s.visible(), &s.visible()));
+        assert!(Arc::ptr_eq(&s.visible(), &s.visible()));
         s.commit(
             mark(Tool::Highlight, 0, 65),
             Ink {
@@ -611,7 +620,7 @@ mod tests {
         let good = s.visible();
         s.marks[0].mark = mark(Tool::Trim, 61, 80);
         assert!(!s.undo());
-        assert!(Rc::ptr_eq(&good, &s.visible()));
+        assert!(Arc::ptr_eq(&good, &s.visible()));
         assert_eq!(s.count(), 3);
         assert!(!s.can_redo());
     }

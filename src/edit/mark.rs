@@ -2,7 +2,7 @@ use super::measure::ruler_label;
 use crate::canvas::Canvas;
 use crate::image::{Area, Image, Point};
 use crate::marks::Ink;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -31,8 +31,8 @@ pub struct Mark {
     pub tool: Tool,
     pub a: Point,
     pub b: Point,
-    pub label: Option<Rc<str>>,
-    pub stamp: Option<Rc<Stamp>>,
+    pub label: Option<Arc<str>>,
+    pub stamp: Option<Arc<Stamp>>,
 }
 
 impl Mark {
@@ -46,7 +46,7 @@ impl Mark {
         }
     }
 
-    pub fn callout(at: Point, label: impl Into<Rc<str>>, stamp: Option<Rc<Stamp>>) -> Self {
+    pub fn callout(at: Point, label: impl Into<Arc<str>>, stamp: Option<Arc<Stamp>>) -> Self {
         Self {
             tool: Tool::Callout,
             a: at,
