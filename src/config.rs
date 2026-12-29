@@ -9,14 +9,170 @@ use std::{
 
 pub const FILE_NAME: &str = "ici.ini";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+pub const PRESET_SHORTCUT_COUNT: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorFormat {
+    #[default]
+    HexUpper,
+    HexLower,
+    Rgb,
+}
+
+impl ColorFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "hex_upper" | "hex" => Some(Self::HexUpper),
+            "hex_lower" => Some(Self::HexLower),
+            "rgb" => Some(Self::Rgb),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HexUpper => "hex_upper",
+            Self::HexLower => "hex_lower",
+            Self::Rgb => "rgb",
+        }
+    }
+
+    pub fn format(self, rgb: u32) -> String {
+        let r = (rgb >> 16) & 0xff;
+        let g = (rgb >> 8) & 0xff;
+        let b = rgb & 0xff;
+        match self {
+            Self::HexUpper => format!("#{rgb:06X}"),
+            Self::HexLower => format!("#{rgb:06x}"),
+            Self::Rgb => format!("rgb({r}, {g}, {b})"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultQuick {
+    #[default]
+    Edit,
+    Copy,
+    Text,
+    Pin,
+}
+
+impl DefaultQuick {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "edit" => Some(Self::Edit),
+            "copy" => Some(Self::Copy),
+            "text" | "ocr" => Some(Self::Text),
+            "pin" => Some(Self::Pin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Copy => "copy",
+            Self::Text => "text",
+            Self::Pin => "pin",
+        }
+    }
+}
+
+/// Parsed Win32 RegisterHotKey specification (cross-platform pure parser).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeySpec {
+    pub mods: u32,
+    pub vk: u32,
+    pub label: String,
+}
+
+/// Parse user-defined hotkey strings like `"Ctrl+Shift+A"`, `"Alt+A"`, `"PrintScreen"`,
+/// `"Ctrl+Alt+F9"`. Rejects bare printable keys without a modifier so normal typing is never stolen.
+pub fn parse_hotkey(raw: &str) -> Option<HotkeySpec> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+
+    let mut mods = 0u32;
+    let mut key: Option<(u32, String, bool)> = None;
+    for part in raw.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" => mods |= MOD_WIN,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                let parsed = match lower.as_str() {
+                    "printscreen" | "prtsc" | "snapshot" => (0x2Cu32, "PrintScreen".into(), true),
+                    "insert" | "ins" => (0x2D, "Insert".into(), true),
+                    "pause" => (0x13, "Pause".into(), true),
+                    s if s.len() == 1 => {
+                        let b = s.as_bytes()[0].to_ascii_uppercase();
+                        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                            (u32::from(b), (b as char).to_string(), false)
+                        } else {
+                            return None;
+                        }
+                    }
+                    s if s.starts_with('f') => {
+                        let n: u32 = s[1..].parse().ok()?;
+                        if (1..=12).contains(&n) {
+                            (0x6F + n, format!("F{n}"), true)
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+                key = Some(parsed);
+            }
+        }
+    }
+    let (vk, key_label, allowed_without_mod) = key?;
+    if mods == 0 && !allowed_without_mod {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if mods & MOD_CONTROL != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if mods & MOD_ALT != 0 {
+        parts.push("Alt".to_string());
+    }
+    if mods & MOD_SHIFT != 0 {
+        parts.push("Shift".to_string());
+    }
+    if mods & MOD_WIN != 0 {
+        parts.push("Win".to_string());
+    }
+    parts.push(key_label);
+    Some(HotkeySpec {
+        mods,
+        vk,
+        label: parts.join(" + "),
+    })
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub shortcut: Option<usize>,
+    pub hotkey: Option<String>,
+    pub hotkey_repeat: Option<String>,
+    pub hotkey_ocr: Option<String>,
     pub ink_color: Option<u32>,
     pub ink_weight: Option<i32>,
     pub ocr_lang: Option<String>,
     pub pair_vertical: Option<bool>,
+    pub window_snap: Option<bool>,
+    pub default_quick: Option<DefaultQuick>,
+    pub delay_sec: Option<u32>,
+    pub color_format: Option<ColorFormat>,
 }
 
 impl Config {
@@ -36,9 +192,24 @@ impl Config {
             match key {
                 "shortcut" => {
                     if let Ok(idx) = val.parse::<usize>()
-                        && idx < 3
+                        && idx < PRESET_SHORTCUT_COUNT
                     {
                         cfg.shortcut = Some(idx);
+                    }
+                }
+                "hotkey" => {
+                    if let Some(spec) = parse_hotkey(val) {
+                        cfg.hotkey = Some(spec.label);
+                    }
+                }
+                "hotkey_repeat" => {
+                    if let Some(spec) = parse_hotkey(val) {
+                        cfg.hotkey_repeat = Some(spec.label);
+                    }
+                }
+                "hotkey_ocr" => {
+                    if let Some(spec) = parse_hotkey(val) {
+                        cfg.hotkey_ocr = Some(spec.label);
                     }
                 }
                 "ink_color" => {
@@ -74,6 +245,28 @@ impl Config {
                     "auto" => cfg.pair_vertical = None,
                     _ => {}
                 },
+                "window_snap" => match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" => cfg.window_snap = Some(true),
+                    "false" | "0" | "off" => cfg.window_snap = Some(false),
+                    _ => {}
+                },
+                "default_quick" => {
+                    if let Some(q) = DefaultQuick::parse(val) {
+                        cfg.default_quick = Some(q);
+                    }
+                }
+                "delay_sec" => {
+                    if let Ok(s) = val.parse::<u32>()
+                        && (1..=10).contains(&s)
+                    {
+                        cfg.delay_sec = Some(s);
+                    }
+                }
+                "color_format" => {
+                    if let Some(f) = ColorFormat::parse(val) {
+                        cfg.color_format = Some(f);
+                    }
+                }
                 _ => {}
             }
         }
@@ -84,8 +277,17 @@ impl Config {
         let mut out = String::from(
             "# ici 설정 파일 (화면 이미지, 글자, 메모, 최근 경로는 저장하지 않습니다)\n",
         );
-        if let Some(idx) = self.shortcut.filter(|&i| i < 3) {
+        if let Some(idx) = self.shortcut.filter(|&i| i < PRESET_SHORTCUT_COUNT) {
             out.push_str(&format!("shortcut = {idx}\n"));
+        }
+        if let Some(hk) = self.hotkey.as_deref().and_then(parse_hotkey) {
+            out.push_str(&format!("hotkey = {}\n", hk.label));
+        }
+        if let Some(hk) = self.hotkey_repeat.as_deref().and_then(parse_hotkey) {
+            out.push_str(&format!("hotkey_repeat = {}\n", hk.label));
+        }
+        if let Some(hk) = self.hotkey_ocr.as_deref().and_then(parse_hotkey) {
+            out.push_str(&format!("hotkey_ocr = {}\n", hk.label));
         }
         if let Some(rgb) = self.ink_color.filter(|c| PALETTE.contains(c)) {
             out.push_str(&format!("ink_color = #{rgb:06X}\n"));
@@ -102,6 +304,18 @@ impl Config {
                 if vertical { "vertical" } else { "horizontal" }
             ));
         }
+        if let Some(snap) = self.window_snap {
+            out.push_str(&format!("window_snap = {snap}\n"));
+        }
+        if let Some(q) = self.default_quick {
+            out.push_str(&format!("default_quick = {}\n", q.as_str()));
+        }
+        if let Some(sec) = self.delay_sec.filter(|s| (1..=10).contains(s)) {
+            out.push_str(&format!("delay_sec = {sec}\n"));
+        }
+        if let Some(fmt) = self.color_format {
+            out.push_str(&format!("color_format = {}\n", fmt.as_str()));
+        }
         out
     }
 
@@ -109,9 +323,6 @@ impl Config {
     /// `%LOCALAPPDATA%\ici\ici.ini`. Never writes to disk while loading.
     pub fn load_from(exe_dir: Option<&Path>, local_app_data: Option<&Path>) -> Self {
         let paths = candidates(exe_dir, local_app_data);
-        // If a portable config exists but its file or parent directory is read-only
-        // while a LocalAppData config also exists, prefer LocalAppData so saved
-        // changes are not shadowed on restart.
         if paths.len() == 2
             && paths[0].exists()
             && paths[1].exists()
@@ -228,11 +439,18 @@ mod tests {
     #[test]
     fn roundtrip_and_invalid_values_are_ignored() {
         let cfg = Config {
-            shortcut: Some(2),
+            shortcut: Some(4),
+            hotkey: Some("Ctrl + Shift + A".into()),
+            hotkey_repeat: Some("Ctrl + Alt + R".into()),
+            hotkey_ocr: Some("PrintScreen".into()),
             ink_color: Some(PALETTE[3]),
             ink_weight: Some(2),
             ocr_lang: Some("en-US".into()),
             pair_vertical: Some(true),
+            window_snap: Some(false),
+            default_quick: Some(DefaultQuick::Copy),
+            delay_sec: Some(5),
+            color_format: Some(ColorFormat::Rgb),
         };
         let text = cfg.serialize();
         assert_eq!(Config::parse(&text), cfg);
@@ -240,13 +458,21 @@ mod tests {
         let broken = "\
 # comment
 shortcut = 99
+hotkey = A
+hotkey_repeat = Ctrl+NotAKey
 ink_color = #123456
 ink_weight = 0
 ocr_lang = ../../evil
 pair_vertical = maybe
+delay_sec = 0
+color_format = hsl
 unknown_key = hello
 ";
         assert_eq!(Config::parse(broken), Config::default());
+
+        assert_eq!(ColorFormat::HexUpper.format(0x0a1b2c), "#0A1B2C");
+        assert_eq!(ColorFormat::HexLower.format(0x0a1b2c), "#0a1b2c");
+        assert_eq!(ColorFormat::Rgb.format(0x0a1b2c), "rgb(10, 27, 44)");
 
         // UTF-8 BOM on the first line and explicit pair_layout = auto/horizontal/vertical.
         let with_bom = "\u{FEFF}shortcut = 1\npair_layout = horizontal\n";
@@ -269,6 +495,7 @@ unknown_key = hello
             ink_weight: Some(3),
             ocr_lang: Some("ko".into()),
             pair_vertical: Some(false),
+            ..Default::default()
         };
 
         // Load does not create any file.

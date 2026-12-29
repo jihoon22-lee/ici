@@ -40,6 +40,16 @@ pub fn card_with_layout(
     request: &str,
     vertical: bool,
 ) -> Result<Image, String> {
+    card_with_options(a, b, request, vertical, ("대상 화면", "참고 화면"))
+}
+
+pub fn card_with_options(
+    a: &Image,
+    b: Option<&Image>,
+    request: &str,
+    vertical: bool,
+    titles: (&'static str, &'static str),
+) -> Result<Image, String> {
     let max_scale = |img: &Image| if img.w.max(img.h) < 320 { 1.5 } else { 1.0 };
     let pad = 32;
     let header_h = 38;
@@ -78,7 +88,7 @@ pub fn card_with_layout(
                     label_area: Area::new(pad + header_h + 12, y_a_hdr, col - 140, header_h),
                     frame: Area::new(pad, y_a, col, ha),
                     tag: "A",
-                    title: "대상 화면",
+                    title: titles.0,
                     accent: ACCENT_A,
                     img: a,
                 },
@@ -87,7 +97,7 @@ pub fn card_with_layout(
                     label_area: Area::new(pad + header_h + 12, y_b_hdr, col - 140, header_h),
                     frame: Area::new(pad, y_b, col, hb),
                     tag: "B",
-                    title: "참고 화면",
+                    title: titles.1,
                     accent: ACCENT_B,
                     img: b_img,
                 },
@@ -113,11 +123,7 @@ pub fn card_with_layout(
                     label_area: Area::new(x + header_h + 12, y_hdr, col - 140, header_h),
                     frame: Area::new(x, y_frame, col, h),
                     tag: if index == 0 { "A" } else { "B" },
-                    title: if index == 0 {
-                        "대상 화면"
-                    } else {
-                        "참고 화면"
-                    },
+                    title: if index == 0 { titles.0 } else { titles.1 },
                     accent: if index == 0 { ACCENT_A } else { ACCENT_B },
                     img,
                 }
