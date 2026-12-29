@@ -41,6 +41,7 @@ use windows_sys::Win32::{
         },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
         WindowsAndMessaging::*,
     },
 };
@@ -91,28 +92,53 @@ struct Monitor {
     area: Area,
     dpi: u32,
 }
-fn monitor() -> Result<Monitor, String> {
+fn monitor_from_handle(h: HMONITOR) -> Option<Monitor> {
     unsafe {
-        let h = MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as _,
             ..Default::default()
         };
         if GetMonitorInfoW(h, &mut info) == 0 {
-            return Err("모니터 정보를 읽지 못했습니다.".into());
+            return None;
         }
         let (mut x, mut y) = (96, 96);
         let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         let r = info.rcMonitor;
         let (w, h_px) = (r.right - r.left, r.bottom - r.top);
         if w <= 0 || h_px <= 0 {
-            return Err("유효한 모니터 크기를 읽지 못했습니다.".into());
+            return None;
         }
-        Ok(Monitor {
+        Some(Monitor {
             handle: h as _,
             area: Area::new(r.left, r.top, w, h_px),
             dpi: x.max(96),
         })
+    }
+}
+
+fn enum_monitors() -> Vec<Monitor> {
+    if cfg!(test) {
+        return monitor().into_iter().collect();
+    }
+    unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> i32 {
+        let list = unsafe { &mut *(lp as *mut Vec<Monitor>) };
+        if let Some(m) = monitor_from_handle(h) {
+            list.push(m);
+        }
+        1
+    }
+    let mut out: Vec<Monitor> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(null_mut(), null(), Some(cb), (&raw mut out) as LPARAM);
+    }
+    out.sort_by_key(|m| (m.area.x, m.area.y));
+    out
+}
+
+fn monitor() -> Result<Monitor, String> {
+    unsafe {
+        let h = MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST);
+        monitor_from_handle(h).ok_or_else(|| "모니터 정보를 읽지 못했습니다.".into())
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,10 +203,15 @@ enum ModalResult {
 
 const TRAY_RESTORE_TIMER: usize = 2;
 pub(super) const WM_APP_TASK: u32 = WM_APP + 11;
+const COPYDATA_MAGIC: usize = 0x4943_4931; // "ICI1"
 
 struct App {
     hwnd: HWND,
     pins: Vec<pin::Pin>,
+    pins_hidden: bool,
+    editing_pin: Option<HWND>,
+    countdown_hwnd: HWND,
+    countdown_secs: u32,
     entry: HWND,
     entry_font: HFONT,
     entry_bg_brush: HBRUSH,
@@ -192,7 +223,9 @@ struct App {
 
     frame: Option<task::Task<CaptureFrame>>,
     pending_windows: Vec<Area>,
+    pending_quick: Option<Quick>,
     text: Option<task::Task<ici::ocr::Reading>>,
+    decode: Option<task::Task<Vec<Image>>>,
     ocr_boosted: bool,
     ocr_sub_offset: Option<(i32, i32)>,
     delay: Option<Instant>,
@@ -220,6 +253,8 @@ impl Drop for App {
     fn drop(&mut self) {
         self.frame = None;
         self.text = None;
+        self.decode = None;
+        self.destroy_countdown();
         self.pins.clear();
         unsafe {
             if self.timer_active && !self.hwnd.is_null() {
@@ -286,6 +321,25 @@ impl App {
         let mut r = RECT::default();
         unsafe {
             GetClientRect(hwnd, &mut r);
+        }
+        if !self.countdown_hwnd.is_null() && hwnd == self.countdown_hwnd {
+            if let Some(buf) = draw::Surface::new(r.right, r.bottom) {
+                let area = Area::new(0, 0, r.right, r.bottom);
+                buf.rect(area, draw::DOCK, 0);
+                buf.canvas(|c| {
+                    c.stroke_rounded_rect(area, 10.0, 2.0, draw::MINT, 240);
+                });
+                buf.mono_text(
+                    area,
+                    &format!("ici {}", self.countdown_secs),
+                    (r.bottom / 2).max(14),
+                    true,
+                    draw::MINT,
+                    draw::CENTER,
+                );
+                buf.present(dc);
+            }
+            return;
         }
         if hwnd != self.hwnd {
             if let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) {
@@ -356,7 +410,63 @@ impl App {
     fn handle(&mut self, msg: u32, wp: usize, lp: isize) -> Result<bool, String> {
         let p = Point::new(lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
+            WM_HOTKEY if wp == tray::HOTKEY_REPEAT => self.call(Source::Repeat)?,
+            WM_HOTKEY if wp == tray::HOTKEY_OCR => {
+                self.pending_quick = Some(Quick::Text);
+                self.call(Source::Monitor)?;
+            }
             WM_HOTKEY => self.call(Source::Monitor)?,
+            WM_DROPFILES => {
+                let hdrop = wp as HDROP;
+                let mut paths = Vec::new();
+                unsafe {
+                    let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0).min(2);
+                    for i in 0..count {
+                        let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+                        if len > 0 && len <= 32768 {
+                            let mut buf = vec![0u16; len as usize + 1];
+                            let n = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                            if n > 0 {
+                                let p = PathBuf::from(String::from_utf16_lossy(
+                                    &buf[..(n as usize).min(buf.len())],
+                                ));
+                                paths.push(p);
+                            }
+                        }
+                    }
+                    DragFinish(hdrop);
+                }
+                self.open_files_async(paths)?;
+                return Ok(true);
+            }
+            WM_COPYDATA => {
+                let cds = unsafe {
+                    (lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT).as_ref()
+                };
+                if let Some(cds) = cds
+                    && cds.dwData == COPYDATA_MAGIC
+                    && !cds.lpData.is_null()
+                    && cds.cbData > 0
+                    && cds.cbData <= 8192
+                {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
+                    };
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        let paths: Vec<PathBuf> = s
+                            .split('\0')
+                            .filter(|p| !p.is_empty())
+                            .take(2)
+                            .map(PathBuf::from)
+                            .filter(|p| p.is_file())
+                            .collect();
+                        if !paths.is_empty() {
+                            self.open_files_async(paths)?;
+                        }
+                    }
+                }
+                return Ok(true);
+            }
             tray::EVENT => match lp as u32 {
                 WM_LBUTTONUP => self.tray_action(tray::CALL)?,
                 WM_RBUTTONUP => {
@@ -367,8 +477,11 @@ impl App {
                             pending: self.s.pending(),
                             waiting: self.waiting(),
                             pins: self.pins.len(),
+                            pins_hidden: self.pins_hidden,
                             has_through_pins: self.pins.iter().any(|p| p.click_through),
                             has_last_region: self.last_region.is_some(),
+                            delay_sec: self.config.delay_sec.unwrap_or(3).clamp(1, 10),
+                            custom_hotkey: self.config.hotkey.clone(),
                         },
                     });
                 }
@@ -465,6 +578,16 @@ impl App {
                     return Ok(true);
                 }
                 self.pressed = self.s.hit(p);
+                if self.pressed.is_none() && self.s.page == Page::Pair && self.s.view.contains(p) {
+                    let is_second = if self.s.is_pair_vertical() {
+                        p.y >= self.s.view.y + self.s.view.h / 2
+                    } else {
+                        p.x >= self.s.view.x + self.s.view.w / 2
+                    };
+                    self.s.edit_shot(usize::from(is_second), true)?;
+                    invalidate(self.hwnd);
+                    return Ok(true);
+                }
                 if self.pressed.is_none()
                     && self.s.page == Page::Ocr
                     && self.text.is_none()
@@ -949,13 +1072,16 @@ impl App {
                     }
                 }
             }
+            0x4d if s.down.is_none() => {
+                return self.switch_select_monitor();
+            }
             0x43 if s.down.is_none() => {
                 let keep_open = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
                 self.swatch = s
                     .input
                     .as_ref()
                     .and_then(|img| img.pixel(s.view.map(s.cursor, img.w, img.h)));
-                return self.copy_color(keep_open);
+                return self.copy_color(keep_open, false);
             }
             _ => {}
         }
@@ -1062,6 +1188,34 @@ impl App {
                 }
                 0x47 => return self.act(Action::AutoAlign),
                 0x48 => return self.act(Action::SplitAxis),
+                0x43 if shift => {
+                    if let Some(view) = &self.s.inspect {
+                        let summary = view.summary_text();
+                        output::copy_text(self.hwnd, &summary)?;
+                        self.show_toast("대조 수치 요약을 복사했습니다.", false);
+                    }
+                    return Ok(());
+                }
+                0x43 if self.s.inspect.as_ref().is_some_and(|v| !v.exact) => {
+                    return self.act(Action::CommonCrop);
+                }
+                VK_TAB
+                    if self
+                        .s
+                        .inspect
+                        .as_ref()
+                        .is_some_and(|v| v.is_diff() && !v.diff_regions().is_empty()) =>
+                {
+                    let stepped = self.s.inspect.as_mut().and_then(|v| v.step_region(shift));
+                    if let Some((idx, total, reg)) = stepped
+                        && let Some(full) = self.s.preview.as_ref().map(|p| p.bounds())
+                    {
+                        self.s.zoom.focus_region(full, reg);
+                        self.s.invalidate_scaled();
+                        self.show_toast(format!("변경 영역 {}/{total}", idx + 1), false);
+                    }
+                    return Ok(());
+                }
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
                     let mut need_split = false;
                     if let Some(view) = self.s.inspect.as_mut() {
@@ -1247,6 +1401,14 @@ impl App {
                 return Ok(());
             }
             _ if self.s.is_input() || !plain => return Ok(()),
+            0x41 if self.s.page == Page::Pair => {
+                self.s.edit_shot(0, true)?;
+                return Ok(());
+            }
+            0x42 if self.s.page == Page::Pair => {
+                self.s.edit_shot(1, true)?;
+                return Ok(());
+            }
             0x45 => Action::Mark(ici::edit::Tool::Move),
             0x41 => Action::Mark(ici::edit::Tool::Arrow),
             0x42 => Action::Mark(ici::edit::Tool::Highlight),
@@ -1593,27 +1755,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
 
 pub fn run() {
     let _process_runtime = native::ProcessRuntime::start();
-    let mut args = std::env::args_os().skip(1);
-    let arg = args.next();
-    if arg.as_deref() == Some("--self-test".as_ref()) {
-        let Some(path) = args.next() else {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().map(|s| s.as_os_str()) == Some("--self-test".as_ref()) {
+        let Some(path) = args.get(1) else {
             std::process::exit(2)
         };
-        if smoke::check(std::path::Path::new(&path)).is_err() {
+        if smoke::check(std::path::Path::new(path)).is_err() {
             std::process::exit(1)
         }
         return;
     }
-    if arg.as_deref() == Some("--export-icons".as_ref()) {
-        let Some(dir) = args.next() else {
+    if args.first().map(|s| s.as_os_str()) == Some("--export-icons".as_ref()) {
+        let Some(dir) = args.get(1) else {
             std::process::exit(2)
         };
-        if export_msix_icons(std::path::Path::new(&dir)).is_err() {
+        if export_msix_icons(std::path::Path::new(dir)).is_err() {
             std::process::exit(1)
         }
         return;
     }
-    if let Err(e) = launch(arg.as_deref() == Some("--demo".as_ref())) {
+    let demo = args.iter().any(|a| a.as_os_str() == "--demo");
+    let files: Vec<PathBuf> = args
+        .into_iter()
+        .filter(|a| !a.to_string_lossy().starts_with('-'))
+        .take(2)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if let Err(e) = launch(demo, files) {
         tell(&e);
         std::process::exit(1)
     }
@@ -1694,6 +1863,7 @@ fn create_app() -> Result<App, String> {
         if hwnd.is_null() {
             return Err("창 생성 오류".into());
         }
+        DragAcceptFiles(hwnd, 1);
         let entry = CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),
@@ -1743,7 +1913,7 @@ fn create_app() -> Result<App, String> {
         };
         let wts_registered =
             !cfg!(test) && WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
-        let mut tray = tray::Tray::new(hwnd, config.shortcut);
+        let mut tray = tray::Tray::new(hwnd, &config);
         let start_msg = if tray.has_key() {
             format!(
                 "{} 로 화면을 선택하세요. 오른쪽 클릭으로 단축키 변경과 종료가 가능합니다.",
@@ -1769,6 +1939,10 @@ fn create_app() -> Result<App, String> {
         let mut app = App {
             hwnd,
             pins: vec![],
+            pins_hidden: false,
+            editing_pin: None,
+            countdown_hwnd: null_mut(),
+            countdown_secs: 0,
             entry,
             entry_font: null_mut(),
             entry_bg_brush,
@@ -1779,7 +1953,9 @@ fn create_app() -> Result<App, String> {
             paint_buffer: RefCell::new(None),
             frame: None,
             pending_windows: vec![],
+            pending_quick: None,
             text: None,
+            decode: None,
             ocr_boosted: false,
             ocr_sub_offset: None,
             delay: None,
@@ -1829,26 +2005,63 @@ impl Drop for MutexGuard {
     }
 }
 
-fn launch(demo: bool) -> Result<(), String> {
+fn forward_files_to_running_instance(files: &[PathBuf]) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let payload: String = files
+        .iter()
+        .filter_map(|p| p.canonicalize().ok().or_else(|| Some(p.clone())))
+        .filter_map(|p| p.to_str().map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("\0");
+    if payload.is_empty() || payload.len() > 8192 {
+        return false;
+    }
+    unsafe {
+        let target = FindWindowW(wide("IciPoint").as_ptr(), wide("ici. Just point.").as_ptr());
+        if target.is_null() {
+            return false;
+        }
+        let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
+            dwData: COPYDATA_MAGIC,
+            cbData: payload.len() as u32,
+            lpData: payload.as_ptr() as *mut _,
+        };
+        SendMessageW(target, WM_COPYDATA, 0, (&raw const cds) as isize);
+        true
+    }
+}
+
+fn launch(demo: bool, files: Vec<PathBuf>) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let lock = CreateMutexW(null(), 0, wide("Local\\ici.point.desktop").as_ptr());
         if lock.is_null() {
             if GetLastError() == ERROR_ACCESS_DENIED {
-                tell("ici가 이미 실행 중입니다(관리자 권한). 트레이에서 단축키를 확인하세요.");
+                if !forward_files_to_running_instance(&files) {
+                    tell("ici가 이미 실행 중입니다(관리자 권한). 트레이에서 단축키를 확인하세요.");
+                }
                 return Ok(());
             }
             return Err("ici 시작 실패".into());
         }
         let _lock = MutexGuard(lock);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
+            if !forward_files_to_running_instance(&files) {
+                tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
+            }
             return Ok(());
         }
         let mut app = create_app()?;
         let hwnd = app.hwnd;
         let entry = app.entry;
-        if demo && let Err(e) = app.call(Source::Sample) {
+        if !files.is_empty() {
+            if let Err(e) = app.open_files_async(files) {
+                destroy_app(app);
+                return Err(e);
+            }
+        } else if demo && let Err(e) = app.call(Source::Sample) {
             destroy_app(app);
             return Err(e);
         }

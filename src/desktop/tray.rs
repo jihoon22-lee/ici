@@ -1,4 +1,5 @@
 use super::{cursor, wide};
+use ici::config::{Config, parse_hotkey};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -28,11 +29,18 @@ pub const CLEAR_PINS: u32 = 109;
 pub const PASTE: u32 = 110;
 pub const REPEAT: u32 = 111;
 pub const RESTORE_PINS: u32 = 112;
+pub const TOGGLE_PINS: u32 = 113;
 pub const KEY: u32 = 120;
-const KEYS: [(&str, u32, u32); 3] = [
+pub const HOTKEY_CUSTOM: usize = 140;
+pub const HOTKEY_REPEAT: usize = 141;
+pub const HOTKEY_OCR: usize = 142;
+
+const KEYS: [(&str, u32, u32); 5] = [
     ("Ctrl + Alt + I", MOD_CONTROL | MOD_ALT, b'I' as u32),
     ("Ctrl + Shift + F8", MOD_CONTROL | MOD_SHIFT, VK_F8 as u32),
     ("Alt + Shift + Q", MOD_ALT | MOD_SHIFT, b'Q' as u32),
+    ("Ctrl + Shift + A", MOD_CONTROL | MOD_SHIFT, b'A' as u32),
+    ("Alt + Shift + S", MOD_ALT | MOD_SHIFT, b'S' as u32),
 ];
 
 fn write(buf: &mut [u16], s: &str) {
@@ -49,8 +57,6 @@ fn create_tray_icon() -> (HICON, bool) {
         let dpi = GetDpiForSystem().max(96);
         let size = (GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64)) as u32;
         let pixels = ici::canvas::render_brand_icon(size);
-        // True 32-bit ARGB icon via CreateIconIndirect for smooth anti-aliased edges
-        // on both light and dark Windows 11 taskbars.
         let hdr = BITMAPV5HEADER {
             bV5Size: size_of::<BITMAPV5HEADER>() as u32,
             bV5Width: size as i32,
@@ -107,15 +113,21 @@ pub struct Tray {
     data: NOTIFYICONDATAW,
     owns_icon: bool,
     key: Option<usize>,
+    custom_label: Option<String>,
+    has_repeat_key: bool,
+    has_ocr_key: bool,
     pub restart: u32,
 }
 impl Tray {
-    pub fn new(hwnd: HWND, preferred_key: Option<usize>) -> Self {
+    pub fn new(hwnd: HWND, config: &Config) -> Self {
         if cfg!(test) {
             return Self {
                 data: NOTIFYICONDATAW::default(),
                 owns_icon: false,
                 key: None,
+                custom_label: None,
+                has_repeat_key: false,
+                has_ocr_key: false,
                 restart: 0,
             };
         }
@@ -136,17 +148,47 @@ impl Tray {
                 },
                 owns_icon,
                 key: None,
+                custom_label: None,
+                has_repeat_key: false,
+                has_ocr_key: false,
                 restart,
             };
-            if let Some(pref) = preferred_key.filter(|&i| i < KEYS.len()) {
-                let _ = tray.set_key(pref);
+            if let Some(spec) = config.hotkey.as_deref().and_then(parse_hotkey)
+                && RegisterHotKey(
+                    hwnd,
+                    HOTKEY_CUSTOM as i32,
+                    spec.mods | MOD_NOREPEAT,
+                    spec.vk,
+                ) != 0
+            {
+                tray.custom_label = Some(spec.label);
             }
-            if tray.key.is_none() {
-                for i in 0..KEYS.len() {
-                    if tray.set_key(i) {
-                        break;
+            if tray.custom_label.is_none() {
+                if let Some(pref) = config.shortcut.filter(|&i| i < KEYS.len()) {
+                    let _ = tray.set_key(pref);
+                }
+                if tray.key.is_none() {
+                    for i in 0..KEYS.len() {
+                        if tray.set_key(i) {
+                            break;
+                        }
                     }
                 }
+            }
+            if let Some(spec) = config.hotkey_repeat.as_deref().and_then(parse_hotkey)
+                && RegisterHotKey(
+                    hwnd,
+                    HOTKEY_REPEAT as i32,
+                    spec.mods | MOD_NOREPEAT,
+                    spec.vk,
+                ) != 0
+            {
+                tray.has_repeat_key = true;
+            }
+            if let Some(spec) = config.hotkey_ocr.as_deref().and_then(parse_hotkey)
+                && RegisterHotKey(hwnd, HOTKEY_OCR as i32, spec.mods | MOD_NOREPEAT, spec.vk) != 0
+            {
+                tray.has_ocr_key = true;
             }
             tray
         }
@@ -171,16 +213,23 @@ impl Tray {
         }
     }
     pub fn has_key(&self) -> bool {
-        self.key.is_some()
+        self.custom_label.is_some() || self.key.is_some()
     }
-    pub fn shortcut(&self) -> &'static str {
+    pub fn shortcut(&self) -> &str {
+        if let Some(custom) = &self.custom_label {
+            return custom.as_str();
+        }
         self.key.map(|k| KEYS[k].0).unwrap_or("트레이 아이콘 클릭")
     }
     pub fn active_key(&self) -> Option<usize> {
-        self.key
+        if self.custom_label.is_some() {
+            None
+        } else {
+            self.key
+        }
     }
     pub fn set_key(&mut self, index: usize) -> bool {
-        if self.key == Some(index) {
+        if self.custom_label.is_none() && self.key == Some(index) {
             return true;
         }
         let Some(&(_, mods, key)) = KEYS.get(index) else {
@@ -199,6 +248,9 @@ impl Tray {
             if let Some(old) = self.key {
                 UnregisterHotKey(self.data.hWnd, KEY as i32 + old as i32);
             }
+            if self.custom_label.take().is_some() {
+                UnregisterHotKey(self.data.hWnd, HOTKEY_CUSTOM as i32);
+            }
         }
         self.key = Some(index);
         true
@@ -212,7 +264,7 @@ impl Tray {
         } else {
             "화면 선택"
         };
-        let shortcut = self.shortcut();
+        let shortcut = self.shortcut().to_string();
         write(
             &mut self.data.szTip,
             &format!("ici  •  {hint}  •  {shortcut}"),
@@ -232,8 +284,11 @@ pub struct MenuState {
     pub pending: bool,
     pub waiting: bool,
     pub pins: usize,
+    pub pins_hidden: bool,
     pub has_through_pins: bool,
     pub has_last_region: bool,
+    pub delay_sec: u32,
+    pub custom_hotkey: Option<String>,
 }
 
 pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u32 {
@@ -260,7 +315,7 @@ pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u3
             if state.has_last_region {
                 append(REPEAT, "같은 위치 다시 선택", 0);
             }
-            append(DELAY, "3초 뒤 화면 선택", 0);
+            append(DELAY, &format!("{}초 뒤 화면 선택", state.delay_sec), 0);
             append(PASTE, "클립보드 이미지 열기", 0);
             append(OPEN, "이미지 파일 열기…", 0);
             if state.pending {
@@ -274,12 +329,28 @@ pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u3
         }
         if state.pins > 0 {
             append(
+                TOGGLE_PINS,
+                if state.pins_hidden {
+                    "고정 창 다시 보이기"
+                } else {
+                    "고정 창 모두 숨기기"
+                },
+                0,
+            );
+            append(
                 CLEAR_PINS,
-                &format!("고정 창 모두 닫기  ({})", state.pins),
+                &format!("고정 창 모두 닫기 ({})", state.pins),
                 0,
             );
         }
         append(0, "", MF_SEPARATOR);
+        if let Some(custom) = &state.custom_hotkey {
+            append(
+                0,
+                &format!("사용자 단축키: {custom}"),
+                MF_CHECKED | MF_GRAYED,
+            );
+        }
         for (i, (s, _, _)) in KEYS.iter().enumerate() {
             append(
                 KEY + i as u32,
@@ -288,11 +359,7 @@ pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u3
             );
         }
         append(0, "", MF_SEPARATOR);
-        append(
-            HELP,
-            concat!("사용법   ·   ici ", env!("CARGO_PKG_VERSION")),
-            0,
-        );
+        append(HELP, concat!("사용법 · ici ", env!("CARGO_PKG_VERSION")), 0);
         append(EXIT, "ici 종료", 0);
         let pos = cursor();
         SetForegroundWindow(hwnd);
@@ -318,6 +385,15 @@ impl Drop for Tray {
         unsafe {
             if let Some(k) = self.key {
                 UnregisterHotKey(self.data.hWnd, KEY as i32 + k as i32);
+            }
+            if self.custom_label.is_some() {
+                UnregisterHotKey(self.data.hWnd, HOTKEY_CUSTOM as i32);
+            }
+            if self.has_repeat_key {
+                UnregisterHotKey(self.data.hWnd, HOTKEY_REPEAT as i32);
+            }
+            if self.has_ocr_key {
+                UnregisterHotKey(self.data.hWnd, HOTKEY_OCR as i32);
             }
             Shell_NotifyIconW(NIM_DELETE, &self.data);
             if self.owns_icon && !self.data.hIcon.is_null() {

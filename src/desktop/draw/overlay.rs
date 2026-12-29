@@ -585,7 +585,42 @@ impl Session {
                         c.stroke_rounded_rect(badge, px(6) as f32, 1.0, 0xffffff, 140);
                     }
                     InspectMode::Diff => {
-                        if let Some(bounds) = state.diff_bounds()
+                        let regions = state.diff_regions();
+                        if regions.len() > 1 {
+                            for (r_idx, reg) in regions.iter().enumerate() {
+                                if let Some(vis) = reg.clip(source) {
+                                    let a = source.map(Point::new(vis.x, vis.y), v.w, v.h);
+                                    let b =
+                                        source.map(Point::new(vis.right(), vis.bottom()), v.w, v.h);
+                                    let box_r = Area::new(
+                                        v.x + a.x - 2,
+                                        v.y + a.y - 2,
+                                        (b.x - a.x).max(4) + 4,
+                                        (b.y - a.y).max(4) + 4,
+                                    );
+                                    let active = state.active_region == Some(r_idx);
+                                    let col = if active {
+                                        MINT
+                                    } else {
+                                        super::CLICK_THROUGH_ACCENT
+                                    };
+                                    c.stroke_dual_rect(
+                                        box_r,
+                                        4.0,
+                                        if active { 2.2 } else { 1.3 },
+                                        INK,
+                                        col,
+                                    );
+                                    let tag = Area::new(
+                                        box_r.x.max(v.x + 2),
+                                        (box_r.y - px(18)).max(v.y + 2),
+                                        px(20),
+                                        px(16),
+                                    );
+                                    c.fill_rounded_rect(tag, px(4) as f32, col, 240);
+                                }
+                            }
+                        } else if let Some(bounds) = state.diff_bounds()
                             && let Some(vis) = bounds.clip(source)
                         {
                             let a = source.map(Point::new(vis.x, vis.y), v.w, v.h);
@@ -952,6 +987,28 @@ impl Session {
                     );
                 }
                 InspectMode::Diff => {
+                    let regions = state.diff_regions();
+                    if regions.len() > 1 {
+                        for (r_idx, reg) in regions.iter().enumerate() {
+                            if let Some(vis) = reg.clip(source) {
+                                let a = source.map(Point::new(vis.x, vis.y), v.w, v.h);
+                                let tag = Area::new(
+                                    (v.x + a.x - 2).max(v.x + 2),
+                                    (v.y + a.y - 2 - px(18)).max(v.y + 2),
+                                    px(20),
+                                    px(16),
+                                );
+                                s.mono_text(
+                                    tag,
+                                    &format!("{}", r_idx + 1),
+                                    px(10),
+                                    true,
+                                    INK,
+                                    CENTER,
+                                );
+                            }
+                        }
+                    }
                     if let Some(leg) = inspect_diff_legend {
                         s.text(
                             Area::new(leg.x + px(22), leg.y, px(44), leg.h),
@@ -1018,11 +1075,14 @@ impl Session {
             LEFT,
         );
         let title = match self.page {
+            Page::Edit if self.shots.len() == 2 && self.active_idx == 0 => {
+                "A  바꿀 곳  ·  편집 후 Enter로 나란히 돌아가세요"
+            }
             Page::Edit if self.shots.len() == 2 => {
-                "B  참고할 곳  ·  필요하면 가린 뒤 나란히 보세요"
+                "B  참고할 곳  ·  필요하면 가린 뒤 Enter로 나란히 보세요"
             }
             Page::Edit => "A  바꿀 곳  ·  드래그해서 표시하세요",
-            Page::Pair => "여기를, 이렇게.  ·  전달할 한 장",
+            Page::Pair => "여기를, 이렇게.  ·  A / B 클릭·키로 바로 편집",
             Page::Inspect => "A / B  ·  화면 대조",
             Page::Ocr => "글자 복사  ·  원본과 대조하고 고치세요",
             Page::Note => "메모  ·  전달할 내용을 입력하세요",
@@ -1197,7 +1257,7 @@ impl Session {
         } else if self.is_input() {
             "Ctrl + Enter 확인    ·    Esc 돌아가기".into()
         } else {
-            "A 바꿀 곳    /    B 참고할 곳    ·    이미지에 표시된 내용만 전달합니다.".into()
+            "A / B 클릭 또는 A·B 키로 바로 편집  ·  D 대조  ·  X 순서 변경  ·  L 배치".into()
         };
         s.text(
             Area::new(px(20), s.h - px(40), s.w - px(40), px(32)),
@@ -1407,6 +1467,7 @@ impl Session {
                 .is_some_and(|v| v.mode == InspectMode::Flicker),
             Action::SplitAxis => self.inspect.as_ref().is_some_and(|v| v.horizontal),
             Action::AutoAlign => self.inspect.as_ref().is_some_and(|v| v.offset != (0, 0)),
+            Action::CommonCrop => self.inspect.as_ref().is_some_and(|v| v.common_crop),
             Action::ZoomCycle => self.zoom.level > 0,
             Action::Help => self.show_help,
             _ => false,

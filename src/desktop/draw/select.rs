@@ -106,19 +106,33 @@ impl Session {
             )
         });
 
+        let mon_note = if self.monitor_count > 1 {
+            "  ·  M 모니터"
+        } else {
+            ""
+        };
         let mut label = if !self.hint.is_empty() {
             self.hint.clone()
         } else if self.shots.is_empty() {
             let snap_note = if self.window_snap {
-                "  ·  W 창 스냅"
+                "  ·  W 스냅"
             } else {
                 ""
             };
-            format!("L 확대  ·  C 색상{snap_note}  ·  Enter 전체  ·  F1 안내  ·  Esc 취소")
+            let same_note = if self.same_rect.is_some() {
+                "  ·  G 같은 위치"
+            } else {
+                ""
+            };
+            format!(
+                "L 확대  ·  C 색상{same_note}{snap_note}{mon_note}  ·  Enter 전체  ·  F1 안내  ·  Esc 취소"
+            )
         } else if self.same_rect.is_some() {
-            "B 참고할 곳  ·  G 같은 위치  ·  Q 같은 크기  ·  L 확대  ·  Esc 돌아가기".to_string()
+            format!(
+                "B 참고할 곳  ·  G 같은 위치  ·  Q 같은 크기{mon_note}  ·  L 확대  ·  Esc 돌아가기"
+            )
         } else {
-            "B 참고할 곳  ·  Q 같은 크기  ·  L 확대  ·  Esc 돌아가기".to_string()
+            format!("B 참고할 곳  ·  Q 같은 크기{mon_note}  ·  L 확대  ·  Esc 돌아가기")
         };
 
         let mut is_drag_badge = false;

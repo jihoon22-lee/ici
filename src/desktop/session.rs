@@ -1,4 +1,4 @@
-use super::draw::{card_with_layout, recommend_vertical, thumbnail};
+use super::draw::{card_with_layout, card_with_options, recommend_vertical, thumbnail};
 use ici::{
     canvas::Icon,
     edit::{Handle, Intent, Mark, Shot, Tool},
@@ -52,6 +52,7 @@ pub enum Action {
     AutoAlign,
     Highlight,
     Tolerance,
+    CommonCrop,
     Text,
     ZoomCycle,
     Help,
@@ -104,6 +105,9 @@ pub struct Session {
     pub page: Page,
     pub input: Option<Image>,
     pub shots: Vec<Shot>,
+    pub active_idx: usize,
+    pub editing_from_pair: bool,
+    pub monitor_count: usize,
     pub preview: Option<Arc<Image>>,
     pub ocr_format: usize,
     pub ocr_drafts: [String; 4],
@@ -164,6 +168,9 @@ impl Default for Session {
             page: Page::Hidden,
             input: None,
             shots: vec![],
+            active_idx: 0,
+            editing_from_pair: false,
+            monitor_count: 1,
             preview: None,
             ocr_drafts: Default::default(),
             ocr_originals: Default::default(),
@@ -249,16 +256,33 @@ impl Session {
         self.page == Page::Hidden && !self.shots.is_empty()
     }
     pub fn active_shot(&self) -> Option<&Shot> {
-        self.shots.last()
+        if self.shots.is_empty() {
+            return None;
+        }
+        let idx = self.active_idx.min(self.shots.len() - 1);
+        self.shots.get(idx)
     }
     pub fn active_shot_mut(&mut self) -> Option<&mut Shot> {
-        self.shots.last_mut()
+        if self.shots.is_empty() {
+            return None;
+        }
+        let idx = self.active_idx.min(self.shots.len() - 1);
+        self.shots.get_mut(idx)
     }
     /// Safely drop any shared `preview` handle before mutating the active `Shot`
-    /// so `Rc::get_mut` can update pixels in-place without cloning 4K buffers.
+    /// so `Arc::get_mut` can update pixels in-place without cloning 4K buffers.
     pub fn mutate_active_shot<R>(&mut self, f: impl FnOnce(&mut Shot) -> R) -> Option<R> {
         self.preview.take();
-        self.shots.last_mut().map(f)
+        self.active_shot_mut().map(f)
+    }
+    pub fn edit_shot(&mut self, idx: usize, from_pair: bool) -> Result<(), String> {
+        if idx >= self.shots.len() {
+            return Ok(());
+        }
+        self.active_idx = idx;
+        self.editing_from_pair = from_pair;
+        self.references = None;
+        self.show(Page::Edit)
     }
     pub fn invalidate_scaled(&self) {
         self.scaled_dirty.set(true);
@@ -348,6 +372,8 @@ impl Session {
         self.down = None;
         self.last_crop = Some(rect);
         self.shots.push(Shot::new(shot));
+        self.active_idx = self.shots.len() - 1;
+        self.editing_from_pair = false;
         self.tool = Tool::Arrow;
         self.show(Page::Edit)?;
         Ok(true)
@@ -442,6 +468,8 @@ impl Session {
             self.input = None;
             self.last_crop = Some(rect);
             self.shots.push(Shot::new(shot));
+            self.active_idx = self.shots.len() - 1;
+            self.editing_from_pair = false;
             self.tool = Tool::Arrow;
             self.show(Page::Edit)?;
         } else if self.page == Page::Inspect {
@@ -600,11 +628,17 @@ impl Session {
                 let Some((a, b)) = self.references.as_ref() else {
                     return Err("미리보기 생성 오류".into());
                 };
-                Some(Arc::new(card_with_layout(
+                let titles = if self.intent == Intent::Compare {
+                    ("비교 대상", "비교 기준")
+                } else {
+                    ("대상 화면", "참고 화면")
+                };
+                Some(Arc::new(card_with_options(
                     a,
                     Some(b),
                     &self.request(),
                     vertical,
+                    titles,
                 )?))
             }
             _ => Some(
@@ -684,7 +718,7 @@ impl Session {
             Action::Redo => self.active_shot().is_some_and(|s| s.can_redo()),
             Action::Format(2) | Action::Format(3) => !self.ocr_drafts[2].is_empty(),
             Action::Highlight | Action::Tolerance | Action::AutoAlign => {
-                self.inspect.as_ref().is_some_and(|i| i.exact)
+                self.inspect.as_ref().is_some_and(Inspect::can_measure)
             }
             _ => true,
         }
@@ -868,16 +902,24 @@ impl Session {
                     ("겹쳐 보기", "O", Some(Icon::Onion), Onion),
                     ("번갈아", "F", Some(Icon::Flicker), Flicker),
                 ];
-                if self.inspect.as_ref().is_some_and(|i| i.exact) {
+                if self
+                    .inspect
+                    .as_ref()
+                    .is_some_and(ici::inspect::Inspect::can_measure)
+                {
                     modes.extend([
                         ("차이 보기", "D", Some(Icon::Diff), Highlight),
                         ("허용차", "T", Some(Icon::Tolerance), Tolerance),
                         ("자동 맞춤", "G", Some(Icon::Align), AutoAlign),
                     ]);
                 }
+                if self.inspect.as_ref().is_some_and(|i| !i.exact) {
+                    modes.push(("공통 영역", "C", Some(Icon::Trim), CommonCrop));
+                }
                 groups.push(modes);
                 groups.push(vec![
                     ("복사", "↵", Some(Icon::Copy), Copy),
+                    ("고정", "P", Some(Icon::Pin), Pin),
                     ("PNG", "S", Some(Icon::Save), Save),
                     ("축 전환", "H", Some(Icon::StackLayout), SplitAxis),
                     ("나란히", "", Some(Icon::Back), Back),

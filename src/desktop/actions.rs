@@ -17,10 +17,10 @@ impl App {
         }
         if let Some(at) = self.delay {
             let rem = at.saturating_duration_since(now).as_millis() as u32;
-            consider(rem.saturating_add(16));
+            consider(rem.min(250).saturating_add(16));
         }
         // Background tasks wake immediately via WM_APP_TASK; timer only guards timeouts.
-        if self.frame.is_some() || self.text.is_some() {
+        if self.frame.is_some() || self.text.is_some() || self.decode.is_some() {
             consider(250);
         }
         soonest
@@ -45,10 +45,57 @@ impl App {
         }
         Ok(())
     }
+    pub(super) fn destroy_countdown(&mut self) {
+        if !self.countdown_hwnd.is_null() {
+            unsafe {
+                if IsWindow(self.countdown_hwnd) != 0 {
+                    DestroyWindow(self.countdown_hwnd);
+                }
+            }
+            self.countdown_hwnd = null_mut();
+        }
+    }
+    fn show_countdown_badge(&mut self, display: Monitor, secs: u32) {
+        if cfg!(test) {
+            return;
+        }
+        self.destroy_countdown();
+        let dpx = |n: i32| ((n as f64 * display.dpi as f64) / 96.0).round() as i32;
+        let w = dpx(76);
+        let h = dpx(44);
+        let x = display.area.right() - w - dpx(24);
+        let y = display.area.y + dpx(24);
+        self.countdown_secs = secs;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                wide("IciPoint").as_ptr(),
+                wide("ici. 대기").as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if !hwnd.is_null() {
+            self.countdown_hwnd = hwnd;
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                invalidate(hwnd);
+            }
+        }
+    }
     pub(super) fn stop_capture(&mut self) {
         if self.waiting() {
             self.frame = None;
             self.delay = None;
+            self.pending_quick = None;
+            self.destroy_countdown();
             let _ = self.sync_timer();
             self.tray
                 .update(false, self.s.pending(), "선택을 취소했습니다.");
@@ -58,16 +105,103 @@ impl App {
         if self.s.page != Page::Hidden || self.waiting() {
             return Ok(());
         }
-        self.delay = Some(Instant::now() + Duration::from_secs(3));
+        let secs = self.config.delay_sec.unwrap_or(3).clamp(1, 10);
+        let display = monitor()?;
+        self.delay = Some(Instant::now() + Duration::from_secs(u64::from(secs)));
         if let Err(e) = self.sync_timer() {
             self.delay = None;
             return Err(e);
         }
+        self.show_countdown_badge(display, secs);
         self.tray.update(
             false,
             self.s.pending(),
-            "3초 후 포인터가 있는 화면을 선택합니다. 단축키나 트레이 클릭으로 취소하세요.",
+            &format!(
+                "{secs}초 후 포인터가 있는 화면을 선택합니다. 단축키나 트레이 클릭으로 취소하세요."
+            ),
         );
+        Ok(())
+    }
+    pub(super) fn start_monitor_capture(
+        &mut self,
+        display: Monitor,
+        auto_crop: Option<Area>,
+    ) -> Result<(), String> {
+        let notify_hwnd = self.hwnd as isize;
+        self.frame = Some(task::Task::start_with_notify(
+            task::TaskKind::Capture,
+            7,
+            move || unsafe {
+                PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+            },
+            move |cancel| {
+                native::capture(display.handle, cancel).map(|image| CaptureFrame {
+                    image,
+                    monitor: display,
+                    auto_crop,
+                })
+            },
+        )?);
+        self.pending_windows = if auto_crop.is_none() {
+            native::visible_windows(display.area, self.hwnd as isize)
+        } else {
+            vec![]
+        };
+        if let Err(e) = self.sync_timer() {
+            self.frame = None;
+            self.pending_windows.clear();
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub(super) fn switch_select_monitor(&mut self) -> Result<(), String> {
+        if self.s.page != Page::Select || self.s.down.is_some() || self.waiting() {
+            return Ok(());
+        }
+        let CaptureOrigin::Monitor(cur_handle) = self.capture_origin else {
+            return Ok(());
+        };
+        let monitors = enum_monitors();
+        if monitors.len() <= 1 {
+            return Ok(());
+        }
+        let cur_idx = monitors
+            .iter()
+            .position(|m| m.handle == cur_handle)
+            .unwrap_or(0);
+        let next_mon = monitors[(cur_idx + 1) % monitors.len()];
+        // Immediately discard the current monitor's full-screen frame before switching.
+        self.s.input = None;
+        self.s.shade.take();
+        self.s.windows.clear();
+        self.s.page = Page::Hidden;
+        self.hidden();
+        self.start_monitor_capture(next_mon, None)
+    }
+    pub(super) fn open_files_async(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() || self.decode.is_some() {
+            return Ok(());
+        }
+        let paths: Vec<PathBuf> = paths.into_iter().take(2).collect();
+        let notify_hwnd = self.hwnd as isize;
+        self.decode = Some(task::Task::start_with_notify(
+            task::TaskKind::Decode,
+            15,
+            move || unsafe {
+                PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+            },
+            move |cancel| {
+                let mut imgs = Vec::with_capacity(paths.len());
+                for path in paths {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("이미지 열기 취소".into());
+                    }
+                    imgs.push(native::read_image_file(&path)?);
+                }
+                Ok(imgs)
+            },
+        )?);
+        let _ = self.sync_timer();
         Ok(())
     }
     pub(super) fn call(&mut self, source: Source) -> Result<(), String> {
@@ -98,47 +232,19 @@ impl App {
             Source::Sample => {
                 self.open(smoke::sample()?, display, vec![], None, CaptureOrigin::Demo)?
             }
-            Source::Monitor | Source::Repeat => {
-                let auto_crop = if matches!(source, Source::Repeat) {
-                    let Some((mon, rect)) = self.last_region else {
-                        return Err("다시 선택할 이전 영역이 없습니다.".into());
-                    };
-                    if mon != display.handle {
-                        return Err(
-                            "포인터를 이전 선택과 같은 모니터에 두고 다시 시도하세요.".into()
-                        );
-                    }
-                    Some(rect)
-                } else {
-                    None
+            Source::Monitor => {
+                self.start_monitor_capture(display, None)?;
+            }
+            Source::Repeat => {
+                let Some((mon_handle, rect)) = self.last_region else {
+                    return Err("다시 선택할 이전 영역이 없습니다.".into());
                 };
-                // Start WGC capture first, then enumerate visible windows while WGC waits
-                // for the next compositor vsync (hides 3-15ms DWM LPC latency completely).
-                let notify_hwnd = self.hwnd as isize;
-                self.frame = Some(task::Task::start_with_notify(
-                    task::TaskKind::Capture,
-                    7,
-                    move || unsafe {
-                        PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
-                    },
-                    move |cancel| {
-                        native::capture(display.handle, cancel).map(|image| CaptureFrame {
-                            image,
-                            monitor: display,
-                            auto_crop,
-                        })
-                    },
-                )?);
-                self.pending_windows = if auto_crop.is_none() {
-                    native::visible_windows(display.area, self.hwnd as isize)
-                } else {
-                    vec![]
-                };
-                if let Err(e) = self.sync_timer() {
-                    self.frame = None;
-                    self.pending_windows.clear();
-                    return Err(e);
-                }
+                // Capture the saved monitor directly regardless of where the cursor currently sits.
+                let target_mon = enum_monitors()
+                    .into_iter()
+                    .find(|m| m.handle == mon_handle)
+                    .ok_or("이전 영역의 모니터를 찾을 수 없습니다. 새로 선택해 주세요.")?;
+                self.start_monitor_capture(target_mon, Some(rect))?;
             }
         }
         Ok(())
@@ -154,9 +260,20 @@ impl App {
             dirty = true;
         }
         if let Some(at) = self.delay {
-            let Some(late) = Instant::now().checked_duration_since(at) else {
+            let now = Instant::now();
+            let Some(late) = now.checked_duration_since(at) else {
+                let rem_secs = (at.saturating_duration_since(now).as_millis() as u32)
+                    .div_ceil(1000)
+                    .max(1);
+                if rem_secs != self.countdown_secs {
+                    self.countdown_secs = rem_secs;
+                    if !self.countdown_hwnd.is_null() {
+                        invalidate(self.countdown_hwnd);
+                    }
+                }
                 return Ok(dirty);
             };
+            self.destroy_countdown();
             if late > Duration::from_secs(1) {
                 self.stop_capture();
                 return Ok(dirty);
@@ -165,6 +282,15 @@ impl App {
             let _ = self.sync_timer();
             self.call(Source::Monitor)?;
             return Ok(true);
+        }
+        if let Some(task) = &self.decode
+            && let Some(result) = task.take()
+        {
+            self.decode = None;
+            let _ = self.sync_timer();
+            let imgs = result?;
+            self.open_decoded_images(imgs)?;
+            dirty = true;
         }
         if let Some(task) = &self.frame {
             let Some(result) = task.take() else {
@@ -299,18 +425,40 @@ impl App {
                 self.tray
                     .update(false, self.s.pending(), "고정 창 클릭 투과를 해제했습니다.");
             }
-            tray::CLEAR_PINS => self.pins.clear(),
+            tray::TOGGLE_PINS => {
+                self.pins_hidden = !self.pins_hidden;
+                let show = !self.pins_hidden;
+                for pin in &self.pins {
+                    pin.set_visible(show);
+                }
+                self.tray.update(
+                    false,
+                    self.s.pending(),
+                    if self.pins_hidden {
+                        "모든 고정 창을 잠시 숨겼습니다."
+                    } else {
+                        "고정 창을 다시 표시했습니다."
+                    },
+                );
+            }
+            tray::CLEAR_PINS => {
+                self.editing_pin = None;
+                self.pins_hidden = false;
+                self.pins.clear();
+            }
             i if i >= tray::KEY => {
                 let idx = (i - tray::KEY) as usize;
                 if !self.tray.set_key(idx) {
                     return Err("이미 사용 중인 단축키입니다.".into());
                 }
                 self.config.shortcut = Some(idx);
+                self.config.hotkey = None;
                 self.save_config();
+                let shortcut_str = self.tray.shortcut().to_string();
                 self.tray.update(
                     false,
                     self.s.pending(),
-                    &format!("화면 선택   {}", self.tray.shortcut()),
+                    &format!("화면 선택   {shortcut_str}"),
                 );
             }
             _ => {}
@@ -364,6 +512,38 @@ impl App {
         self.open_image_arc_directly(std::sync::Arc::new(img), ocr, replace_session)
     }
 
+    pub(super) fn open_decoded_images(&mut self, imgs: Vec<Image>) -> Result<(), String> {
+        let mut iter = imgs.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(());
+        };
+        if let Some(second) = iter.next() {
+            self.finish();
+            self.previous = unsafe { GetForegroundWindow() };
+            let m = monitor()?;
+            self.s.screen = m.area;
+            self.s.scale = Session::compute_scale(m.area, m.dpi);
+            self.s.shots.push(ici::edit::Shot::new(first));
+            self.s.shots.push(ici::edit::Shot::new(second));
+            self.s.active_idx = 1;
+            self.s.show(Page::Pair)?;
+            self.display()?;
+            return Ok(());
+        }
+        if self.s.page == Page::Edit && self.s.shots.len() == 1 {
+            self.s.shots.push(ici::edit::Shot::new(first));
+            self.s.active_idx = 1;
+            if let Err(e) = self.s.show(Page::Pair) {
+                self.s.shots.pop();
+                self.s.active_idx = 0;
+                return Err(e);
+            }
+            self.show_toast("이미지 파일을 B 참고 화면으로 열었습니다.", false);
+            return Ok(());
+        }
+        self.open_image_directly(first, false, true)
+    }
+
     pub(super) fn open_image_arc_directly(
         &mut self,
         img: std::sync::Arc<Image>,
@@ -384,6 +564,8 @@ impl App {
         self.s.screen = m.area;
         self.s.scale = Session::compute_scale(m.area, m.dpi);
         self.s.shots.push(ici::edit::Shot::from_arc(img));
+        self.s.active_idx = self.s.shots.len() - 1;
+        self.s.editing_from_pair = false;
         self.s.tool = ici::edit::Tool::Arrow;
         if let Err(e) = self.s.show(Page::Edit) {
             self.finish();
@@ -411,8 +593,25 @@ impl App {
         self.swatch = None;
         self.capture_origin = origin;
         self.s.begin(img, m.area, m.dpi);
+        self.s.monitor_count = if matches!(origin, CaptureOrigin::Monitor(_)) {
+            enum_monitors().len().max(1)
+        } else {
+            1
+        };
+        if self.s.shots.is_empty() {
+            if let Some(q) = self.pending_quick.take() {
+                self.s.quick = q;
+            } else if let Some(dq) = self.config.default_quick {
+                self.s.quick = match dq {
+                    ici::config::DefaultQuick::Edit => Quick::Edit,
+                    ici::config::DefaultQuick::Copy => Quick::Copy,
+                    ici::config::DefaultQuick::Text => Quick::Text,
+                    ici::config::DefaultQuick::Pin => Quick::Pin,
+                };
+            }
+        }
         self.s.windows = windows;
-        self.s.window_snap = !self.s.windows.is_empty();
+        self.s.window_snap = !self.s.windows.is_empty() && self.config.window_snap.unwrap_or(true);
         let candidate_same = match origin {
             CaptureOrigin::Demo => self.demo_last_crop,
             CaptureOrigin::Monitor(handle) => self
@@ -707,6 +906,8 @@ impl App {
     }
     pub(super) fn finish(&mut self) {
         self.stop_capture();
+        self.decode = None;
+        self.editing_pin = None;
         self.toast_until = None;
         self.practice = false;
         self.capture_origin = CaptureOrigin::None;
@@ -728,6 +929,8 @@ impl App {
         self.swatch = None;
         self.paint_buffer.take();
         self.s.shots.truncate(1);
+        self.s.active_idx = 0;
+        self.s.editing_from_pair = false;
         let m = match monitor() {
             Ok(m) => m,
             Err(e) => {
@@ -772,9 +975,14 @@ impl App {
                 self.s.show(self.back)?
             }
             Page::Select if !self.s.shots.is_empty() => self.resume()?,
+            Page::Edit if self.s.shots.len() == 2 && self.s.editing_from_pair => {
+                self.s.editing_from_pair = false;
+                self.s.references = None;
+                self.s.show(Page::Pair)?
+            }
             Page::Edit if self.s.shots.len() == 2 => self.resume()?,
             Page::Inspect => self.s.show(Page::Pair)?,
-            Page::Pair => self.s.show(Page::Edit)?,
+            Page::Pair => self.s.edit_shot(1, true)?,
             _ => self.finish(),
         }
         Ok(())
@@ -829,6 +1037,30 @@ impl App {
             }
             Highlight => self.s.inspect_set_mode(inspect::InspectMode::Diff, false),
             Tolerance => self.s.inspect_set_mode(inspect::InspectMode::Diff, true),
+            CommonCrop => {
+                let changed = if let Some(view) = &mut self.s.inspect {
+                    let on = view.toggle_common_crop()?;
+                    let pic = view.view();
+                    let (cw, ch) = view.common_dims();
+                    Some((on, pic, cw, ch))
+                } else {
+                    None
+                };
+                if let Some((on, pic, cw, ch)) = changed {
+                    self.s.preview = Some(pic);
+                    self.s.zoom = Default::default();
+                    self.s.invalidate_scaled();
+                    self.s.layout();
+                    self.show_toast(
+                        if on {
+                            format!("공통 영역(좌상단 {cw}×{ch} px) 정밀 대조를 켰습니다.")
+                        } else {
+                            "원본 비율 가운데 정렬 미리보기로 돌아갔습니다.".into()
+                        },
+                        false,
+                    );
+                }
+            }
             Mark(tool) => {
                 if tool == ici::edit::Tool::Mask && self.s.tool == ici::edit::Tool::Mask {
                     self.s.mask_match_bg = !self.s.mask_match_bg;
@@ -1034,7 +1266,11 @@ impl App {
                 self.hide_entry();
                 self.s.show(self.back)?;
             }
-            Accept => self.s.show(Page::Pair)?,
+            Accept => {
+                self.s.editing_from_pair = false;
+                self.s.references = None;
+                self.s.show(Page::Pair)?
+            }
             Swap => {
                 let [a, b] = self.s.shots.as_mut_slice() else {
                     return Ok(());
@@ -1115,7 +1351,11 @@ impl App {
             }
             Save => self.save_current(false),
             Pin => self.add_pin()?,
-            Color => self.copy_color(self.s.page == Page::Edit)?,
+            Color => {
+                let force_rgb =
+                    self.s.page == Page::Edit && unsafe { GetKeyState(VK_SHIFT as _) < 0 };
+                self.copy_color(self.s.page == Page::Edit, force_rgb)?
+            }
             Text => {
                 output::copy_text(self.hwnd, &self.s.request())?;
                 self.finish();
@@ -1126,19 +1366,24 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn copy_color(&mut self, keep_open: bool) -> Result<(), String> {
+    pub(super) fn copy_color(&mut self, keep_open: bool, force_rgb: bool) -> Result<(), String> {
         let Some(rgb) = self.swatch else {
             self.s.hint = "이미지 위에서 C 키를 눌러 색상을 복사하세요.".into();
             return Ok(());
         };
-        let hex = format!("#{rgb:06X}");
-        output::copy_text(self.hwnd, &hex)?;
+        let fmt = if force_rgb {
+            ici::config::ColorFormat::Rgb
+        } else {
+            self.config.color_format.unwrap_or_default()
+        };
+        let text = fmt.format(rgb);
+        output::copy_text(self.hwnd, &text)?;
         if keep_open {
-            self.show_toast(format!("{hex} 색상을 복사했습니다 · 계속 작업"), false);
+            self.show_toast(format!("{text} 색상을 복사했습니다 · 계속 작업"), false);
         } else {
             self.finish();
             self.tray
-                .update(false, false, &format!("{hex} 색상을 복사했습니다."));
+                .update(false, false, &format!("{text} 색상을 복사했습니다."));
         }
         Ok(())
     }

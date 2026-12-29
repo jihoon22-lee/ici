@@ -4,7 +4,9 @@ mod overlay;
 mod select;
 mod surface;
 
-pub use card::{card, card_with_layout, recommend_vertical, render_callout_stamp};
+pub use card::{
+    card, card_with_layout, card_with_options, recommend_vertical, render_callout_stamp,
+};
 pub use ici::theme::*;
 pub use surface::{Surface, thumbnail};
 

@@ -16,6 +16,7 @@ const PIN_EDIT: u32 = 204;
 const PIN_THROUGH: u32 = 205;
 const PIN_COLLAPSE: u32 = 206;
 const PIN_RESET: u32 = 209;
+const PIN_COMPARE_B: u32 = 210;
 const PIN_CLOSE: u32 = 207;
 const PIN_CLOSE_ALL: u32 = 208;
 
@@ -24,6 +25,7 @@ use std::sync::Arc;
 pub struct Pin {
     pub hwnd: HWND,
     pub image: Arc<Image>,
+    pub label: String,
     zoom: f64,
     alpha: u8,
     pub click_through: bool,
@@ -102,20 +104,18 @@ impl Pin {
             let r = Area::new(0, 0, w, h);
             if self.collapsed {
                 buf.rect(r, draw::DOCK, 0);
+                let thumb_sz = dpx(24).min((h - dpx(8)).max(12));
+                let thumb_r = Area::new(dpx(7), (h - thumb_sz) / 2, thumb_sz, thumb_sz);
+                buf.blit(&self.image, thumb_r.fit(self.image.w, self.image.h, 1.0));
                 buf.canvas(|c| {
                     c.stroke_rounded_rect(r, dpx(6) as f32, 1.5, accent, 235);
-                    c.fill_circle(
-                        dpx(16) as f32,
-                        h as f32 * 0.5,
-                        (dpx(4) as f32).max(3.5),
-                        accent,
-                        255,
-                    );
+                    c.stroke_rounded_rect(thumb_r, dpx(4) as f32, 1.0, draw::DOCK_BORDER, 220);
                 });
+                let text_x = thumb_r.right() + dpx(8);
                 buf.text(
-                    Area::new(dpx(26), 0, (w - dpx(32)).max(1), h),
-                    "ici. 고정 · 펼치기",
-                    dpx(13),
+                    Area::new(text_x, 0, (w - text_x - dpx(8)).max(1), h),
+                    &self.label,
+                    dpx(12),
                     true,
                     draw::PAPER,
                     draw::LEFT,
@@ -187,7 +187,7 @@ impl Pin {
         if !self.collapsed {
             self.saved_size = Some((cur.w, cur.h));
             self.collapsed = true;
-            let chip = clamp_to_area(Area::new(cur.x, cur.y, dpx(184), dpx(34)), screen);
+            let chip = clamp_to_area(Area::new(cur.x, cur.y, dpx(216), dpx(36)), screen);
             self.place(chip)
         } else {
             self.collapsed = false;
@@ -198,6 +198,54 @@ impl Pin {
             let restored = clamp_to_area(Area::new(cur.x, cur.y, w, h), screen);
             self.place(restored)
         }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+
+    pub fn nudge(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+            return Ok(());
+        }
+        let screen = self
+            .own_monitor()
+            .map(|(area, _)| area)
+            .or_else(|| monitor().ok().map(|m| m.area))
+            .ok_or("모니터 정보를 읽지 못했습니다.")?;
+        let next = clamp_to_area(
+            Area::new(
+                rect.left + dx,
+                rect.top + dy,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ),
+            screen,
+        );
+        self.place(next)
+    }
+
+    pub fn snap_100(&mut self) -> Result<(), String> {
+        if self.collapsed {
+            return Ok(());
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } == 0 {
+            return Ok(());
+        }
+        let screen = self
+            .own_monitor()
+            .map(|(area, _)| area)
+            .or_else(|| monitor().ok().map(|m| m.area))
+            .ok_or("모니터 정보를 읽지 못했습니다.")?;
+        self.zoom = 1.0;
+        *self.cache.borrow_mut() = None;
+        let target = size(&self.image, screen, 1.0);
+        let placed = clamp_to_area(Area::new(rect.left, rect.top, target.w, target.h), screen);
+        self.place(placed)
     }
 
     pub fn clamp_to_display(&mut self) -> Result<(), String> {
@@ -309,8 +357,9 @@ pub fn popup_menu(hwnd: HWND, collapsed: bool, total_pins: usize) -> u32 {
         append(PIN_SAVE, "PNG 저장…\tCtrl+S", 0);
         append(PIN_OCR, "글자 읽기 (OCR)\tT", 0);
         append(PIN_EDIT, "다시 편집\tE", 0);
+        append(PIN_COMPARE_B, "참고 화면(B)으로 대조\tF", 0);
         append(0, "", MF_SEPARATOR);
-        append(PIN_RESET, "배율·투명도 초기화 (100%)\t가운데 클릭", 0);
+        append(PIN_RESET, "배율·투명도 초기화 (100%)\t1 / 중클릭", 0);
         append(PIN_THROUGH, "클릭 투과 켜기 (트레이에서 해제)", 0);
         append(
             PIN_COLLAPSE,
@@ -345,8 +394,41 @@ pub fn popup_menu(hwnd: HWND, collapsed: bool, total_pins: usize) -> u32 {
 
 impl App {
     pub(super) fn add_pin(&mut self) -> Result<(), String> {
-        let count = self.pins.len();
         let image = self.s.output_arc()?;
+        let label = self
+            .s
+            .active_shot()
+            .map(|s| s.note.trim())
+            .filter(|n| !n.is_empty())
+            .map(|n| n.chars().take(16).collect::<String>())
+            .unwrap_or_else(|| format!("{}×{} px", image.w, image.h));
+        // In-place update when re-editing an existing pin (avoids creating duplicate windows).
+        if let Some(target_hwnd) = self.editing_pin.take()
+            && let Some(idx) = self.pins.iter().position(|p| p.hwnd == target_hwnd)
+        {
+            let other_pixels: usize = self
+                .pins
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != idx)
+                .map(|(_, p)| p.image.pixels.len())
+                .sum();
+            if other_pixels.saturating_add(image.pixels.len()) <= ici::pin_math::PIN_TOTAL_PIXELS {
+                let pin = &mut self.pins[idx];
+                pin.image = image;
+                pin.label = label;
+                *pin.cache.borrow_mut() = None;
+                if !pin.collapsed {
+                    let _ = pin.clamp_to_display();
+                }
+                invalidate(pin.hwnd);
+                self.finish();
+                self.tray
+                    .update(false, false, "기존 고정 창을 편집 내용으로 갱신했습니다.");
+                return Ok(());
+            }
+        }
+        let count = self.pins.len();
         let current_pixels = self
             .pins
             .iter()
@@ -394,6 +476,7 @@ impl App {
         let pin = Pin {
             hwnd,
             image,
+            label,
             zoom,
             alpha: 255,
             click_through: false,
@@ -401,6 +484,7 @@ impl App {
             saved_size: None,
             cache: RefCell::new(None),
         };
+        self.pins_hidden = false;
         self.pins.push(pin);
         if let Err(e) = self.pins.last().expect("just pushed").place(dst) {
             self.pins.pop();
@@ -411,7 +495,7 @@ impl App {
         self.tray.update(
             false,
             false,
-            "휠 확대 · Ctrl+휠 투명도 · 더블클릭 접기 · 우클릭 메뉴 · Esc 닫기",
+            "휠·± 확대 · 방향키 이동 · 1 원본크기 · 더블클릭 접기 · 우클릭 메뉴 · Esc 닫기",
         );
         Ok(())
     }
@@ -441,6 +525,19 @@ impl App {
             PIN_EDIT => {
                 let img = self.pins[idx].image.clone();
                 self.open_image_arc_directly(img, false, true)?;
+                self.editing_pin = Some(hwnd);
+            }
+            PIN_COMPARE_B => {
+                let img = self.pins[idx].image.clone();
+                if self.s.shots.len() == 1 {
+                    self.open_image_arc_directly(img, false, false)?;
+                    if self.s.shots.len() == 2 {
+                        self.s.show(Page::Pair)?;
+                    }
+                } else {
+                    self.open_image_arc_directly(img, false, true)?;
+                    self.act(Action::Reference)?;
+                }
             }
             PIN_RESET => {
                 self.pins[idx].adjust(0, false)?;
@@ -457,9 +554,14 @@ impl App {
                 self.pins[idx].toggle_collapse()?;
             }
             PIN_CLOSE => {
+                if self.editing_pin == Some(hwnd) {
+                    self.editing_pin = None;
+                }
                 self.pins.remove(idx);
             }
             PIN_CLOSE_ALL => {
+                self.editing_pin = None;
+                self.pins_hidden = false;
                 self.pins.clear();
             }
             _ => {}
@@ -478,8 +580,12 @@ impl App {
             return Ok(false);
         };
         let control = unsafe { GetKeyState(VK_CONTROL as _) < 0 };
+        let shift = unsafe { GetKeyState(VK_SHIFT as _) < 0 };
         match msg {
             WM_NCDESTROY => {
+                if self.editing_pin == Some(hwnd) {
+                    self.editing_pin = None;
+                }
                 let mut removed = self.pins.remove(idx);
                 removed.hwnd = null_mut();
                 return Ok(false);
@@ -489,6 +595,9 @@ impl App {
                 invalidate(hwnd);
             }
             WM_CLOSE => {
+                if self.editing_pin == Some(hwnd) {
+                    self.editing_pin = None;
+                }
                 self.pins.remove(idx);
             }
             WM_RBUTTONUP => {
@@ -502,25 +611,54 @@ impl App {
                 self.pins[idx].toggle_collapse()?;
             }
             WM_KEYDOWN => {
-                if lp & (1 << 30) != 0 {
+                let is_arrow = (VK_LEFT..=VK_DOWN).contains(&(wp as u16));
+                if lp & (1 << 30) != 0 && !is_arrow {
                     return Ok(true);
                 }
                 match wp as u16 {
                     VK_ESCAPE => {
+                        if self.editing_pin == Some(hwnd) {
+                            self.editing_pin = None;
+                        }
                         self.pins.remove(idx);
+                    }
+                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                        let step = if shift { 10 } else { 1 };
+                        let (dx, dy) = match wp as u16 {
+                            VK_LEFT => (-step, 0),
+                            VK_RIGHT => (step, 0),
+                            VK_UP => (0, -step),
+                            _ => (0, step),
+                        };
+                        self.pins[idx].nudge(dx, dy)?;
+                    }
+                    0x31 | VK_NUMPAD1 if !control => {
+                        self.pins[idx].snap_100()?;
+                    }
+                    VK_OEM_PLUS | VK_ADD if !control => {
+                        self.pins[idx].adjust(120, false)?;
+                    }
+                    VK_OEM_MINUS | VK_SUBTRACT if !control => {
+                        self.pins[idx].adjust(-120, false)?;
                     }
                     0x53 if control => self.pin_action_by_hwnd(hwnd, PIN_SAVE)?,
                     0x43 if control => self.pin_action_by_hwnd(hwnd, PIN_COPY)?,
                     0x54 if !control => self.pin_action_by_hwnd(hwnd, PIN_OCR)?,
                     0x45 if !control => self.pin_action_by_hwnd(hwnd, PIN_EDIT)?,
+                    0x46 if !control => self.pin_action_by_hwnd(hwnd, PIN_COMPARE_B)?,
                     0x43 if !control => {
                         if let Some(rgb) = self.pins[idx].sample_cursor_rgb() {
-                            let hex = format!("#{rgb:06X}");
-                            output::copy_text(self.hwnd, &hex)?;
+                            let fmt = if shift {
+                                ici::config::ColorFormat::Rgb
+                            } else {
+                                self.config.color_format.unwrap_or_default()
+                            };
+                            let text = fmt.format(rgb);
+                            output::copy_text(self.hwnd, &text)?;
                             self.tray.update(
                                 false,
                                 self.s.pending(),
-                                &format!("{hex} 색상을 복사했습니다."),
+                                &format!("{text} 색상을 복사했습니다."),
                             );
                         }
                     }
