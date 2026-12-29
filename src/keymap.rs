@@ -43,8 +43,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Select,
-        keycap: "G / Q",
-        desc: "같은 위치 재선택 · A와 같은 크기 틀",
+        keycap: "G / Q / M",
+        desc: "같은 위치 · A와 같은 크기 · 다른 모니터 전환",
     },
     HelpEntry {
         page: PageKind::Select,
@@ -54,8 +54,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     // Edit
     HelpEntry {
         page: PageKind::Edit,
-        keycap: "E",
-        desc: "개별 표시 선택 · 이동 · 삭제(Delete)",
+        keycap: "E / ^D",
+        desc: "표시 선택·크기조절·재편집 · 복제 · 삭제(Del)",
     },
     HelpEntry {
         page: PageKind::Edit,
@@ -127,13 +127,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Pair,
-        keycap: "X / T / D",
-        desc: "A↔B 바꾸기 · 요청 문장 복사 · 정밀 대조",
+        keycap: "A / B / X",
+        desc: "A·B 바로 편집 · A↔B 순서 바꾸기",
     },
     HelpEntry {
         page: PageKind::Pair,
-        keycap: "M / Enter",
-        desc: "하단 메모 · 카드 복사 (Shift 유지)",
+        keycap: "T / D / M",
+        desc: "요청 문장 복사 · 정밀 대조 · 하단 메모",
     },
     // Inspect
     HelpEntry {
@@ -148,8 +148,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Inspect,
-        keycap: "G / Alt+방향키",
-        desc: "자동 위치 맞춤 · 1px 수동 정렬 (Shift+G 원복)",
+        keycap: "Tab / C / P",
+        desc: "변경 영역 이동 · 공통 영역 대조 · 화면 고정",
+    },
+    HelpEntry {
+        page: PageKind::Inspect,
+        keycap: "G / Shift+C",
+        desc: "자동 맞춤(±32px) · Alt+방향키 · 차이 요약 복사",
     },
     HelpEntry {
         page: PageKind::Inspect,
@@ -169,8 +174,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Pin,
-        keycap: "T / E / Esc",
-        desc: "글자 읽기 · 다시 편집 · 고정 창 닫기",
+        keycap: "방향키 / 1 / ±",
+        desc: "1px 이동(Shift 10px) · 100% 복원 · 확대·축소",
+    },
+    HelpEntry {
+        page: PageKind::Pin,
+        keycap: "T / E / F / Esc",
+        desc: "글자 읽기 · 다시 편집 · B 대조 · 창 닫기",
     },
 ];
 

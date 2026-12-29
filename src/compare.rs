@@ -2,15 +2,17 @@
 //! Layout and display scaling are deliberately outside these calculations.
 use crate::image::{Area, Image};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difference {
     pub changed: usize,
     pub total: usize,
     pub bounds: Option<Area>,
+    /// Connected-component changed regions (up to 32, sorted top-to-bottom, left-to-right).
+    pub regions: Vec<Area>,
 }
 
 impl Difference {
-    pub fn percent(self) -> f64 {
+    pub fn percent(&self) -> f64 {
         if self.total == 0 {
             return 0.0;
         }
@@ -52,6 +54,7 @@ pub fn highlight_offset(
                 changed: 0,
                 total: 0,
                 bounds: None,
+                regions: Vec::new(),
             },
         ));
     }
@@ -61,8 +64,14 @@ pub fn highlight_offset(
     let (mut left, mut right, mut top, mut bottom) = (a.w, 0, a.h, 0);
     let mut changed = 0usize;
     let total = span * (y1 - y0) as usize;
+    // 8×8 tile grid for fast O(tiles) connected-component diff clustering.
+    const TILE: i32 = 8;
+    let tw = ((a.w + TILE - 1) / TILE).max(1) as usize;
+    let th = ((a.h + TILE - 1) / TILE).max(1) as usize;
+    let mut dirty_tiles = vec![0u8; tw * th];
     for y in y0..y1 {
         let by = y - dy;
+        let ty = (y / TILE) as usize * tw;
         let row_a = &a.pixels[(y * a.w) as usize + x0u..(y * a.w) as usize + x0u + span];
         let row_b = &b.pixels[(by * b.w) as usize + bx0..(by * b.w) as usize + bx0 + span];
         let dest = &mut img.pixels[(y * a.w) as usize + x0u..(y * a.w) as usize + x0u + span];
@@ -84,6 +93,7 @@ pub fn highlight_offset(
             if delta > tolerance {
                 let x = x0 + i as i32;
                 changed += 1;
+                dirty_tiles[ty + (x / TILE) as usize] = 1;
                 if row_right == 0 {
                     row_left = x;
                 }
@@ -115,14 +125,83 @@ pub fn highlight_offset(
         }
     }
     let bounds = (changed != 0).then(|| Area::new(left, top, right - left, bottom - top));
+    let regions = if changed != 0 {
+        extract_tile_clusters(
+            &mut dirty_tiles,
+            tw,
+            th,
+            TILE,
+            Area::new(x0, y0, x1 - x0, y1 - y0),
+        )
+    } else {
+        Vec::new()
+    };
     Ok((
         img,
         Difference {
             changed,
             total,
             bounds,
+            regions,
         },
     ))
+}
+
+fn extract_tile_clusters(
+    dirty: &mut [u8],
+    tw: usize,
+    th: usize,
+    tile: i32,
+    clip: Area,
+) -> Vec<Area> {
+    let mut regions = Vec::new();
+    let mut queue = Vec::new();
+    for sy in 0..th {
+        for sx in 0..tw {
+            let start = sy * tw + sx;
+            if dirty[start] == 0 {
+                continue;
+            }
+            dirty[start] = 0;
+            queue.clear();
+            queue.push((sx, sy));
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
+            let mut head = 0;
+            while head < queue.len() {
+                let (cx, cy) = queue[head];
+                head += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+                let y0 = cy.saturating_sub(1);
+                let y1 = (cy + 1).min(th - 1);
+                let x0 = cx.saturating_sub(1);
+                let x1 = (cx + 1).min(tw - 1);
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let idx = ny * tw + nx;
+                        if dirty[idx] != 0 {
+                            dirty[idx] = 0;
+                            queue.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            let raw = Area::new(
+                min_x as i32 * tile,
+                min_y as i32 * tile,
+                (max_x - min_x + 1) as i32 * tile,
+                (max_y - min_y + 1) as i32 * tile,
+            );
+            if let Some(area) = raw.clip(clip) {
+                regions.push(area);
+            }
+        }
+    }
+    regions.sort_by_key(|r| (r.y, r.x));
+    regions.truncate(32);
+    regions
 }
 
 /// Shift image `src` by `(dx, dy)` onto a solid background (for Flicker & Split alignment).
@@ -392,5 +471,18 @@ mod tests {
         );
         assert_eq!(wipe(&a, &b, -1).unwrap().pixels, b.pixels);
         assert_eq!(wipe(&a, &b, 8).unwrap().pixels, a.pixels);
+    }
+
+    #[test]
+    fn clusters_separate_diff_regions_in_reading_order() {
+        let a = Image::new(120, 96, 0xf0f0f0).unwrap();
+        let mut b = a.clone();
+        b.fill(Area::new(80, 64, 16, 12), 0x112233);
+        b.fill(Area::new(8, 8, 14, 10), 0x445566);
+        let (_, diff) = highlight(&a, &b, 0).unwrap();
+        assert_eq!(diff.regions.len(), 2);
+        assert!(diff.regions[0].y < diff.regions[1].y);
+        assert!(diff.regions[0].contains(crate::image::Point::new(12, 12)));
+        assert!(diff.regions[1].contains(crate::image::Point::new(86, 68)));
     }
 }
