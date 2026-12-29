@@ -246,9 +246,7 @@ fn repeat_edits(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let user_after = count(GR_USEROBJECTS);
     fs::write(
         path.join("resources.txt"),
-        format!(
-            "cycles=100\ngdi_before={gdi_before}\ngdi_after={gdi_after}\nuser_before={user_before}\nuser_after={user_after}\n"
-        ),
+        format!("cycles=100\ngdi={gdi_before}->{gdi_after}\nuser={user_before}->{user_after}\n"),
     )?;
     if gdi_after > gdi_before + 4 {
         return Err("GDI handles retained after 100 edit cycles".into());

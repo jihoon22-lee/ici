@@ -30,3 +30,8 @@ windows = { version = "=0.62.2", features = [
 strip = true
 opt-level = 3
 lto = "thin"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "deny"
+todo = "deny"

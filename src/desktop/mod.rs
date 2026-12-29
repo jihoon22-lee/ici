@@ -1,12 +1,10 @@
 mod actions;
 mod draw;
-mod inspect;
 mod native;
 mod output;
 mod pin;
 mod session;
 mod smoke;
-mod task;
 #[cfg(test)]
 mod timings;
 mod tray;
@@ -17,6 +15,7 @@ mod zoom;
 use ici::{
     edit::Intent,
     image::{Area, Image, Point},
+    inspect, keymap, task,
 };
 use session::{Action, Page, Quick, Session};
 use std::{
@@ -265,11 +264,7 @@ impl App {
             return;
         }
         self.pending_modal = Some(Modal::HelpBox {
-            text: format!(
-                "ici. Just point.   v{}\n\n{}    포인터가 있는 화면에서 선택\nW 창 자동 스냅    Tab / 1~4 즉시 복사 · 글자 · 고정\n드래그 중 Space 상자 이동    Shift 정사각형    L 확대경    C 색상\n\nEnter 복사    S PNG 저장    P 고정(우클릭 메뉴 · 더블클릭 접기)\nT 글자 읽기    Ctrl+1 / 2 / 3 / 4 원문 · 한 줄 · TSV · Markdown\n휠 확대    가운데 드래그 이동    0 전체 보기    F1 인라인 단축키\nE 선택·이동·삭제    A 화살표    B 강조    H 형광펜    R 가림\nN 번호    K 말풍선    G 픽셀 측정    X 자르기    V 색    W 굵기\nZ 되돌리기    Y 다시 실행    M 메모    Ctrl+Enter 입력 확정\n\nF 참고 화면    Ctrl+V 클립보드 B    G 같은 위치    Q 같은 크기\nL 가로/세로 카드    D 대조(분할 · O 겹침 · F 번갈아 · G 자동맞춤 · Space 차이)\nEsc 이전 단계 또는 취소\n\n트레이의 ‘샘플로 연습’은 실제 화면을 읽지 않습니다.",
-                env!("CARGO_PKG_VERSION"),
-                self.tray.shortcut()
-            ),
+            text: keymap::tray_help_text(env!("CARGO_PKG_VERSION"), self.tray.shortcut()),
         });
     }
     fn present(&self, hwnd: HWND, dc: HDC) {
@@ -770,7 +765,7 @@ impl App {
                     }
                     return Ok(());
                 }
-                VK_SPACE | 0x44 => {
+                VK_SPACE => {
                     if let Some(mode) = self.s.inspect.as_ref().map(|v| v.mode) {
                         let next = match mode {
                             inspect::InspectMode::Flicker => inspect::InspectMode::Flicker,
@@ -781,6 +776,18 @@ impl App {
                     }
                     return Ok(());
                 }
+                0x44 => {
+                    self.s.inspect_set_mode(inspect::InspectMode::Diff, false);
+                    return Ok(());
+                }
+                0x56 => {
+                    self.s.inspect_set_mode(inspect::InspectMode::Split, false);
+                    return Ok(());
+                }
+                0x54 => {
+                    self.s.inspect_set_mode(inspect::InspectMode::Diff, true);
+                    return Ok(());
+                }
                 0x4f => {
                     self.s.inspect_set_mode(inspect::InspectMode::Onion, false);
                     return Ok(());
@@ -788,6 +795,16 @@ impl App {
                 0x46 => {
                     self.s
                         .inspect_set_mode(inspect::InspectMode::Flicker, false);
+                    return Ok(());
+                }
+                0x47 if shift => {
+                    if let Some(view) = &mut self.s.inspect
+                        && view.reset_offset().is_ok()
+                    {
+                        self.s.preview = Some(view.view());
+                        self.s.scaled.take();
+                        self.show_toast("픽셀 정렬을 (0, 0)으로 초기화했습니다.", false);
+                    }
                     return Ok(());
                 }
                 0x47 => return self.act(Action::AutoAlign),
@@ -1489,6 +1506,7 @@ fn launch(demo: bool) -> Result<(), String> {
         if let Some(app) = APP.with(|s| s.take()) {
             destroy_app(app);
         }
+        task::drain_all(Duration::from_millis(300));
         if let Some(e) = loop_err {
             return Err(e);
         }

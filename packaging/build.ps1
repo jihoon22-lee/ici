@@ -9,12 +9,14 @@ if (Test-Path $Out) { throw "Use an unused output directory: $Out" }
 $stage = (New-Item -ItemType Directory -Path "$Out\portable" -Force).FullName
 $dest = (Resolve-Path $Out).Path
 Copy-Item -LiteralPath $Binary -Destination "$stage\ici.exe"
-Copy-Item README.md, PRODUCT.md, CHANGELOG.md -Destination $stage
+Copy-Item README.md, PRODUCT.md, CHANGELOG.md, LICENSE -Destination $stage
 Copy-Item -LiteralPath docs -Destination "$stage\docs" -Recurse
-$meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
+$metaObj = $meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
 if ($LASTEXITCODE) { throw "Cargo metadata failed" }
-$packages = ($meta | ConvertFrom-Json).packages
-$version = ($packages | Where-Object { $_.name -eq 'ici' -and !$_.source }).version
+$metaJson = $metaObj | ConvertFrom-Json
+$packages = $metaJson.packages
+$rootPkg = $packages | Where-Object { $_.name -eq 'ici' -and !$_.source }
+$version = $rootPkg.version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing package version' }
 $prefix = Join-Path $dest "ici-v$version-windows-x64"
 $fileInfo = (Get-Item -LiteralPath "$stage\ici.exe").VersionInfo
@@ -22,7 +24,22 @@ if ($fileInfo.ProductVersion -ne $version -or $fileInfo.FileVersion -ne $version
     $fileInfo.ProductName -ne 'ici. Just point.') { throw "Unexpected Windows resource: $fileInfo" }
 [xml]$appx = Get-Content -LiteralPath "$PSScriptRoot\AppxManifest.xml" -Raw
 if ($appx.Package.Identity.Version -ne "$version.0") { throw 'MSIX version differs from Cargo' }
-$deps = $packages | Where-Object source | Sort-Object name,version
+# Collect only runtime/build dependencies from the resolved dependency graph (exclude dev-only crates).
+$nodeById = @{}
+foreach ($node in $metaJson.resolve.nodes) { $nodeById[$node.id] = $node }
+$visited = [System.Collections.Generic.HashSet[string]]::new()
+$queue = [System.Collections.Generic.Queue[string]]::new()
+$queue.Enqueue($rootPkg.id)
+while ($queue.Count -gt 0) {
+    $curId = $queue.Dequeue()
+    if (!$visited.Add($curId)) { continue }
+    $node = $nodeById[$curId]
+    foreach ($dep in $node.deps) {
+        $isNonDev = $dep.dep_kinds | Where-Object { $_.kind -ne 'dev' }
+        if ($isNonDev) { $queue.Enqueue($dep.pkg) }
+    }
+}
+$deps = $packages | Where-Object { $_.source -and $visited.Contains($_.id) } | Sort-Object name,version
 $notices = "$stage\licenses"
 New-Item -Type Directory -Path $notices | Out-Null
 foreach ($pkg in $deps) {
@@ -85,6 +102,11 @@ foreach ($sample in 'select.png','edit.png','preview.png','split.png','differenc
     }
 }
 if ((Get-Content "$unpack\smoke\version.txt" -Raw).Trim() -ne $version) { throw 'Packaged self-test version mismatch' }
+if (!(Test-Path "$unpack\smoke\resources.txt")) { throw 'Missing smoke resource leak report' }
+$resText = Get-Content "$unpack\smoke\resources.txt" -Raw
+if ($resText -notmatch 'gdi=\d+->\d+' -or $resText -notmatch 'user=\d+->\d+') {
+    throw "Unexpected smoke resources report: $resText"
+}
 Move-Item -LiteralPath "$unpack\smoke" -Destination "$dest\smoke"
 Remove-Item -LiteralPath $unpack -Force -Recurse
 Get-ChildItem -Path "$prefix*" -File | ForEach-Object {

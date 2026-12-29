@@ -136,6 +136,135 @@ impl Image {
             }
         }
     }
+
+    /// Resample `src_rect` from `self` into `dst` (same pixel count as `dst.w * dst.h`).
+    /// Uses fast separable box/area averaging when downscaling and bilinear filtering when
+    /// upscaling, with zero intermediate full-image allocations.
+    pub fn resample_into(&self, src_rect: Area, dst: &mut Image) {
+        let Some(sr) = self.bounds().clip(src_rect) else {
+            return;
+        };
+        if dst.w <= 0 || dst.h <= 0 {
+            return;
+        }
+        if sr.w == dst.w && sr.h == dst.h {
+            let len = dst.w as usize;
+            for y in 0..dst.h as usize {
+                let s_at = (sr.y as usize + y) * self.w as usize + sr.x as usize;
+                let d_at = y * len;
+                dst.pixels[d_at..d_at + len].copy_from_slice(&self.pixels[s_at..s_at + len]);
+            }
+            return;
+        }
+        let sw = self.w as usize;
+        let dw = dst.w as usize;
+        let dh = dst.h as usize;
+        if sr.w >= dst.w && sr.h >= dst.h {
+            // Area/box average for crisp downscaling without aliasing shimmer.
+            let srw = sr.w as u64;
+            let srh = sr.h as u64;
+            let dw64 = dst.w as u64;
+            let dh64 = dst.h as u64;
+            for dy in 0..dh {
+                let sy0 = sr.y as usize + ((dy as u64 * srh) / dh64) as usize;
+                let sy1 = (sr.y as usize + (((dy as u64 + 1) * srh).div_ceil(dh64)) as usize)
+                    .min(sr.bottom() as usize)
+                    .max(sy0 + 1);
+                let out_row = &mut dst.pixels[dy * dw..(dy + 1) * dw];
+                for (dx, out_px) in out_row.iter_mut().enumerate() {
+                    let sx0 = sr.x as usize + ((dx as u64 * srw) / dw64) as usize;
+                    let sx1 = (sr.x as usize + (((dx as u64 + 1) * srw).div_ceil(dw64)) as usize)
+                        .min(sr.right() as usize)
+                        .max(sx0 + 1);
+                    let mut r_sum = 0u32;
+                    let mut g_sum = 0u32;
+                    let mut b_sum = 0u32;
+                    let count = ((sy1 - sy0) * (sx1 - sx0)) as u32;
+                    for sy in sy0..sy1 {
+                        let row = &self.pixels[sy * sw + sx0..sy * sw + sx1];
+                        for &px in row {
+                            r_sum += (px >> 16) & 0xff;
+                            g_sum += (px >> 8) & 0xff;
+                            b_sum += px & 0xff;
+                        }
+                    }
+                    let half = count / 2;
+                    let r = (r_sum + half) / count;
+                    let g = (g_sum + half) / count;
+                    let b = (b_sum + half) / count;
+                    *out_px = 0xff000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+        } else {
+            // Fixed-point 8-bit bilinear interpolation for smooth magnification/mixed scaling.
+            let x_scale = ((sr.w as i64) << 16) / dst.w as i64;
+            let y_scale = ((sr.h as i64) << 16) / dst.h as i64;
+            let max_sx = (sr.right() - 1) as usize;
+            let max_sy = (sr.bottom() - 1) as usize;
+            let min_sx = sr.x as usize;
+            let min_sy = sr.y as usize;
+            for dy in 0..dh {
+                let fy = ((dy as i64 * y_scale) + (y_scale >> 1) - 32768).max(0);
+                let sy0 = (min_sy + (fy >> 16) as usize).min(max_sy);
+                let sy1 = (sy0 + 1).min(max_sy);
+                let wy = ((fy >> 8) & 0xff) as u32;
+                let iwy = 256 - wy;
+                let row0 = &self.pixels[sy0 * sw..(sy0 + 1) * sw];
+                let row1 = &self.pixels[sy1 * sw..(sy1 + 1) * sw];
+                let out_row = &mut dst.pixels[dy * dw..(dy + 1) * dw];
+                for (dx, out_px) in out_row.iter_mut().enumerate() {
+                    let fx = ((dx as i64 * x_scale) + (x_scale >> 1) - 32768).max(0);
+                    let sx0 = (min_sx + (fx >> 16) as usize).min(max_sx);
+                    let sx1 = (sx0 + 1).min(max_sx);
+                    let wx = ((fx >> 8) & 0xff) as u32;
+                    let iwx = 256 - wx;
+                    let p00 = row0[sx0];
+                    let p10 = row0[sx1];
+                    let p01 = row1[sx0];
+                    let p11 = row1[sx1];
+                    let w00 = iwx * iwy;
+                    let w10 = wx * iwy;
+                    let w01 = iwx * wy;
+                    let w11 = wx * wy;
+                    let r = (((p00 >> 16) & 0xff) * w00
+                        + ((p10 >> 16) & 0xff) * w10
+                        + ((p01 >> 16) & 0xff) * w01
+                        + ((p11 >> 16) & 0xff) * w11
+                        + 32768)
+                        >> 16;
+                    let g = (((p00 >> 8) & 0xff) * w00
+                        + ((p10 >> 8) & 0xff) * w10
+                        + ((p01 >> 8) & 0xff) * w01
+                        + ((p11 >> 8) & 0xff) * w11
+                        + 32768)
+                        >> 16;
+                    let b = ((p00 & 0xff) * w00
+                        + (p10 & 0xff) * w10
+                        + (p01 & 0xff) * w01
+                        + (p11 & 0xff) * w11
+                        + 32768)
+                        >> 16;
+                    *out_px = 0xff000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+
+    /// Place `self` aspect-fitted and centered onto a `w x h` opaque background.
+    pub fn fit_on_bg(&self, w: i32, h: i32, bg: u32) -> Result<Self, String> {
+        let mut out = Self::new(w, h, bg)?;
+        let fit = Area::new(0, 0, w, h).fit(self.w, self.h, 1.0);
+        let mut scaled = Self::new(fit.w, fit.h, bg)?;
+        self.resample_into(self.bounds(), &mut scaled);
+        let dst_w = w as usize;
+        let fw = fit.w as usize;
+        for y in 0..fit.h as usize {
+            let s_at = y * fw;
+            let d_at = (fit.y as usize + y) * dst_w + fit.x as usize;
+            out.pixels[d_at..d_at + fw].copy_from_slice(&scaled.pixels[s_at..s_at + fw]);
+        }
+        Ok(out)
+    }
     pub fn read_png(source: impl BufRead + Seek) -> Result<Self, String> {
         // Match ici's 36M pixel cap (up to 36M * 4B = 144 MiB RGBA plus decoder overhead).
         let limits = png::Limits {
@@ -656,5 +785,51 @@ mod tests {
         assert_eq!((decoded.w, decoded.h), (6000, 4000));
         assert_eq!(decoded.pixels[0], 0xff224466);
         assert_eq!(*decoded.pixels.last().unwrap(), 0xff224466);
+    }
+
+    #[test]
+    fn fuzz_style_read_dib_never_panics_on_hostile_bytes() {
+        let mut seed = 0x517cc1b727220a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // 2,000 deterministic pseudo-random + crafted boundary DIB payloads.
+        for i in 0..2000 {
+            let len = (next() % 220) as usize;
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = (next() & 0xff) as u8;
+            }
+            if i % 4 == 0 && len >= 40 {
+                let hdr_size = [0u32, 39, 40, 52, 56, 108, 124, u32::MAX][(i / 4) % 8];
+                let w = [i32::MIN, -1, 0, 1, 16, 32768, 32769][(i / 4) % 7];
+                let h = [i32::MIN, -1, 0, 1, -16, 32768, 32769][(i / 4) % 7];
+                let bpp = [0u16, 1, 8, 16, 24, 32, 64][(i / 4) % 7];
+                let comp = [0u32, 1, 3, 6, 99][(i / 4) % 5];
+                let clr = [0u32, 1, 65536, 65537, u32::MAX][(i / 4) % 5];
+                buf[0..4].copy_from_slice(&hdr_size.to_le_bytes());
+                buf[4..8].copy_from_slice(&w.to_le_bytes());
+                buf[8..12].copy_from_slice(&h.to_le_bytes());
+                buf[12..14].copy_from_slice(&1u16.to_le_bytes());
+                buf[14..16].copy_from_slice(&bpp.to_le_bytes());
+                buf[16..20].copy_from_slice(&comp.to_le_bytes());
+                buf[32..36].copy_from_slice(&clr.to_le_bytes());
+            }
+            let _ = Image::read_dib(&buf);
+        }
+    }
+
+    #[test]
+    fn resample_and_fit_on_bg_preserve_solid_colors_and_letterbox() {
+        let src = Image::new(20, 10, 0x336699).unwrap();
+        let fitted = src.fit_on_bg(10, 10, 0x14171e).unwrap();
+        assert_eq!(fitted.pixel(Point::new(0, 0)), Some(0x14171e));
+        assert_eq!(fitted.pixel(Point::new(5, 5)), Some(0x336699));
+        let mut up = Image::new(40, 20, 0).unwrap();
+        src.resample_into(src.bounds(), &mut up);
+        assert!(up.pixels.iter().all(|&p| p == 0xff336699));
     }
 }

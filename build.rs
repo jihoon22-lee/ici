@@ -18,19 +18,23 @@ fn main() {
     if !cfg!(windows) && env::var_os("ICI_RC").is_none() {
         return;
     }
-    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let version = env!("CARGO_PKG_VERSION");
-    let numeric = version.split('-').next().unwrap().replace('.', ",");
+    let numeric = version
+        .split('-')
+        .next()
+        .expect("CARGO_PKG_VERSION is non-empty")
+        .replace('.', ",");
     let rc = include_str!("packaging/ici.rc")
         .replace("$VERSION", version)
         .replace("$NUMERIC", &numeric);
-    fs::write(dir.join("ici.rc"), rc).unwrap();
+    fs::write(dir.join("ici.rc"), rc).expect("write generated ici.rc");
     fs::write(
         dir.join("ici.manifest"),
         include_str!("packaging/ici.manifest"),
     )
-    .unwrap();
-    fs::write(dir.join("ici.ico"), icon()).unwrap();
+    .expect("write ici.manifest");
+    fs::write(dir.join("ici.ico"), icon()).expect("write generated ici.ico");
     let compiler = env::var_os("ICI_RC")
         .map(PathBuf::from)
         .or_else(sdk)

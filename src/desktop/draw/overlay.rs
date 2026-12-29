@@ -1,14 +1,14 @@
 //! Live overlay renderer for Edit, Pair, Inspect, OCR, Note, Callout, and inline F1 help.
-use super::super::{
-    inspect::InspectMode,
-    session::{Action, Page, Session},
-};
+use super::super::session::{Action, Page, Session};
 use super::{
     BG, BTN, BTN_ACTIVE, BTN_DISABLED, BTN_HOVER, CENTER, DANGER, DISABLED_FG, DOCK, DOCK_BORDER,
     ENTRY_BG, INK, KEYCAP_BG, KEYCAP_FG, LEFT, MINT, MINT_HOVER, MUTED, PAPER, RIGHT, Surface,
     surface::resize,
 };
-use ici::image::{Area, Point};
+use ici::{
+    image::{Area, Point},
+    inspect::InspectMode,
+};
 use windows_sys::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC};
 
 const HELP_LEFT: [(&str, &str); 10] = [

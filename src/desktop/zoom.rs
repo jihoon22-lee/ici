@@ -1,35 +1,8 @@
-//! Editing magnifies a viewport within the selection. Store every annotation
-//! in source coordinates so a change of zoom never changes the exported area.
+//! Session-level zoom adapter delegating pure viewport math to `ici::zoom::Zoom`.
 use super::session::{Page, Session};
-use ici::image::{Area, Point};
+use ici::image::Point;
+pub use ici::zoom::Zoom;
 
-#[derive(Default)]
-pub struct Zoom {
-    pub level: u32,
-    pub pan: Option<(Point, Area)>,
-    source: Area,
-    bounds: Area,
-}
-
-impl Zoom {
-    pub fn reset_if_changed(&mut self, bounds: Area) {
-        if self.bounds != bounds {
-            *self = Self::default();
-        }
-    }
-    pub fn source(&self, full: Area) -> Area {
-        if self.level == 0 { full } else { self.source }
-    }
-    pub fn map(&self, view: Area, full: Area, p: Point) -> Point {
-        let r = self.source(full);
-        let q = view.map(p, r.w, r.h);
-        Point::new(q.x + r.x, q.y + r.y)
-    }
-    fn place(&mut self, x: i32, y: i32) {
-        self.source.x = x.clamp(0, self.bounds.w - self.source.w);
-        self.source.y = y.clamp(0, self.bounds.h - self.source.h);
-    }
-}
 impl Session {
     pub fn magnify(&mut self, delta: i32, at: Point) {
         if !matches!(self.page, Page::Edit | Page::Inspect)
@@ -41,27 +14,9 @@ impl Session {
         let Some(pic) = self.preview.as_ref() else {
             return;
         };
-        let level = if delta == 0 {
-            0
-        } else {
-            (self.zoom.level as i32 + delta.signum()).clamp(0, 3) as u32
-        };
-        if level == self.zoom.level {
+        if !self.zoom.magnify(self.view, pic.bounds(), delta, at) {
             return;
         }
-        let at = if self.view.contains(at) {
-            at
-        } else {
-            Point::new(self.view.x + self.view.w / 2, self.view.y + self.view.h / 2)
-        };
-        let anchor = self.zoom.map(self.view, pic.bounds(), at);
-        self.zoom.level = level;
-        self.zoom.bounds = pic.bounds();
-        let w = (pic.w >> level).max(1);
-        let h = (pic.h >> level).max(1);
-        let origin = self.view.map(at, w, h);
-        self.zoom.source = Area::new(0, 0, w, h);
-        self.zoom.place(anchor.x - origin.x, anchor.y - origin.y);
         self.scaled.take();
         if let Some(view) = &mut self.inspect {
             view.right_preview.take();
@@ -69,23 +24,16 @@ impl Session {
         self.hint.clear();
     }
     pub fn begin_pan(&mut self, at: Point) -> bool {
-        if self.zoom.level == 0 || self.down.is_some() || !self.view.contains(at) {
+        if self.down.is_some() {
             return false;
         }
-        self.zoom.pan = Some((at, self.zoom.source));
-        true
+        self.zoom.begin_pan(self.view, at)
     }
     pub fn pan_to(&mut self, p: Point) {
-        if let Some((start, r)) = self.zoom.pan {
-            let dx = ((start.x - p.x) as i64 * r.w as i64 / self.view.w.max(1) as i64) as i32;
-            let dy = ((start.y - p.y) as i64 * r.h as i64 / self.view.h.max(1) as i64) as i32;
-            let old = self.zoom.source;
-            self.zoom.place(r.x + dx, r.y + dy);
-            if old != self.zoom.source {
-                self.scaled.take();
-                if let Some(view) = &mut self.inspect {
-                    view.right_preview.take();
-                }
+        if self.zoom.pan_to(self.view, p) {
+            self.scaled.take();
+            if let Some(view) = &mut self.inspect {
+                view.right_preview.take();
             }
         }
     }
@@ -96,7 +44,7 @@ mod tests {
     use super::*;
     use ici::{
         edit::{Shot, Tool},
-        image::Image,
+        image::{Area, Image},
     };
     #[test]
     fn zoom_keeps_pixel_under_pointer_and_export_stays_full_resolution() {

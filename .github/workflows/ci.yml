@@ -8,6 +8,28 @@ on:
 permissions:
   contents: read
 jobs:
+  linux:
+    name: Lint & Cross-Platform Lib
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: 2
+      RUST_TEST_THREADS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Verify version sync across Cargo, MSIX, README, and CHANGELOG
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          grep -q "Version=\"${ver}.0\"" packaging/AppxManifest.xml
+          grep -q "ici-v${ver}-windows-x64.zip" README.md
+          grep -q "^## ${ver} " CHANGELOG.md
   windows:
     name: Merge Gate
     runs-on: windows-2025
@@ -20,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
