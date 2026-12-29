@@ -243,10 +243,13 @@ fn pair_direct_edit_swap_layout_and_inspect_modes() {
         t.key(VK_RETURN);
         assert_eq!(t.page(), Page::Pair);
 
-        // Direct A editing from Pair and return on Enter.
+        // Direct A editing from Pair returns to Pair on Enter or Esc.
         t.key(b'A' as u16);
         assert_eq!(t.page(), Page::Edit);
         with_app(|a| assert_eq!(a.s.active_idx, 0));
+        t.key(VK_ESCAPE);
+        assert_eq!(t.page(), Page::Pair);
+        t.key(b'A' as u16);
         t.key(VK_RETURN);
         assert_eq!(t.page(), Page::Pair);
 
@@ -290,7 +293,10 @@ fn pair_direct_edit_swap_layout_and_inspect_modes() {
         t.key(VK_ESCAPE);
         assert_eq!(t.page(), Page::Edit);
         t.key(VK_ESCAPE);
-        assert_eq!(t.page(), Page::Pair);
+        assert_eq!(t.page(), Page::Edit);
+        with_app(|a| assert_eq!(a.s.shots.len(), 1));
+        t.key(VK_ESCAPE);
+        assert_eq!(t.page(), Page::Hidden);
     });
 }
 
