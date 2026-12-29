@@ -33,8 +33,12 @@ struct TestDesktop {
     entry: HWND,
 }
 
+static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl TestDesktop {
     fn run(tag: &str, f: impl FnOnce(&TestDesktop) + Send + 'static) {
+        // Win32 RegisterClassW("IciPoint") is process-global; serialize isolated desktop suites.
+        let _serial = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tag = tag.to_string();
         std::thread::spawn(move || unsafe {
             FAILURES.with(|e| e.borrow_mut().clear());
