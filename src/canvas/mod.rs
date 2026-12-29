@@ -692,7 +692,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Composite a scaled ARGB (0xAARRGGBB) stamp directly into the clipped destination
-    /// without allocating an intermediate resized buffer.
+    /// using premultiplied bilinear filtering without intermediate allocations.
     pub fn blit_argb_scaled(
         &mut self,
         at: Point,
@@ -715,23 +715,139 @@ impl<'a> Canvas<'a> {
         let Some(clip) = self.bounds().clip(dst_rect) else {
             return;
         };
-        let dw = i64::from(dst_w);
-        let dh = i64::from(dst_h);
-        let sw64 = i64::from(sw);
-        let sh64 = i64::from(sh);
-        for y in clip.y..clip.bottom() {
-            let sy = ((i64::from(y - at.y) * sh64) / dh).clamp(0, sh64 - 1) as usize * sw as usize;
-            let dy = (y * self.w) as usize;
-            for x in clip.x..clip.right() {
-                let sx = ((i64::from(x - at.x) * sw64) / dw).clamp(0, sw64 - 1) as usize;
-                let sp = src[sy + sx];
-                let a = (sp >> 24) as u8;
-                if a != 0 {
-                    let idx = dy + x as usize;
-                    self.pixels[idx] = blend_px(self.pixels[idx], sp, a);
+        if sw == dst_w && sh == dst_h {
+            for y in clip.y..clip.bottom() {
+                let sy = (y - at.y) as usize * sw as usize;
+                let dy = (y * self.w) as usize;
+                for x in clip.x..clip.right() {
+                    let sp = src[sy + (x - at.x) as usize];
+                    let a = (sp >> 24) as u8;
+                    if a != 0 {
+                        let idx = dy + x as usize;
+                        self.pixels[idx] = blend_px(self.pixels[idx], sp, a);
+                    }
                 }
             }
+            return;
         }
+        let sw_u = sw as usize;
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+        let scale_x = sw as f32 / dst_w as f32;
+        let scale_y = sh as f32 / dst_h as f32;
+        for y in clip.y..clip.bottom() {
+            let fy = (((y - at.y) as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh as usize - 1);
+            let wy = fy - y0 as f32;
+            let wy0 = 1.0 - wy;
+            let row0 = y0 * sw_u;
+            let row1 = y1 * sw_u;
+            let dy = (y * self.w) as usize;
+            for x in clip.x..clip.right() {
+                let fx = (((x - at.x) as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(sw_u - 1);
+                let wx = fx - x0 as f32;
+                let wx0 = 1.0 - wx;
+                let p00 = src[row0 + x0];
+                let p10 = src[row0 + x1];
+                let p01 = src[row1 + x0];
+                let p11 = src[row1 + x1];
+                let a00 = (p00 >> 24) as f32;
+                let a10 = (p10 >> 24) as f32;
+                let a01 = (p01 >> 24) as f32;
+                let a11 = (p11 >> 24) as f32;
+                let w00 = wx0 * wy0;
+                let w10 = wx * wy0;
+                let w01 = wx0 * wy;
+                let w11 = wx * wy;
+                let a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+                if a < 1.0 {
+                    continue;
+                }
+                let inv_a = 1.0 / a;
+                let premul = |shift: u32| -> u32 {
+                    let c00 = ((p00 >> shift) & 0xff) as f32 * a00;
+                    let c10 = ((p10 >> shift) & 0xff) as f32 * a10;
+                    let c01 = ((p01 >> shift) & 0xff) as f32 * a01;
+                    let c11 = ((p11 >> shift) & 0xff) as f32 * a11;
+                    ((w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11) * inv_a + 0.5)
+                        .clamp(0.0, 255.0) as u32
+                };
+                let rgb = (premul(16) << 16) | (premul(8) << 8) | premul(0);
+                let alpha = (a + 0.5).clamp(0.0, 255.0) as u8;
+                let idx = dy + x as usize;
+                self.pixels[idx] = blend_px(self.pixels[idx], rgb, alpha);
+            }
+        }
+    }
+
+    /// Dim everything outside `focus` with a dark translucent veil for Spotlight highlights.
+    pub fn fill_outside_dim(&mut self, focus: Area, alpha: u8) {
+        let b = self.bounds();
+        let Some(f) = b.clip(focus) else {
+            self.fill_rect(b, 0x080a0f, alpha);
+            return;
+        };
+        if f.y > b.y {
+            self.fill_rect(Area::new(b.x, b.y, b.w, f.y - b.y), 0x080a0f, alpha);
+        }
+        if f.bottom() < b.bottom() {
+            self.fill_rect(
+                Area::new(b.x, f.bottom(), b.w, b.bottom() - f.bottom()),
+                0x080a0f,
+                alpha,
+            );
+        }
+        if f.x > b.x {
+            self.fill_rect(Area::new(b.x, f.y, f.x - b.x, f.h), 0x080a0f, alpha);
+        }
+        if f.right() < b.right() {
+            self.fill_rect(
+                Area::new(f.right(), f.y, b.right() - f.right(), f.h),
+                0x080a0f,
+                alpha,
+            );
+        }
+    }
+
+    /// Draw a leader line + target dot from `target` to the closest edge of `box_r`.
+    pub fn draw_callout_tail(
+        &mut self,
+        target: Point,
+        box_r: Area,
+        stroke: f32,
+        color: u32,
+        outline: u32,
+    ) {
+        let anchor_x = target
+            .x
+            .clamp(box_r.x + 4, (box_r.right() - 4).max(box_r.x + 4)) as f32;
+        let anchor_y = target
+            .y
+            .clamp(box_r.y + 4, (box_r.bottom() - 4).max(box_r.y + 4))
+            as f32;
+        let tx = target.x as f32 + 0.5;
+        let ty = target.y as f32 + 0.5;
+        if len2d(tx - anchor_x, ty - anchor_y) < 3.0 {
+            return;
+        }
+        let r = (stroke * 0.45).clamp(1.3, 4.5);
+        let dot_r = (r * 2.2).clamp(3.2, 8.5);
+        self.stroke_capsule((tx, ty), (anchor_x, anchor_y), r + 1.4, outline, 230);
+        self.stroke_capsule((tx, ty), (anchor_x, anchor_y), r, color, 255);
+        self.fill_circle(tx, ty, dot_r + 1.4, outline, 235);
+        self.fill_circle(tx, ty, dot_r, color, 255);
+    }
+
+    /// Orthogonal L-shaped horizontal + vertical rulers for diagonal spacing drags.
+    pub fn draw_orthogonal_ruler(&mut self, a: Point, b: Point, color: u32, scale: f32) {
+        let corner = Point::new(b.x, a.y);
+        let w_label = format!("{}px", (b.x - a.x).abs());
+        let h_label = format!("{}px", (b.y - a.y).abs());
+        self.draw_ruler(a, corner, &w_label, color, scale);
+        self.draw_ruler(corner, b, &h_label, color, scale);
     }
 
     /// Dual-contrast rounded outline (dark halo + bright core) so selection,
