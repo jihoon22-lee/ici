@@ -15,12 +15,14 @@ pub enum TaskKind {
     Ocr,
     Decode,
     Uia,
+    Ai,
 }
 
 static RUNNING_CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static RUNNING_OCR: AtomicUsize = AtomicUsize::new(0);
 static RUNNING_DECODE: AtomicUsize = AtomicUsize::new(0);
 static RUNNING_UIA: AtomicUsize = AtomicUsize::new(0);
+static RUNNING_AI: AtomicUsize = AtomicUsize::new(0);
 
 fn counter(kind: TaskKind) -> &'static AtomicUsize {
     match kind {
@@ -28,6 +30,7 @@ fn counter(kind: TaskKind) -> &'static AtomicUsize {
         TaskKind::Ocr => &RUNNING_OCR,
         TaskKind::Decode => &RUNNING_DECODE,
         TaskKind::Uia => &RUNNING_UIA,
+        TaskKind::Ai => &RUNNING_AI,
     }
 }
 
@@ -52,6 +55,7 @@ pub fn active_total() -> usize {
         + RUNNING_OCR.load(Ordering::Acquire)
         + RUNNING_DECODE.load(Ordering::Acquire)
         + RUNNING_UIA.load(Ordering::Acquire)
+        + RUNNING_AI.load(Ordering::Acquire)
 }
 
 pub struct Task<T> {
@@ -97,6 +101,7 @@ impl<T: Send + 'static> Task<T> {
                 TaskKind::Ocr => "ici-ocr".into(),
                 TaskKind::Decode => "ici-decode".into(),
                 TaskKind::Uia => "ici-uia".into(),
+                TaskKind::Ai => "ici-ai".into(),
             })
             .spawn(move || {
                 let _slot = slot;

@@ -25,6 +25,7 @@ impl App {
             || self.decode.is_some()
             || self.uia_task.is_some()
             || self.uia_stage2_task.is_some()
+            || self.ai_task.is_some()
         {
             consider(250);
         }
@@ -404,6 +405,36 @@ impl App {
                 dirty = true;
             }
         }
+        if let Some(task) = &self.ai_task
+            && let Some(result) = task.take()
+        {
+            self.ai_task = None;
+            self.s.ocr_loading = false;
+            let _ = self.sync_timer();
+            dirty = true;
+            if self.s.page == Page::Ocr {
+                unsafe {
+                    ShowWindow(self.entry, SW_SHOW);
+                    EnableWindow(self.entry, 1);
+                    if !self.s.show_help {
+                        SetFocus(self.entry);
+                    }
+                }
+                match result {
+                    Ok(ai_res) => {
+                        if let Some(text) = ai_res.text {
+                            self.set_entry(&text);
+                            self.s.ocr_source_label = "AI 추정 — 원문과 대조 후 사용";
+                            self.s.hint = "AI 추정 결과입니다. 반드시 원본 화면과 대조해 수정한 뒤 복사하세요.".into();
+                        }
+                    }
+                    Err(e) => {
+                        self.s.hint = "로컬 AI 처리 실패 · 기존 원문을 유지합니다.".into();
+                        return Err(e);
+                    }
+                }
+            }
+        }
         if let Some(task) = &self.text {
             let Some(result) = task.take() else {
                 return Ok(dirty);
@@ -607,6 +638,19 @@ impl App {
                     )
                 })?;
                 self.show_toast("idk 클립(.idk.clip.json)을 저장했습니다.", false);
+            }
+            ModalResult::ConfirmPublishMcp(true, context_json) => {
+                if let Some(req) = self.active_point_req.take() {
+                    let resp = ici::mcp::context_tool_response(&req.req.id, &context_json);
+                    req.reply(resp);
+                    self.s.mcp_banner = None;
+                    self.finish();
+                    self.tray
+                        .update(false, false, "요청한 MCP 클라이언트에 1회 전송했습니다.");
+                } else if let Some(server) = &self.mcp {
+                    server.publish_context(context_json);
+                    self.show_toast("MCP 1회용 슬롯(120초)에 발행했습니다.", false);
+                }
             }
             ModalResult::ConfirmOcr(true, tag, boost, persist_lang) => {
                 self.start_ocr(tag, boost, true, persist_lang)?;
@@ -1102,10 +1146,15 @@ impl App {
         }
     }
     pub(super) fn finish(&mut self) {
+        if let Some(req) = self.active_point_req.take() {
+            req.cancel();
+        }
+        self.s.mcp_banner = None;
         self.stop_capture();
         self.decode = None;
         self.uia_task = None;
         self.uia_stage2_task = None;
+        self.ai_task = None;
         self.pending_launch = None;
         self.editing_pin = None;
         self.toast_until = None;
@@ -1554,6 +1603,22 @@ impl App {
             }
             Save => self.save_current(false),
             ExportIdkClip => self.export_idk_clip_prompt(),
+            PublishMcp => self.publish_mcp_prompt()?,
+            CodeBlock => {
+                if self.s.page == Page::Ocr && !self.s.ocr_drafts[0].is_empty() {
+                    let reading = ici::ocr::Reading {
+                        text: self.s.ocr_drafts[0].clone(),
+                        table: None,
+                        markdown_table: None,
+                        words: self.s.ocr_words.clone(),
+                    };
+                    let fenced = reading.format_code_block();
+                    self.set_entry(&fenced);
+                    self.s.hint =
+                        "들여쓰기를 추정한 코드 블록입니다. 원본과 비교한 뒤 복사하세요.".into();
+                }
+            }
+            AiRefine => self.start_ai_refine()?,
             Pin => self.add_pin()?,
             Color => {
                 let force_rgb =
@@ -1599,6 +1664,143 @@ impl App {
             pin_hwnd: None,
             keep_open,
         });
+    }
+
+    pub(super) fn publish_mcp_prompt(&mut self) -> Result<(), String> {
+        if self.mcp.is_none() && self.active_point_req.is_none() {
+            self.show_toast(
+                "MCP가 꺼져 있습니다. ici.ini에서 mcp_enabled = true로 켜세요.",
+                true,
+            );
+            return Ok(());
+        }
+        let (context_json, summary, has_warning) = self.build_current_context_packet()?;
+        self.pending_modal = Some(Modal::ConfirmPublishMcp {
+            owner: self.hwnd,
+            context_json,
+            summary,
+            has_warning,
+        });
+        Ok(())
+    }
+
+    fn build_current_context_packet(&self) -> Result<(String, String, bool), String> {
+        let shot = self.s.active_shot().ok_or("전송할 화면이 없습니다.")?;
+        let img = shot.visible();
+        let png = img.png()?;
+        let sha = ici::context::sha256_hex(&png);
+        let b64 = ici::context::base64_encode(&png);
+        let uia_export = shot
+            .uia
+            .as_ref()
+            .map(ici::uia::UiaSnapshot::to_context_export);
+        let ocr_reading =
+            (self.s.page == Page::Ocr && !self.s.ocr_drafts[0].is_empty()).then(|| {
+                ici::ocr::Reading {
+                    text: self.s.ocr_drafts[0].clone(),
+                    table: (!self.s.ocr_drafts[2].is_empty()).then(|| self.s.ocr_drafts[2].clone()),
+                    markdown_table: (!self.s.ocr_drafts[3].is_empty())
+                        .then(|| self.s.ocr_drafts[3].clone()),
+                    words: self.s.ocr_words.clone(),
+                }
+            });
+        let ocr_source = if self.s.ocr_source_label == "UIA 원본" {
+            ici::context::OcrSource::Uia
+        } else if self.s.ocr_source_label.starts_with("AI 추정") {
+            ici::context::OcrSource::LocalAi
+        } else {
+            ici::context::OcrSource::WinrtOcr
+        };
+        let ocr_export = ocr_reading.as_ref().map(|r| ici::context::OcrExport {
+            source: ocr_source,
+            language: &self.s.language,
+            reading: r,
+        });
+        let unapplied = shot.unapplied_redact_count();
+        let pw_excluded = shot.uia.as_ref().map_or(0, |u| u.password_fields_excluded);
+        let masked_count = shot
+            .editable_marks()
+            .filter(|(m, _)| m.tool == ici::edit::Tool::Mask)
+            .count();
+        let diff_spec = self.s.inspect.as_ref().map(|insp| {
+            ici::context::DiffSpec::from_inspect(insp, self.s.intent, &self.s.request())
+        });
+        let now = output::utc_now_rfc3339();
+        let json = ici::context::build_context_packet_json(
+            shot,
+            &ici::context::ContextPacketOptions {
+                packet_id: None,
+                created_at_utc: &now,
+                intent: (self.s.shots.len() >= 2).then_some(self.s.intent),
+                note: &shot.note,
+                image_w: img.w,
+                image_h: img.h,
+                image_sha256: &sha,
+                delivery: ici::context::ImageDelivery::InlineBase64(&b64),
+                privacy_hints: ici::context::PrivacyHintsSummary {
+                    unapplied_redact_hints: unapplied,
+                    password_fields_excluded: pw_excluded,
+                },
+                uia: uia_export.as_ref(),
+                ocr: ocr_export,
+                diff: diff_spec.as_ref(),
+            },
+        );
+        let kb = json.len().div_ceil(1024);
+        let target = if let Some(req) = &self.active_point_req {
+            format!("{} (PID {})", req.req.client_name, req.req.client_pid)
+        } else {
+            "MCP 1회용 슬롯 (120초 TTL)".to_string()
+        };
+        let warn_line = if unapplied > 0 {
+            format!("\n\n⚠ 미적용 개인정보 가림 제안 {unapplied}곳이 남아 있습니다.")
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "대상: {target}\n크기: {}×{} px (약 {kb} KB)\n적용된 가림: {masked_count}곳 · 비밀번호 제외: {pw_excluded}곳{warn_line}\n\n이 내용만 1회 전송합니다. 계속할까요?",
+            img.w, img.h
+        );
+        Ok((json, summary, unapplied > 0))
+    }
+
+    pub(super) fn start_ai_refine(&mut self) -> Result<(), String> {
+        if self.ai_task.is_some() {
+            return Ok(());
+        }
+        let Some(endpoint) = self.config.ai_endpoint.clone() else {
+            self.show_toast(
+                "로컬 AI가 꺼져 있습니다. ici.ini에서 ai_endpoint(루프백)를 설정하세요.",
+                true,
+            );
+            return Ok(());
+        };
+        let model = self.config.ai_model.clone().unwrap_or_default();
+        let Some(shot) = self.s.active_shot() else {
+            return Ok(());
+        };
+        let img = shot.visible();
+        let notify_hwnd = self.hwnd as isize;
+        let provider = ai::FoundryLocalProvider { endpoint, model };
+        let task_kind = if self.s.ocr_format == 3 {
+            ici::ai::AiTask::ComplexTableMarkdown
+        } else {
+            ici::ai::AiTask::CodeBlock
+        };
+        self.s.ocr_loading = true;
+        self.ai_task = Some(task::Task::start_with_notify(
+            task::TaskKind::Ai,
+            25,
+            move || unsafe {
+                PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+            },
+            move |cancel| {
+                use ici::ai::LocalAiProvider;
+                provider.run(task_kind, &img, cancel)
+            },
+        )?);
+        let _ = self.sync_timer();
+        Ok(())
     }
 
     pub(super) fn export_idk_clip_prompt(&mut self) {

@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod align;
 pub mod brand_icon;
 pub mod canvas;
@@ -10,6 +11,7 @@ pub mod inspect;
 pub mod keymap;
 pub mod launch;
 pub mod marks;
+pub mod mcp;
 pub mod ocr;
 pub mod pin_math;
 pub mod save;

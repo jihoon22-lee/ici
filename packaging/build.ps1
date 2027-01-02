@@ -9,6 +9,10 @@ if (Test-Path $Out) { throw "Use an unused output directory: $Out" }
 $stage = (New-Item -ItemType Directory -Path "$Out\portable" -Force).FullName
 $dest = (Resolve-Path $Out).Path
 Copy-Item -LiteralPath $Binary -Destination "$stage\ici.exe"
+$mcpBin = Join-Path (Split-Path $Binary) "ici-mcp.exe"
+if (Test-Path -LiteralPath $mcpBin) {
+    Copy-Item -LiteralPath $mcpBin -Destination "$stage\ici-mcp.exe"
+}
 Copy-Item README.md, PRODUCT.md, CHANGELOG.md, LICENSE -Destination $stage
 Copy-Item -LiteralPath docs -Destination "$stage\docs" -Recurse
 $metaObj = $meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
