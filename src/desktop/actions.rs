@@ -98,6 +98,7 @@ impl App {
     }
     pub(super) fn stop_capture(&mut self) {
         if self.waiting() || self.uia_task.is_some() {
+            self.capture_purpose = CapturePurpose::Normal;
             self.frame = None;
             self.uia_task = None;
             self.uia_stage2_task = None;
@@ -296,7 +297,7 @@ impl App {
             Source::Monitor => {
                 self.start_monitor_capture(display, None)?;
             }
-            Source::Repeat => {
+            Source::Repeat | Source::StitchSnap | Source::LoopSnap => {
                 let Some((mon_handle, rect)) = self.last_region else {
                     return Err("다시 선택할 이전 영역이 없습니다.".into());
                 };
@@ -305,6 +306,11 @@ impl App {
                     .into_iter()
                     .find(|m| m.handle == mon_handle)
                     .ok_or("이전 영역의 모니터를 찾을 수 없습니다. 새로 선택해 주세요.")?;
+                self.capture_purpose = match source {
+                    Source::StitchSnap => CapturePurpose::Stitch,
+                    Source::LoopSnap => CapturePurpose::Loop,
+                    _ => CapturePurpose::Normal,
+                };
                 self.start_monitor_capture(target_mon, Some(rect))?;
             }
         }
@@ -369,9 +375,85 @@ impl App {
                 monitor: m,
                 auto_crop,
             } = result?;
+            let purpose = std::mem::replace(&mut self.capture_purpose, CapturePurpose::Normal);
             let windows = std::mem::take(&mut self.pending_windows);
             if img.w != m.area.w || img.h != m.area.h {
                 return Err("화면 크기가 달라졌습니다. 다시 선택하세요.".into());
+            }
+            if purpose != CapturePurpose::Normal
+                && let Some(rect) = auto_crop
+                && let Some(crop) = img.crop(rect)
+            {
+                // Full-screen frame (`img`) drops at end of this block immediately.
+                match purpose {
+                    CapturePurpose::Stitch => {
+                        let st = self
+                            .stitcher
+                            .get_or_insert_with(ici::stitch::ScrollStitcher::new);
+                        match st.push_frame(crop)? {
+                            ici::stitch::StitchStep::Added {
+                                total_height,
+                                frames,
+                                ..
+                            } => {
+                                self.tray.update(
+                                    false,
+                                    false,
+                                    &format!("수동 스크롤 {frames}장 · {total_height}px — 직접 스크롤 후 트레이에서 추가하세요."),
+                                );
+                            }
+                            ici::stitch::StitchStep::Duplicate => {
+                                self.tray.update(
+                                    false,
+                                    false,
+                                    "이전과 같은 화면이라 건너뛰었습니다.",
+                                );
+                            }
+                            ici::stitch::StitchStep::Reversed => {
+                                self.tray.update(
+                                    false,
+                                    false,
+                                    "위로 되돌아간 화면이라 건너뛰었습니다.",
+                                );
+                            }
+                            ici::stitch::StitchStep::LowConfidence => {
+                                self.tray.update(
+                                    false,
+                                    false,
+                                    "겹치는 영역을 찾지 못했습니다. 조금 덜 스크롤해 보세요.",
+                                );
+                            }
+                            ici::stitch::StitchStep::LimitReached => {
+                                self.tray.update(
+                                    false,
+                                    false,
+                                    "최대 높이(24,000px) 또는 픽셀 한도에 도달했습니다.",
+                                );
+                            }
+                        }
+                    }
+                    CapturePurpose::Loop => {
+                        let origin = *self.loop_origin.get_or_insert_with(Instant::now);
+                        let ts = origin.elapsed().as_millis() as u64;
+                        if self.loop_buf.push(crop, ts) {
+                            let n = self.loop_buf.len();
+                            let kb = self.loop_buf.used_bytes().div_ceil(1024);
+                            self.tray.update(
+                                false,
+                                false,
+                                &format!("루프 프레임 {n}장 (RAM 약 {kb} KB · 디스크 0바이트)"),
+                            );
+                        } else {
+                            self.tray.update(
+                                false,
+                                false,
+                                "프레임이 96 MiB RAM 한도를 초과했습니다.",
+                            );
+                        }
+                    }
+                    CapturePurpose::Normal => {}
+                }
+                return Ok(true);
             }
             self.open(img, m, windows, auto_crop, CaptureOrigin::Monitor(m.handle))?;
             dirty = true;
@@ -548,6 +630,36 @@ impl App {
             tray::CANCEL => self.resume()?,
             tray::CALL => self.call(Source::Monitor)?,
             tray::REPEAT => self.call(Source::Repeat)?,
+            tray::STITCH_SNAP => self.call(Source::StitchSnap)?,
+            tray::STITCH_FINISH => {
+                if let Some(st) = self.stitcher.take()
+                    && let Some(img) = st.finish()
+                {
+                    self.open_image_directly(img, false, true)?;
+                }
+            }
+            tray::LOOP_SNAP => self.call(Source::LoopSnap)?,
+            tray::LOOP_INSPECT => {
+                let n = self.loop_buf.len();
+                if n >= 2
+                    && let Some((a, b)) = self.loop_buf.extract_pair(0, n - 1)
+                {
+                    let opts = ici::launch::LaunchOptions {
+                        page: ici::launch::LaunchPage::Inspect,
+                        intent: Some(Intent::Compare),
+                        diff: true,
+                        auto_align: false,
+                        tolerance: None,
+                        common_crop: false,
+                    };
+                    self.open_decoded_images_with_options(vec![a, b], Some(opts))?;
+                }
+            }
+            tray::LOOP_SAVE_APNG => {
+                if self.loop_buf.len() >= 2 {
+                    self.pending_modal = Some(Modal::SaveApng { owner: self.hwnd });
+                }
+            }
             tray::PASTE => self.call(Source::Clipboard)?,
             tray::OPEN => self.call(Source::Png)?,
             tray::SAMPLE => self.call(Source::Sample)?,
@@ -638,6 +750,13 @@ impl App {
                     )
                 })?;
                 self.show_toast("idk 클립(.idk.clip.json)을 저장했습니다.", false);
+            }
+            ModalResult::SaveApng(Some(name)) => {
+                ici::loop_buf::save_apng(&name, &self.loop_buf).map_err(|e| {
+                    format!("APNG를 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}")
+                })?;
+                self.tray
+                    .update(false, false, "마이크로 루프를 APNG로 저장했습니다.");
             }
             ModalResult::ConfirmPublishMcp(true, context_json) => {
                 if let Some(req) = self.active_point_req.take() {

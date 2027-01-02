@@ -151,12 +151,21 @@ pub(super) enum CaptureOrigin {
     Demo,
     File,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Monitor,
     Repeat,
+    StitchSnap,
+    LoopSnap,
     Png,
     Clipboard,
     Sample,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapturePurpose {
+    Normal,
+    Stitch,
+    Loop,
 }
 struct CaptureFrame {
     image: Image,
@@ -188,6 +197,9 @@ enum Modal {
         owner: HWND,
         prefix: &'static str,
     },
+    SaveApng {
+        owner: HWND,
+    },
     ConfirmPublishMcp {
         owner: HWND,
         context_json: String,
@@ -211,6 +223,7 @@ enum ModalResult {
     OpenFile(Monitor, Option<PathBuf>),
     SaveFile(Option<HWND>, Option<PathBuf>, bool),
     SaveIdkClip(Option<PathBuf>),
+    SaveApng(Option<PathBuf>),
     ConfirmPublishMcp(bool, String),
     ConfirmOcr(bool, String, bool, bool),
     Done,
@@ -241,6 +254,10 @@ struct App {
     ai_task: Option<task::Task<ici::ai::AiResult>>,
     mcp: Option<ipc::McpServer>,
     active_point_req: Option<ipc::PendingPoint>,
+    stitcher: Option<ici::stitch::ScrollStitcher>,
+    loop_buf: ici::loop_buf::LoopBuffer,
+    loop_origin: Option<Instant>,
+    capture_purpose: CapturePurpose,
     pending_windows: Vec<Area>,
     pending_quick: Option<Quick>,
     text: Option<task::Task<ici::ocr::Reading>>,
@@ -518,6 +535,11 @@ impl App {
                             pins_hidden: self.pins_hidden,
                             has_through_pins: self.pins.iter().any(|p| p.click_through),
                             has_last_region: self.last_region.is_some(),
+                            stitch_frames: self
+                                .stitcher
+                                .as_ref()
+                                .map_or(0, ici::stitch::ScrollStitcher::frame_count),
+                            loop_frames: self.loop_buf.len(),
                             delay_sec: self.config.delay_sec.unwrap_or(3).clamp(1, 10),
                             custom_hotkey: self.config.hotkey.clone(),
                         },
@@ -1048,6 +1070,10 @@ impl App {
         Ok(true)
     }
     fn handle_suspend(&mut self) {
+        self.stitcher = None;
+        self.loop_buf.clear();
+        self.loop_origin = None;
+        self.capture_purpose = CapturePurpose::Normal;
         self.stop_capture();
         if self.s.page != Page::Hidden {
             self.finish();
@@ -1055,6 +1081,10 @@ impl App {
     }
     fn handle_display_change(&mut self) {
         self.last_region = None;
+        self.stitcher = None;
+        self.loop_buf.clear();
+        self.loop_origin = None;
+        self.capture_purpose = CapturePurpose::Normal;
         self.stop_capture();
         if self.s.page != Page::Hidden {
             self.finish();
@@ -1659,6 +1689,9 @@ fn run_modal(modal: Modal) -> Result<ModalResult, String> {
         Modal::SaveIdkClip { owner, prefix } => Ok(ModalResult::SaveIdkClip(
             output::choose_idk_clip(owner, prefix)?,
         )),
+        Modal::SaveApng { owner } => Ok(ModalResult::SaveApng(output::choose(
+            owner, true, "ici-loop",
+        )?)),
         Modal::ConfirmPublishMcp {
             owner,
             context_json,
@@ -2090,6 +2123,10 @@ fn create_app() -> Result<App, String> {
             ai_task: None,
             mcp,
             active_point_req: None,
+            stitcher: None,
+            loop_buf: ici::loop_buf::LoopBuffer::default(),
+            loop_origin: None,
+            capture_purpose: CapturePurpose::Normal,
             pending_windows: vec![],
             pending_quick: None,
             text: None,

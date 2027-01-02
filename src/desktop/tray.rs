@@ -30,6 +30,11 @@ pub const PASTE: u32 = 110;
 pub const REPEAT: u32 = 111;
 pub const RESTORE_PINS: u32 = 112;
 pub const TOGGLE_PINS: u32 = 113;
+pub const STITCH_SNAP: u32 = 114;
+pub const STITCH_FINISH: u32 = 115;
+pub const LOOP_SNAP: u32 = 116;
+pub const LOOP_INSPECT: u32 = 117;
+pub const LOOP_SAVE_APNG: u32 = 118;
 pub const KEY: u32 = 120;
 pub const HOTKEY_CUSTOM: usize = 140;
 pub const HOTKEY_REPEAT: usize = 141;
@@ -287,6 +292,8 @@ pub struct MenuState {
     pub pins_hidden: bool,
     pub has_through_pins: bool,
     pub has_last_region: bool,
+    pub stitch_frames: usize,
+    pub loop_frames: usize,
     pub delay_sec: u32,
     pub custom_hotkey: Option<String>,
 }
@@ -314,6 +321,23 @@ pub fn popup_menu(hwnd: HWND, active_key: Option<usize>, state: MenuState) -> u3
             );
             if state.has_last_region {
                 append(REPEAT, "같은 위치 다시 선택", 0);
+                append(
+                    STITCH_SNAP,
+                    &format!("수동 스크롤 프레임 추가 ({}장)", state.stitch_frames),
+                    0,
+                );
+                if state.stitch_frames > 0 {
+                    append(STITCH_FINISH, "이어붙인 화면 편집 열기", 0);
+                }
+                append(
+                    LOOP_SNAP,
+                    &format!("마이크로 루프 스냅 ({}장 · RAM)", state.loop_frames),
+                    0,
+                );
+                if state.loop_frames >= 2 {
+                    append(LOOP_INSPECT, "루프 A·B 정밀 대조 열기", 0);
+                    append(LOOP_SAVE_APNG, "루프 APNG 저장…", 0);
+                }
             }
             append(DELAY, &format!("{}초 뒤 화면 선택", state.delay_sec), 0);
             append(PASTE, "클립보드 이미지 열기", 0);
