@@ -463,13 +463,13 @@ impl App {
                     self.s.ocr_originals = drafts.clone();
                     self.s.ocr_drafts = drafts;
                     self.s.ocr_source_label = "Windows OCR";
+                    let ocr_reading = ici::ocr::Reading {
+                        text: self.s.ocr_drafts[0].clone(),
+                        table: None,
+                        markdown_table: None,
+                        words: self.s.ocr_words.clone(),
+                    };
                     if let Some(shot) = self.s.active_shot_mut() {
-                        let ocr_reading = ici::ocr::Reading {
-                            text: self.s.ocr_drafts[0].clone(),
-                            table: None,
-                            markdown_table: None,
-                            words: self.s.ocr_words.clone(),
-                        };
                         let hints =
                             ici::uia::detect_privacy_hints(shot.uia.as_ref(), Some(&ocr_reading));
                         if !hints.is_empty() {
