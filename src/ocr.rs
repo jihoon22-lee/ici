@@ -50,7 +50,7 @@ fn sanitize_cell_chars(cell: &str) -> String {
     clean.trim().to_string()
 }
 
-fn format_tsv(rows: &[Vec<String>]) -> String {
+pub(crate) fn format_tsv(rows: &[Vec<String>]) -> String {
     rows.iter()
         .map(|row| {
             row.iter()
@@ -75,7 +75,7 @@ fn format_tsv(rows: &[Vec<String>]) -> String {
         .join("\r\n")
 }
 
-fn format_markdown(rows: &[Vec<String>]) -> String {
+pub(crate) fn format_markdown(rows: &[Vec<String>]) -> String {
     let Some((header, body)) = rows.split_first() else {
         return String::new();
     };

@@ -1055,6 +1055,125 @@ impl Session {
             }
         }
 
+        self.redact_chips.set(None);
+        if self.page == Page::Edit
+            && let Some(shot) = self.active_shot()
+            && !shot.redact_dismissed
+            && !shot.redact_hints.is_empty()
+            && !self.show_help
+        {
+            let masks: Vec<Area> = shot
+                .editable_marks()
+                .filter(|(m, _)| m.tool == ici::edit::Tool::Mask)
+                .map(|(m, _)| Area::span(m.a, m.b))
+                .collect();
+            let pending: Vec<&ici::uia::RedactSuggestion> = shot
+                .redact_hints
+                .iter()
+                .filter(|h| masks.iter().all(|m| m.clip(h.bounds).is_none()))
+                .collect();
+            if !pending.is_empty() {
+                let v = self.view;
+                s.canvas(|c| {
+                    for hint in &pending {
+                        if let Some(vis) = hint.bounds.clip(source) {
+                            let a = source.map(Point::new(vis.x, vis.y), v.w, v.h);
+                            let b = source.map(Point::new(vis.right(), vis.bottom()), v.w, v.h);
+                            let r = Area::new(
+                                v.x + a.x - 2,
+                                v.y + a.y - 2,
+                                (b.x - a.x).max(4) + 4,
+                                (b.y - a.y).max(4) + 4,
+                            );
+                            // Dashed amber outline strictly signaling an opt-in suggestion.
+                            c.fill_rect(r, super::CLICK_THROUGH_ACCENT, 24);
+                            let dash = px(6).max(4);
+                            let gap = px(4).max(3);
+                            let step = dash + gap;
+                            let mut x = r.x;
+                            while x < r.right() {
+                                let w = dash.min(r.right() - x);
+                                c.fill_rect(
+                                    Area::new(x, r.y, w, 2),
+                                    super::CLICK_THROUGH_ACCENT,
+                                    235,
+                                );
+                                c.fill_rect(
+                                    Area::new(x, r.bottom() - 2, w, 2),
+                                    super::CLICK_THROUGH_ACCENT,
+                                    235,
+                                );
+                                x += step;
+                            }
+                            let mut y = r.y;
+                            while y < r.bottom() {
+                                let hh = dash.min(r.bottom() - y);
+                                c.fill_rect(
+                                    Area::new(r.x, y, 2, hh),
+                                    super::CLICK_THROUGH_ACCENT,
+                                    235,
+                                );
+                                c.fill_rect(
+                                    Area::new(r.right() - 2, y, 2, hh),
+                                    super::CLICK_THROUGH_ACCENT,
+                                    235,
+                                );
+                                y += step;
+                            }
+                        }
+                    }
+                });
+                let prompt = format!("가림 제안 {}곳", pending.len());
+                let apply_lbl = "모두 가리기";
+                let dismiss_lbl = "무시";
+                let pw = s.measure_line(&prompt, px(12), true) + px(16);
+                let aw = s.measure_line(apply_lbl, px(12), true) + px(18);
+                let dw = s.measure_line(dismiss_lbl, px(12), true) + px(16);
+                let bar_h = px(30);
+                let total_w = (pw + aw + dw + px(18)).min(v.w.max(px(220)));
+                let bar = Area::new(v.x + (v.w - total_w) / 2, v.y + px(10), total_w, bar_h);
+                let apply_r = Area::new(bar.x + pw + px(6), bar.y + px(3), aw, bar_h - px(6));
+                let dismiss_r =
+                    Area::new(apply_r.right() + px(6), bar.y + px(3), dw, bar_h - px(6));
+                self.redact_chips.set(Some((apply_r, dismiss_r)));
+                s.canvas(|c| {
+                    c.fill_rounded_rect(bar, px(8) as f32, DOCK, 245);
+                    c.stroke_rounded_rect(bar, px(8) as f32, 1.2, super::CLICK_THROUGH_ACCENT, 235);
+                    c.fill_rounded_rect(apply_r, px(6) as f32, super::CLICK_THROUGH_ACCENT, 245);
+                    c.fill_rounded_rect(dismiss_r, px(6) as f32, BTN, 245);
+                });
+                s.text(
+                    Area::new(bar.x + px(8), bar.y, pw, bar_h),
+                    &prompt,
+                    px(12),
+                    true,
+                    super::CLICK_THROUGH_ACCENT,
+                    LEFT,
+                );
+                s.text(apply_r, apply_lbl, px(12), true, INK, CENTER);
+                s.text(dismiss_r, dismiss_lbl, px(12), true, PAPER, CENTER);
+            }
+        }
+
+        if self.page == Page::Ocr
+            && !self.ocr_loading
+            && !self.ocr_source_label.is_empty()
+            && self.entry_frame.w > 0
+        {
+            let is_uia = self.ocr_source_label == "UIA 원본";
+            let bw = s.measure_line(self.ocr_source_label, px(11), true) + px(16);
+            let bh = px(22);
+            let bx = self.entry_frame.right() - bw - px(6);
+            let by = (self.entry_frame.y - bh - px(6)).max(px(6));
+            let badge = Area::new(bx, by, bw, bh);
+            let accent = if is_uia { MINT } else { MUTED };
+            s.canvas(|c| {
+                c.fill_rounded_rect(badge, px(6) as f32, DOCK, 240);
+                c.stroke_rounded_rect(badge, px(6) as f32, 1.0, accent, 220);
+            });
+            s.text(badge, self.ocr_source_label, px(11), true, accent, CENTER);
+        }
+
         if self.page == Page::Ocr && self.ocr_loading && self.entry_frame.w > 0 {
             s.text(
                 self.entry_frame,
