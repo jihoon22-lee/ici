@@ -132,8 +132,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Pair,
-        keycap: "T / D / M",
-        desc: "요청 문장 복사 · 정밀 대조 · 하단 메모",
+        keycap: "T / D / M / ^⇧E",
+        desc: "요청 문장 복사 · 정밀 대조 · 하단 메모 · idk 클립",
     },
     // Inspect
     HelpEntry {
@@ -148,8 +148,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         page: PageKind::Inspect,
-        keycap: "Tab / C / P",
-        desc: "변경 영역 이동 · 공통 영역 대조 · 화면 고정",
+        keycap: "Tab / C / P / ^⇧E",
+        desc: "변경 영역 이동 · 공통 영역 · 고정 · idk 클립",
     },
     HelpEntry {
         page: PageKind::Inspect,

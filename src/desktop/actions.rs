@@ -179,10 +179,18 @@ impl App {
         self.start_monitor_capture(next_mon, None)
     }
     pub(super) fn open_files_async(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        self.open_files_async_with_options(paths, None)
+    }
+    pub(super) fn open_files_async_with_options(
+        &mut self,
+        paths: Vec<PathBuf>,
+        options: Option<ici::launch::LaunchOptions>,
+    ) -> Result<(), String> {
         if paths.is_empty() || self.decode.is_some() {
             return Ok(());
         }
         let paths: Vec<PathBuf> = paths.into_iter().take(2).collect();
+        self.pending_launch = options;
         let notify_hwnd = self.hwnd as isize;
         self.decode = Some(task::Task::start_with_notify(
             task::TaskKind::Decode,
@@ -287,9 +295,10 @@ impl App {
             && let Some(result) = task.take()
         {
             self.decode = None;
+            let opts = self.pending_launch.take();
             let _ = self.sync_timer();
             let imgs = result?;
-            self.open_decoded_images(imgs)?;
+            self.open_decoded_images_with_options(imgs, opts)?;
             dirty = true;
         }
         if let Some(task) = &self.frame {
@@ -494,6 +503,15 @@ impl App {
                     self.tray.update(false, false, "PNG로 저장했습니다.");
                 }
             }
+            ModalResult::SaveIdkClip(Some(name)) => {
+                let json = self.build_idk_clip()?;
+                ici::context::save_idk_clip(&name, &json).map_err(|e| {
+                    format!(
+                        ".idk.clip.json 파일을 저장하지 못했습니다. 다른 이름이나 폴더로 시도하세요.\n{e}"
+                    )
+                })?;
+                self.show_toast("idk 클립(.idk.clip.json)을 저장했습니다.", false);
+            }
             ModalResult::ConfirmOcr(true, tag, boost, persist_lang) => {
                 self.start_ocr(tag, boost, true, persist_lang)?;
             }
@@ -512,7 +530,16 @@ impl App {
         self.open_image_arc_directly(std::sync::Arc::new(img), ocr, replace_session)
     }
 
+    #[cfg(test)]
     pub(super) fn open_decoded_images(&mut self, imgs: Vec<Image>) -> Result<(), String> {
+        self.open_decoded_images_with_options(imgs, None)
+    }
+
+    pub(super) fn open_decoded_images_with_options(
+        &mut self,
+        imgs: Vec<Image>,
+        options: Option<ici::launch::LaunchOptions>,
+    ) -> Result<(), String> {
         let mut iter = imgs.into_iter();
         let Some(first) = iter.next() else {
             return Ok(());
@@ -526,7 +553,33 @@ impl App {
             self.s.shots.push(ici::edit::Shot::new(first));
             self.s.shots.push(ici::edit::Shot::new(second));
             self.s.active_idx = 1;
-            self.s.show(Page::Pair)?;
+            let opts = options.unwrap_or_default();
+            if let Some(intent) = opts.intent {
+                self.s.intent = intent;
+            }
+            if opts.wants_inspect() {
+                self.s.show(Page::Inspect)?;
+                if let Some(view) = &mut self.s.inspect {
+                    if opts.common_crop && !view.exact {
+                        let _ = view.toggle_common_crop();
+                    }
+                    if let Some(tol) = opts.tolerance {
+                        let _ = view.set_tolerance(tol);
+                    }
+                    if opts.auto_align && view.can_measure() {
+                        let _ = view.auto_align();
+                    }
+                    if opts.diff && view.can_measure() {
+                        let _ = view.set_mode(inspect::InspectMode::Diff, false);
+                    }
+                    self.s.preview = Some(view.view());
+                    self.s.zoom = Default::default();
+                    self.s.invalidate_scaled();
+                    self.s.layout();
+                }
+            } else {
+                self.s.show(Page::Pair)?;
+            }
             self.display()?;
             return Ok(());
         }
@@ -907,6 +960,7 @@ impl App {
     pub(super) fn finish(&mut self) {
         self.stop_capture();
         self.decode = None;
+        self.pending_launch = None;
         self.editing_pin = None;
         self.toast_until = None;
         self.practice = false;
@@ -1350,6 +1404,7 @@ impl App {
                 .into()
             }
             Save => self.save_current(false),
+            ExportIdkClip => self.export_idk_clip_prompt(),
             Pin => self.add_pin()?,
             Color => {
                 let force_rgb =
@@ -1395,6 +1450,93 @@ impl App {
             pin_hwnd: None,
             keep_open,
         });
+    }
+
+    pub(super) fn export_idk_clip_prompt(&mut self) {
+        if self.s.shots.is_empty() {
+            return;
+        }
+        self.pending_modal = Some(Modal::SaveIdkClip {
+            owner: self.hwnd,
+            prefix: self.s.save_prefix(),
+        });
+    }
+
+    fn build_idk_clip(&self) -> Result<String, String> {
+        let now = output::utc_now_rfc3339();
+        if self.s.shots.len() >= 2 {
+            let shot_a = &self.s.shots[0];
+            let shot_b = &self.s.shots[1];
+            let img_a = shot_a.visible();
+            let img_b = shot_b.visible();
+            let goal = self.s.request();
+            let diff_spec = if let Some(insp) = &self.s.inspect {
+                Some(ici::context::DiffSpec::from_inspect(
+                    insp,
+                    self.s.intent,
+                    &goal,
+                ))
+            } else {
+                inspect::Inspect::new(img_a.clone(), img_b.clone())
+                    .ok()
+                    .map(|insp| ici::context::DiffSpec::from_inspect(&insp, self.s.intent, &goal))
+            };
+            ici::context::build_idk_clip_json(
+                &[
+                    ici::context::IdkClipItemInput {
+                        id: "A",
+                        label: "대상 화면",
+                        shot: shot_a,
+                        image: img_a.as_ref(),
+                        include_context_packet: true,
+                        ocr: None,
+                        uia: None,
+                        privacy_hints: ici::context::PrivacyHintsSummary::default(),
+                    },
+                    ici::context::IdkClipItemInput {
+                        id: "B",
+                        label: "참고 화면",
+                        shot: shot_b,
+                        image: img_b.as_ref(),
+                        include_context_packet: true,
+                        ocr: None,
+                        uia: None,
+                        privacy_hints: ici::context::PrivacyHintsSummary::default(),
+                    },
+                ],
+                &ici::context::IdkClipOptions {
+                    source_version: env!("CARGO_PKG_VERSION"),
+                    created_at: &now,
+                    title: "ici A/B 비교 클립",
+                    goal: &goal,
+                    intent: self.s.intent,
+                    diff_spec: diff_spec.as_ref(),
+                },
+            )
+        } else {
+            let shot = self.s.active_shot().ok_or("내보낼 화면이 없습니다.")?;
+            let img = shot.visible();
+            ici::context::build_idk_clip_json(
+                &[ici::context::IdkClipItemInput {
+                    id: "A",
+                    label: "선택 화면",
+                    shot,
+                    image: img.as_ref(),
+                    include_context_packet: true,
+                    ocr: None,
+                    uia: None,
+                    privacy_hints: ici::context::PrivacyHintsSummary::default(),
+                }],
+                &ici::context::IdkClipOptions {
+                    source_version: env!("CARGO_PKG_VERSION"),
+                    created_at: &now,
+                    title: "ici 화면 클립",
+                    goal: shot.note.trim(),
+                    intent: self.s.intent,
+                    diff_spec: None,
+                },
+            )
+        }
     }
 
     pub(super) fn copy_current(&mut self, keep_open: bool) -> Result<(), String> {

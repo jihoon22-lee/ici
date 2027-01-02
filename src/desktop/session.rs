@@ -55,6 +55,7 @@ pub enum Action {
     CommonCrop,
     Text,
     ZoomCycle,
+    ExportIdkClip,
     Help,
     Close,
 }
@@ -720,6 +721,7 @@ impl Session {
             Action::Highlight | Action::Tolerance | Action::AutoAlign => {
                 self.inspect.as_ref().is_some_and(Inspect::can_measure)
             }
+            Action::ExportIdkClip => !self.shots.is_empty(),
             _ => true,
         }
     }
@@ -893,6 +895,7 @@ impl Session {
                     ("배치", "L", Some(Icon::StackLayout), PairLayout),
                     ("메모", "M", Some(Icon::Note), Note),
                     ("PNG", "S", Some(Icon::Save), Save),
+                    ("클립", "^⇧E", Some(Icon::Text), ExportIdkClip),
                     ("B 편집", "", Some(Icon::Back), Back),
                 ])
             }
@@ -921,6 +924,7 @@ impl Session {
                     ("복사", "↵", Some(Icon::Copy), Copy),
                     ("고정", "P", Some(Icon::Pin), Pin),
                     ("PNG", "S", Some(Icon::Save), Save),
+                    ("클립", "^⇧E", Some(Icon::Text), ExportIdkClip),
                     ("축 전환", "H", Some(Icon::StackLayout), SplitAxis),
                     ("나란히", "", Some(Icon::Back), Back),
                 ]);

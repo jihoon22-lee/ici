@@ -92,6 +92,44 @@ impl Inspect {
         )
     }
 
+    pub fn orig_sizes(&self) -> ((i32, i32), (i32, i32)) {
+        (
+            (self.orig_left.w, self.orig_left.h),
+            (self.orig_right.w, self.orig_right.h),
+        )
+    }
+
+    /// Return the current diff snapshot, computing it lazily when `can_measure()` is true.
+    pub fn compute_diff_snapshot(&self) -> Option<Difference> {
+        if !self.can_measure() {
+            return None;
+        }
+        if let Some((_, d)) = &self.diff {
+            return Some(d.clone());
+        }
+        compare::highlight_offset(&self.left, &self.right, self.tolerance, self.offset)
+            .ok()
+            .map(|(_, d)| d)
+    }
+
+    /// Explicitly set RGB tolerance (`0 | 8 | 24`), invalidating cached diff.
+    pub fn set_tolerance(&mut self, tol: u8) -> Result<(), String> {
+        if !matches!(tol, 0 | 8 | 24) {
+            return Err("허용차는 0, 8, 24 중 하나여야 합니다.".into());
+        }
+        if self.tolerance == tol {
+            return Ok(());
+        }
+        self.tolerance = tol;
+        self.diff = None;
+        self.active_region = None;
+        self.diff_preview.borrow_mut().take();
+        if self.mode == InspectMode::Diff && self.can_measure() {
+            self.set_mode(InspectMode::Diff, false)?;
+        }
+        Ok(())
+    }
+
     /// Toggle opt-in top-left common-area diff when A and B differ in size.
     pub fn toggle_common_crop(&mut self) -> Result<bool, String> {
         if self.exact {

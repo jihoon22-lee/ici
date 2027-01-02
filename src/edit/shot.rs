@@ -155,6 +155,18 @@ impl Shot {
             .map_or(0, |i| i + 1)
     }
 
+    /// Read-only view of marks strictly after the last `Tool::Trim`
+    /// (pre-trim frozen marks are never exposed for export or serialization).
+    pub fn editable_marks(&self) -> impl Iterator<Item = (&Mark, Ink)> {
+        self.marks[self.editable_start()..]
+            .iter()
+            .map(|e| (&e.mark, e.ink))
+    }
+
+    pub fn has_pre_trim_marks(&self) -> bool {
+        self.editable_start() > 0
+    }
+
     pub fn hit_mark(&self, p: Point, tolerance: i32) -> Option<usize> {
         let (w, h) = self.size();
         let edge = w.max(h);
