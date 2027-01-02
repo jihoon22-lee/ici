@@ -2,14 +2,14 @@
 //! Operates strictly on the two already-cropped selections.
 use crate::image::{Image, luma};
 
-fn luma_full(img: &Image) -> Option<Vec<u8>> {
+pub(crate) fn luma_full(img: &Image) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(img.pixels.len()).ok()?;
     out.extend(img.pixels.iter().map(|&p| luma(p)));
     Some(out)
 }
 
-fn downsample_2x(src: &[u8], w: i32, h: i32) -> Option<(i32, i32, Vec<u8>)> {
+pub(crate) fn downsample_2x(src: &[u8], w: i32, h: i32) -> Option<(i32, i32, Vec<u8>)> {
     let dw = (w / 2).max(1);
     let dh = (h / 2).max(1);
     let mut out = Vec::new();

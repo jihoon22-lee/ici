@@ -1,5 +1,31 @@
 # 변경 기록
 
+## 0.4.0 · 2027-01-02
+
+### 교차 프로젝트 계약 · CLI (`ICI2`) · `.idk.clip.json` (#17)
+
+- 순수 Rust·무-의존성 계약 계층 `src/context.rs` (`ici.context.v1`, `ici.diff_spec.v1`, 통일 규격 `idk.clip` v1) 및 FIPS 180-4 SHA-256 · RFC 4648 Base64 인코더를 추가했습니다.
+- `Tool::Trim` 이전 동결 마크 배제(`Shot::editable_marks()`), `Tool::Mask` 불투명 박스 전용 직렬화, 마스크와 겹치는 OCR/UIA 자동 제거, `preview_only` 시 `changed_px`/`total_px`/`percent: null` 강제를 적용했습니다.
+- `src/launch.rs`에 `--inspect`, `--pair`, `--intent=`, `--diff`, `--auto-align`, `--tol=0|8|24`, `--common-crop` CLI 파서 및 `ICI1` 하위 호환 `ICI2` `WM_COPYDATA` 코덱을 추가하고, `Ctrl + Shift + E` / `클립` 버튼(`.idk.clip.json` 원자적 저장)을 연결했습니다.
+
+### 2단계 Windows UIA 시맨틱 포인팅 · Zero-OCR · 가림 제안 (#18)
+
+- 전용 `TaskKind::Uia` MTA 워커(`IUIAutomation2` 20ms 연결/트랜잭션 타임아웃, `SetAutoSetFocus(false)`)를 구현해 1단계(캡처 병렬, ≤25ms, 메타데이터만)와 2단계(크롭 확정 후 영역 내부만 `Name`/`Value`/`GridItem`) 수집을 분리했습니다. `IsPassword == true` 요소는 절대 값을 읽거나 보관하지 않으며, 전체 스냅샷은 `self.input = None`과 동시에 폐기합니다.
+- `W` 키로 `끔 → 창 → UIA 요소` 3단계 스냅(`snap_mode`, 기존 `window_snap` 하위 호환)을 순환하고, `Action::Ocr`에서 무손실 Zero-OCR(`UIA 원본`) 우선 추출 후 WinRT OCR 자동 폴백을 적용했습니다.
+- 6종 패턴(비밀번호 입력칸·URL 토큰·API 키/Bearer·이메일·전화/주민번호·Luhn 카드 번호)의 비자동 점선 amber 가림 제안을 추가했습니다(원본 비밀값 미보관, 클릭/`Ctrl + Shift + R` 승인 시에만 불투명 `Tool::Mask` 커밋).
+
+### 인간 주권 `ici-mcp.exe` & Opt-in 온디바이스 AI (#19)
+
+- 순수 Rust MCP 2025-11 코어(`src/mcp.rs`), 기본 OFF(`mcp_enabled = false`) 사용자 SID DACL Named Pipe 서버(`src/desktop/ipc.rs`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`), 별도 콘솔 브리지 `src/bin/ici-mcp.rs`를 추가했습니다.
+- 무음 캡처 도구 0건 원칙으로 `Ctrl + Shift + A` 확인 창 기반 1회용 120초 슬롯(`ici.get_published_context` / `ici://published/latest`)과 가시 오버레이+배너 기반 `ici.request_point`(`Esc`/60초 취소 시 0바이트 반환)를 구현했습니다.
+- `src/ai.rs` / `src/desktop/ai.rs`에 루프백 전용 `FoundryLocalProvider`, SHA-256 검증 `OrtSidecarProvider`, 안전한 `PhiSilicaProvider` 프로브, `Ctrl + I`(`estimated: true` 배지), 그리고 결정론적 무-AI 코드 블록 들여쓰기 복원(`Ctrl + 5`)을 추가했습니다.
+
+### 수동 스크롤 스티칭 · RAM 전용 APNG 마이크로 루프 · `ici-core` 트레이트 경계 (#20)
+
+- 합성 스크롤 주입 없이 `align.rs` 루마 피라미드를 재사용하는 `src/stitch.rs` (`ScrollStitcher`: 고정 헤더/푸터 감지, 중복/역스크롤 거부, 최저 SAD 심 절단, 최대 `24,000px`/`40M px`)를 추가했습니다.
+- 디스크 임시 파일 0개, 96 MiB / 10초 하드 캡 `src/loop_buf.rs` (`LoopBuffer`, 순수 Rust `acTL`/`fcTL`/`fdAT` APNG 인코더, `extract_pair` → `Inspect` 직결, `clear()` 즉시 제로화)를 추가했습니다.
+- 크로스플랫폼 셸 분리를 위한 `src/platform.rs` 5대 트레이트(`ScreenCapturer`, `SemanticProvider`, `OcrBackend`, `ClipboardBackend`, `FontRasterizer`)를 정의하고 `v0.4.0` 버전 동기화를 완료했습니다.
+
 ## 0.3.0 · 2026-12-30
 
 ### 기능 확장 및 워크플로 강화
