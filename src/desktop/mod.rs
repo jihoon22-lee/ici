@@ -1425,6 +1425,7 @@ impl App {
                 Action::Format(key as usize - 0x31)
             }
             0x35 if self.s.page == Page::Ocr && ctrl && !alt => Action::CodeBlock,
+            0x49 if self.s.page == Page::Ocr && ctrl && !alt => Action::AiRefine,
             0x42 if self.s.page == Page::Ocr && ctrl && !alt => Action::Boost,
             0x4c if self.s.page == Page::Ocr && ctrl && !alt && !self.s.ocr_langs.is_empty() => {
                 // Cycle through Auto ("") -> all installed OCR languages (no 3-language cap).
@@ -2244,7 +2245,11 @@ fn launch(
                 }
                 if m.wParam == VK_ESCAPE as usize
                     || m.wParam == VK_F1 as usize
-                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x35 | 0x42 | 0x4c)
+                    || ctrl
+                        && matches!(
+                            m.wParam as u16,
+                            VK_RETURN | 0x31..=0x35 | 0x42 | 0x49 | 0x4c
+                        )
                 {
                     SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
                     continue;

@@ -1004,6 +1004,9 @@ impl Session {
                 for i in visible_langs {
                     row2.push(("", "", None, OcrLang(i)));
                 }
+                if self.ai_configured {
+                    row2.push(("AI 정돈", "^I", Some(Icon::Boost), AiRefine));
+                }
                 row2.push(("돌아가기", "", Some(Icon::Back), Back));
                 groups.push(row2)
             }

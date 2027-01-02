@@ -3,6 +3,7 @@
 //! - `FoundryLocalProvider`: Loopback WinHTTP client honoring system CA/proxy rules.
 //! - `OrtSidecarProvider`: Optional user-installed sidecar with mandatory SHA-256 verification.
 //! - `PhiSilicaProvider`: Safe capability probe (inactive on non-NPU hardware).
+//!
 //! Zero implicit downloads. Zero model weights bundled in `ici.exe`.
 
 use super::wide;
