@@ -181,6 +181,10 @@ enum Modal {
         pin_hwnd: Option<HWND>,
         keep_open: bool,
     },
+    SaveIdkClip {
+        owner: HWND,
+        prefix: &'static str,
+    },
     ConfirmOcr {
         owner: HWND,
         tag: String,
@@ -197,13 +201,13 @@ enum ModalResult {
     PinMenu(HWND, u32),
     OpenFile(Monitor, Option<PathBuf>),
     SaveFile(Option<HWND>, Option<PathBuf>, bool),
+    SaveIdkClip(Option<PathBuf>),
     ConfirmOcr(bool, String, bool, bool),
     Done,
 }
 
 const TRAY_RESTORE_TIMER: usize = 2;
 pub(super) const WM_APP_TASK: u32 = WM_APP + 11;
-const COPYDATA_MAGIC: usize = 0x4943_4931; // "ICI1"
 
 struct App {
     hwnd: HWND,
@@ -226,6 +230,7 @@ struct App {
     pending_quick: Option<Quick>,
     text: Option<task::Task<ici::ocr::Reading>>,
     decode: Option<task::Task<Vec<Image>>>,
+    pending_launch: Option<ici::launch::LaunchOptions>,
     ocr_boosted: bool,
     ocr_sub_offset: Option<(i32, i32)>,
     delay: Option<Instant>,
@@ -444,24 +449,34 @@ impl App {
                     (lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT).as_ref()
                 };
                 if let Some(cds) = cds
-                    && cds.dwData == COPYDATA_MAGIC
                     && !cds.lpData.is_null()
                     && cds.cbData > 0
-                    && cds.cbData <= 8192
                 {
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
-                    };
-                    if let Ok(s) = std::str::from_utf8(bytes) {
-                        let paths: Vec<PathBuf> = s
-                            .split('\0')
-                            .filter(|p| !p.is_empty())
-                            .take(2)
-                            .map(PathBuf::from)
-                            .filter(|p| p.is_file())
-                            .collect();
-                        if !paths.is_empty() {
-                            self.open_files_async(paths)?;
+                    if cds.dwData == ici::launch::COPYDATA_MAGIC_V2
+                        && (cds.cbData as usize) <= ici::launch::MAX_COPYDATA_V2_BYTES
+                    {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
+                        };
+                        if let Some((raw_paths, opts)) = ici::launch::decode_copydata_v2(bytes) {
+                            let paths: Vec<PathBuf> =
+                                raw_paths.into_iter().filter(|p| p.is_file()).collect();
+                            if !paths.is_empty() {
+                                self.open_files_async_with_options(paths, Some(opts))?;
+                            }
+                        }
+                    } else if cds.dwData == ici::launch::COPYDATA_MAGIC_V1
+                        && (cds.cbData as usize) <= ici::launch::MAX_COPYDATA_V1_BYTES
+                    {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
+                        };
+                        if let Some(raw_paths) = ici::launch::decode_copydata_v1(bytes) {
+                            let paths: Vec<PathBuf> =
+                                raw_paths.into_iter().filter(|p| p.is_file()).collect();
+                            if !paths.is_empty() {
+                                self.open_files_async(paths)?;
+                            }
                         }
                     }
                 }
@@ -1379,6 +1394,15 @@ impl App {
                 self.show_toast("클립보드 이미지를 B 참고 화면으로 불러왔습니다.", false);
                 return Ok(());
             }
+            0x45 if ctrl
+                && shift
+                && !alt
+                && !self.s.is_input()
+                && matches!(self.s.page, Page::Edit | Page::Pair | Page::Inspect) =>
+            {
+                self.act(Action::ExportIdkClip)?;
+                return Ok(());
+            }
             0x53 if ctrl && !alt && !self.s.is_input() => {
                 if self.s.buttons.iter().any(|b| b.action == Action::Save) {
                     self.save_current(shift);
@@ -1546,6 +1570,9 @@ fn run_modal(modal: Modal) -> Result<ModalResult, String> {
             pin_hwnd,
             output::choose(owner, true, prefix)?,
             keep_open,
+        )),
+        Modal::SaveIdkClip { owner, prefix } => Ok(ModalResult::SaveIdkClip(
+            output::choose_idk_clip(owner, prefix)?,
         )),
         Modal::ConfirmOcr {
             owner,
@@ -1755,36 +1782,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
 
 pub fn run() {
     let _process_runtime = native::ProcessRuntime::start();
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.first().map(|s| s.as_os_str()) == Some("--self-test".as_ref()) {
-        let Some(path) = args.get(1) else {
-            std::process::exit(2)
-        };
-        if smoke::check(std::path::Path::new(path)).is_err() {
-            std::process::exit(1)
+    match ici::launch::parse_args(std::env::args_os().skip(1)) {
+        ici::launch::LaunchMode::SelfTest(path) => {
+            let Some(path) = path else {
+                std::process::exit(2)
+            };
+            if smoke::check(&path).is_err() {
+                std::process::exit(1)
+            }
         }
-        return;
-    }
-    if args.first().map(|s| s.as_os_str()) == Some("--export-icons".as_ref()) {
-        let Some(dir) = args.get(1) else {
-            std::process::exit(2)
-        };
-        if export_msix_icons(std::path::Path::new(dir)).is_err() {
-            std::process::exit(1)
+        ici::launch::LaunchMode::ExportIcons(dir) => {
+            let Some(dir) = dir else {
+                std::process::exit(2)
+            };
+            if export_msix_icons(&dir).is_err() {
+                std::process::exit(1)
+            }
         }
-        return;
-    }
-    let demo = args.iter().any(|a| a.as_os_str() == "--demo");
-    let files: Vec<PathBuf> = args
-        .into_iter()
-        .filter(|a| !a.to_string_lossy().starts_with('-'))
-        .take(2)
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .collect();
-    if let Err(e) = launch(demo, files) {
-        tell(&e);
-        std::process::exit(1)
+        ici::launch::LaunchMode::Normal(req) => {
+            let files: Vec<PathBuf> = req.files.into_iter().filter(|p| p.is_file()).collect();
+            if let Err(e) = launch(req.demo, files, req.options) {
+                tell(&e);
+                std::process::exit(1)
+            }
+        }
     }
 }
 
@@ -1956,6 +1977,7 @@ fn create_app() -> Result<App, String> {
             pending_quick: None,
             text: None,
             decode: None,
+            pending_launch: None,
             ocr_boosted: false,
             ocr_sub_offset: None,
             delay: None,
@@ -2005,26 +2027,36 @@ impl Drop for MutexGuard {
     }
 }
 
-fn forward_files_to_running_instance(files: &[PathBuf]) -> bool {
+fn forward_files_to_running_instance(
+    files: &[PathBuf],
+    options: &ici::launch::LaunchOptions,
+) -> bool {
     if files.is_empty() {
         return false;
     }
-    let payload: String = files
+    let resolved: Vec<PathBuf> = files
         .iter()
-        .filter_map(|p| p.canonicalize().ok().or_else(|| Some(p.clone())))
-        .filter_map(|p| p.to_str().map(str::to_string))
-        .collect::<Vec<_>>()
-        .join("\0");
-    if payload.is_empty() || payload.len() > 8192 {
-        return false;
-    }
+        .take(2)
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    let (magic, payload) = if !options.is_default() {
+        let Some(bytes) = ici::launch::encode_copydata_v2(&resolved, options) else {
+            return false;
+        };
+        (ici::launch::COPYDATA_MAGIC_V2, bytes)
+    } else {
+        let Some(bytes) = ici::launch::encode_copydata_v1(&resolved) else {
+            return false;
+        };
+        (ici::launch::COPYDATA_MAGIC_V1, bytes)
+    };
     unsafe {
         let target = FindWindowW(wide("IciPoint").as_ptr(), wide("ici. Just point.").as_ptr());
         if target.is_null() {
             return false;
         }
         let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
-            dwData: COPYDATA_MAGIC,
+            dwData: magic,
             cbData: payload.len() as u32,
             lpData: payload.as_ptr() as *mut _,
         };
@@ -2033,13 +2065,17 @@ fn forward_files_to_running_instance(files: &[PathBuf]) -> bool {
     }
 }
 
-fn launch(demo: bool, files: Vec<PathBuf>) -> Result<(), String> {
+fn launch(
+    demo: bool,
+    files: Vec<PathBuf>,
+    options: ici::launch::LaunchOptions,
+) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let lock = CreateMutexW(null(), 0, wide("Local\\ici.point.desktop").as_ptr());
         if lock.is_null() {
             if GetLastError() == ERROR_ACCESS_DENIED {
-                if !forward_files_to_running_instance(&files) {
+                if !forward_files_to_running_instance(&files, &options) {
                     tell("ici가 이미 실행 중입니다(관리자 권한). 트레이에서 단축키를 확인하세요.");
                 }
                 return Ok(());
@@ -2048,7 +2084,7 @@ fn launch(demo: bool, files: Vec<PathBuf>) -> Result<(), String> {
         }
         let _lock = MutexGuard(lock);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if !forward_files_to_running_instance(&files) {
+            if !forward_files_to_running_instance(&files, &options) {
                 tell("ici가 이미 실행 중입니다. 트레이에서 단축키를 확인하세요.");
             }
             return Ok(());
@@ -2057,7 +2093,8 @@ fn launch(demo: bool, files: Vec<PathBuf>) -> Result<(), String> {
         let hwnd = app.hwnd;
         let entry = app.entry;
         if !files.is_empty() {
-            if let Err(e) = app.open_files_async(files) {
+            let opt = (!options.is_default()).then_some(options);
+            if let Err(e) = app.open_files_async_with_options(files, opt) {
                 destroy_app(app);
                 return Err(e);
             }

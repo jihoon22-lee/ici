@@ -7,10 +7,57 @@ use windows_sys::Win32::{
         DataExchange::*,
         Memory::*,
         Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT},
-        SystemInformation::GetLocalTime,
+        SystemInformation::{GetLocalTime, GetSystemTime},
     },
     UI::Controls::Dialogs::*,
 };
+
+pub fn utc_now_rfc3339() -> String {
+    let mut st = SYSTEMTIME::default();
+    unsafe { GetSystemTime(&mut st) };
+    ici::context::format_utc_rfc3339(
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+    )
+}
+
+pub fn choose_idk_clip(owner: HWND, prefix: &str) -> Result<Option<PathBuf>, String> {
+    let mut path = vec![0u16; 32768];
+    let mut st = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut st) };
+    let default = ici::context::format_clip_filename(
+        prefix, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+    );
+    let name = wide(&default);
+    path[..name.len()].copy_from_slice(&name);
+    let filter = wide("idk 클립 (*.idk.clip.json)\0*.idk.clip.json\0JSON 파일\0*.json\0");
+    let ext = wide("json");
+    let mut params = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as _,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as _,
+        lpstrDefExt: ext.as_ptr(),
+        Flags: OFN_EXPLORER
+            | OFN_DONTADDTORECENT
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_OVERWRITEPROMPT,
+        ..Default::default()
+    };
+    unsafe {
+        if GetSaveFileNameW(&mut params) == 0 {
+            let code = CommDlgExtendedError();
+            if code != 0 {
+                return Err(format!("파일 선택 오류 {code}"));
+            }
+            return Ok(None);
+        }
+    }
+    Ok(Some(PathBuf::from(OsString::from_wide(
+        &path[..path.iter().position(|&u| u == 0).unwrap_or(path.len())],
+    ))))
+}
 
 pub fn choose(owner: HWND, save: bool, prefix: &str) -> Result<Option<PathBuf>, String> {
     let mut path = vec![0u16; 32768];
