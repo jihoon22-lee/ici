@@ -174,6 +174,9 @@ pub struct Config {
     pub default_quick: Option<DefaultQuick>,
     pub delay_sec: Option<u32>,
     pub color_format: Option<ColorFormat>,
+    pub mcp_enabled: Option<bool>,
+    pub ai_endpoint: Option<String>,
+    pub ai_model: Option<String>,
 }
 
 impl Config {
@@ -273,6 +276,28 @@ impl Config {
                         cfg.color_format = Some(f);
                     }
                 }
+                "mcp_enabled" => match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" => cfg.mcp_enabled = Some(true),
+                    "false" | "0" | "off" => cfg.mcp_enabled = Some(false),
+                    _ => {}
+                },
+                "ai_endpoint" => {
+                    if val.is_empty() {
+                        cfg.ai_endpoint = None;
+                    } else if crate::ai::validate_ai_endpoint(val, false).is_ok() {
+                        cfg.ai_endpoint = Some(val.to_string());
+                    }
+                }
+                "ai_model"
+                    if !val.is_empty()
+                        && val.len() <= 128
+                        && val.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'-' | b'_' | b'.' | b':' | b'/')
+                        }) =>
+                {
+                    cfg.ai_model = Some(val.to_string());
+                }
                 _ => {}
             }
         }
@@ -324,6 +349,23 @@ impl Config {
         }
         if let Some(fmt) = self.color_format {
             out.push_str(&format!("color_format = {}\n", fmt.as_str()));
+        }
+        if let Some(enabled) = self.mcp_enabled {
+            out.push_str(&format!("mcp_enabled = {enabled}\n"));
+        }
+        if let Some(ep) = self
+            .ai_endpoint
+            .as_deref()
+            .filter(|u| crate::ai::validate_ai_endpoint(u, false).is_ok())
+        {
+            out.push_str(&format!("ai_endpoint = {ep}\n"));
+        }
+        if let Some(model) = self
+            .ai_model
+            .as_deref()
+            .filter(|m| !m.is_empty() && m.len() <= 128)
+        {
+            out.push_str(&format!("ai_model = {model}\n"));
         }
         out
     }
@@ -384,6 +426,10 @@ impl Config {
             Some(false) => crate::uia::SnapMode::Off,
             Some(true) | None => crate::uia::SnapMode::Element,
         }
+    }
+
+    pub fn is_mcp_enabled(&self) -> bool {
+        self.mcp_enabled.unwrap_or(false)
     }
 
     pub fn load_default() -> Self {
@@ -471,6 +517,9 @@ mod tests {
             default_quick: Some(DefaultQuick::Copy),
             delay_sec: Some(5),
             color_format: Some(ColorFormat::Rgb),
+            mcp_enabled: Some(true),
+            ai_endpoint: Some("http://127.0.0.1:5272/v1/chat/completions".into()),
+            ai_model: Some("phi-4-mini".into()),
         };
         let text = cfg.serialize();
         assert_eq!(Config::parse(&text), cfg);
@@ -513,6 +562,11 @@ unknown_key = hello
             crate::uia::SnapMode::Window
         );
         assert_eq!(Config::parse("snap_mode = invalid\n").snap_mode, None);
+        assert!(!Config::default().is_mcp_enabled());
+        assert_eq!(
+            Config::parse("ai_endpoint = https://evil.example.com/v1\n").ai_endpoint,
+            None
+        );
     }
 
     #[test]

@@ -95,8 +95,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     // OCR
     HelpEntry {
         page: PageKind::Ocr,
-        keycap: "Ctrl+1~4",
-        desc: "원문 · 한 줄 · TSV · Markdown 전환",
+        keycap: "Ctrl+1~5",
+        desc: "원문 · 한 줄 · TSV · Markdown · 코드 블록",
     },
     HelpEntry {
         page: PageKind::Ocr,
@@ -232,7 +232,7 @@ mod tests {
         let text = tray_help_text("0.3.0", "Ctrl + Alt + I");
         assert!(text.contains("Ctrl + Alt + I"));
         assert!(text.contains("Alt+방향키"));
-        assert!(text.contains("Ctrl+1~4"));
+        assert!(text.contains("Ctrl+1~5"));
         assert!(text.contains("^C / C / ^S"));
     }
 }

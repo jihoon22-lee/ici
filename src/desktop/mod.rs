@@ -1,5 +1,7 @@
 mod actions;
+mod ai;
 mod draw;
+mod ipc;
 mod native;
 mod output;
 mod pin;
@@ -186,6 +188,12 @@ enum Modal {
         owner: HWND,
         prefix: &'static str,
     },
+    ConfirmPublishMcp {
+        owner: HWND,
+        context_json: String,
+        summary: String,
+        has_warning: bool,
+    },
     ConfirmOcr {
         owner: HWND,
         tag: String,
@@ -203,6 +211,7 @@ enum ModalResult {
     OpenFile(Monitor, Option<PathBuf>),
     SaveFile(Option<HWND>, Option<PathBuf>, bool),
     SaveIdkClip(Option<PathBuf>),
+    ConfirmPublishMcp(bool, String),
     ConfirmOcr(bool, String, bool, bool),
     Done,
 }
@@ -229,6 +238,9 @@ struct App {
     frame: Option<task::Task<CaptureFrame>>,
     uia_task: Option<task::Task<ici::uia::UiaSnapshot>>,
     uia_stage2_task: Option<task::Task<ici::uia::UiaSnapshot>>,
+    ai_task: Option<task::Task<ici::ai::AiResult>>,
+    mcp: Option<ipc::McpServer>,
+    active_point_req: Option<ipc::PendingPoint>,
     pending_windows: Vec<Area>,
     pending_quick: Option<Quick>,
     text: Option<task::Task<ici::ocr::Reading>>,
@@ -259,9 +271,14 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(req) = self.active_point_req.take() {
+            req.cancel();
+        }
+        self.mcp = None;
         self.frame = None;
         self.uia_task = None;
         self.uia_stage2_task = None;
+        self.ai_task = None;
         self.text = None;
         self.decode = None;
         self.destroy_countdown();
@@ -302,6 +319,7 @@ impl App {
             self.s.language = lang.clone();
         }
         self.s.pair_vertical = self.config.pair_vertical;
+        self.s.ai_configured = self.config.ai_endpoint.is_some();
     }
     fn save_config(&self) {
         if !cfg!(test) {
@@ -522,6 +540,34 @@ impl App {
                 if !self.poll()? {
                     return Ok(true);
                 }
+            }
+            ipc::WM_APP_MCP => {
+                let pending = self
+                    .mcp
+                    .as_ref()
+                    .and_then(ipc::McpServer::try_take_point_request);
+                if let Some(req) = pending {
+                    if self.s.page == Page::Hidden
+                        && !self.waiting()
+                        && self.active_point_req.is_none()
+                    {
+                        self.s.mcp_banner = Some(format!(
+                            "{}이(가) 화면 지정을 요청했습니다 — '{}' · Esc 취소 시 0바이트 반환",
+                            req.req.client_name, req.req.reason
+                        ));
+                        self.active_point_req = Some(req);
+                        if let Err(e) = self.call(Source::Monitor) {
+                            if let Some(r) = self.active_point_req.take() {
+                                r.cancel();
+                            }
+                            self.s.mcp_banner = None;
+                            return Err(e);
+                        }
+                    } else {
+                        req.cancel();
+                    }
+                }
+                return Ok(true);
             }
             WM_DISPLAYCHANGE => self.handle_display_change(),
             WM_POWERBROADCAST if wp == PBT_APMSUSPEND as usize => self.handle_suspend(),
@@ -1378,6 +1424,7 @@ impl App {
             0x31..=0x34 if self.s.page == Page::Ocr && ctrl && !alt => {
                 Action::Format(key as usize - 0x31)
             }
+            0x35 if self.s.page == Page::Ocr && ctrl && !alt => Action::CodeBlock,
             0x42 if self.s.page == Page::Ocr && ctrl && !alt => Action::Boost,
             0x4c if self.s.page == Page::Ocr && ctrl && !alt && !self.s.ocr_langs.is_empty() => {
                 // Cycle through Auto ("") -> all installed OCR languages (no 3-language cap).
@@ -1413,6 +1460,18 @@ impl App {
                     return Err(e);
                 }
                 self.show_toast("클립보드 이미지를 B 참고 화면으로 불러왔습니다.", false);
+                return Ok(());
+            }
+            0x41 if ctrl
+                && shift
+                && !alt
+                && !self.s.is_input()
+                && matches!(
+                    self.s.page,
+                    Page::Edit | Page::Pair | Page::Inspect | Page::Ocr
+                ) =>
+            {
+                self.act(Action::PublishMcp)?;
                 return Ok(());
             }
             0x45 if ctrl
@@ -1599,6 +1658,28 @@ fn run_modal(modal: Modal) -> Result<ModalResult, String> {
         Modal::SaveIdkClip { owner, prefix } => Ok(ModalResult::SaveIdkClip(
             output::choose_idk_clip(owner, prefix)?,
         )),
+        Modal::ConfirmPublishMcp {
+            owner,
+            context_json,
+            summary,
+            has_warning,
+        } => {
+            let icon = if has_warning {
+                MB_ICONWARNING
+            } else {
+                MB_ICONQUESTION
+            };
+            let ok = cfg!(test)
+                || unsafe {
+                    MessageBoxW(
+                        owner,
+                        wide(&summary).as_ptr(),
+                        wide("ici MCP 1회 전송 확인").as_ptr(),
+                        MB_OKCANCEL | icon,
+                    ) == IDOK
+                };
+            Ok(ModalResult::ConfirmPublishMcp(ok, context_json))
+        }
         Modal::ConfirmOcr {
             owner,
             tag,
@@ -1982,6 +2063,11 @@ fn create_app() -> Result<App, String> {
             return Err("트레이 아이콘 등록 실패".into());
         }
         class_guard.armed = false;
+        let mcp = if !cfg!(test) && config.is_mcp_enabled() {
+            ipc::McpServer::start(hwnd).ok()
+        } else {
+            None
+        };
         let mut app = App {
             hwnd,
             pins: vec![],
@@ -2000,6 +2086,9 @@ fn create_app() -> Result<App, String> {
             frame: None,
             uia_task: None,
             uia_stage2_task: None,
+            ai_task: None,
+            mcp,
+            active_point_req: None,
             pending_windows: vec![],
             pending_quick: None,
             text: None,
@@ -2155,7 +2244,7 @@ fn launch(
                 }
                 if m.wParam == VK_ESCAPE as usize
                     || m.wParam == VK_F1 as usize
-                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x34 | 0x42 | 0x4c)
+                    || ctrl && matches!(m.wParam as u16, VK_RETURN | 0x31..=0x35 | 0x42 | 0x4c)
                 {
                     SendMessageW(hwnd, WM_KEYDOWN, m.wParam, m.lParam);
                     continue;

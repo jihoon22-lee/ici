@@ -1161,12 +1161,19 @@ impl Session {
             && self.entry_frame.w > 0
         {
             let is_uia = self.ocr_source_label == "UIA 원본";
+            let is_ai = self.ocr_source_label.starts_with("AI 추정");
             let bw = s.measure_line(self.ocr_source_label, px(11), true) + px(16);
             let bh = px(22);
             let bx = self.entry_frame.right() - bw - px(6);
             let by = (self.entry_frame.y - bh - px(6)).max(px(6));
             let badge = Area::new(bx, by, bw, bh);
-            let accent = if is_uia { MINT } else { MUTED };
+            let accent = if is_ai {
+                super::CLICK_THROUGH_ACCENT
+            } else if is_uia {
+                MINT
+            } else {
+                MUTED
+            };
             s.canvas(|c| {
                 c.fill_rounded_rect(badge, px(6) as f32, DOCK, 240);
                 c.stroke_rounded_rect(badge, px(6) as f32, 1.0, accent, 220);

@@ -56,6 +56,9 @@ pub enum Action {
     Text,
     ZoomCycle,
     ExportIdkClip,
+    PublishMcp,
+    CodeBlock,
+    AiRefine,
     Help,
     Close,
 }
@@ -163,6 +166,8 @@ pub struct Session {
     pub ocr_loading: bool,
     pub ocr_boosted: bool,
     pub ocr_source_label: &'static str,
+    pub mcp_banner: Option<String>,
+    pub ai_configured: bool,
     pub entry: Area,
     pub entry_frame: Area,
     pub scale: f64,
@@ -238,6 +243,8 @@ impl Default for Session {
             ocr_loading: false,
             ocr_boosted: false,
             ocr_source_label: "",
+            mcp_banner: None,
+            ai_configured: false,
             entry: Area::default(),
             entry_frame: Area::default(),
             scale: 1.,
@@ -758,6 +765,9 @@ impl Session {
                 self.inspect.as_ref().is_some_and(Inspect::can_measure)
             }
             Action::ExportIdkClip => !self.shots.is_empty(),
+            Action::PublishMcp => !self.shots.is_empty(),
+            Action::CodeBlock => !self.ocr_drafts[0].is_empty(),
+            Action::AiRefine => self.ai_configured && !self.shots.is_empty(),
             _ => true,
         }
     }

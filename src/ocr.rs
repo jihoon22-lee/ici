@@ -30,9 +30,74 @@ impl Reading {
     pub fn one_line(&self) -> String {
         self.text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
+
+    /// Deterministic zero-AI fenced code block preserving indentation using
+    /// word left-margin (`bounds.x`) histogram. Falls back to raw text when words are empty.
+    pub fn format_code_block(&self) -> String {
+        if self.words.is_empty() {
+            return format!("```\r\n{}\r\n```", self.text);
+        }
+        let mut words: Vec<&Word> = self
+            .words
+            .iter()
+            .filter(|w| w.bounds.w > 0 && w.bounds.h > 0 && !w.text.trim().is_empty())
+            .collect();
+        if words.is_empty() {
+            return format!("```\r\n{}\r\n```", self.text);
+        }
+        let mut heights: Vec<i32> = words.iter().map(|w| w.bounds.h).collect();
+        heights.sort_unstable();
+        let em = heights[heights.len() / 2].max(6);
+        let center_y = |w: &Word| w.bounds.y + w.bounds.h / 2;
+        words.sort_by_key(|w| center_y(w));
+
+        let mut lines: Vec<Vec<&Word>> = Vec::new();
+        for w in words {
+            let same = lines.last().is_some_and(|row| {
+                let r0 = row[0];
+                let overlap = (w.bounds.bottom().min(r0.bounds.bottom())
+                    - w.bounds.y.max(r0.bounds.y))
+                .max(0);
+                let min_h = w.bounds.h.min(r0.bounds.h).max(1);
+                overlap * 100 >= min_h * 45 || (center_y(w) - center_y(r0)).abs() <= em / 2
+            });
+            if same && let Some(last) = lines.last_mut() {
+                last.push(w);
+            } else {
+                lines.push(vec![w]);
+            }
+        }
+        for line in &mut lines {
+            line.sort_by_key(|w| w.bounds.x);
+        }
+        let min_x = lines
+            .iter()
+            .filter_map(|l| l.first().map(|w| w.bounds.x))
+            .min()
+            .unwrap_or(0);
+        let mut pos_deltas: Vec<i32> = lines
+            .iter()
+            .filter_map(|l| l.first().map(|w| w.bounds.x - min_x))
+            .filter(|&d| d >= em / 2)
+            .collect();
+        pos_deltas.sort_unstable();
+        let indent_step = pos_deltas.first().copied().unwrap_or(em * 2).max(em.max(6));
+        let mut body = Vec::with_capacity(lines.len());
+        for line in lines {
+            let lead = line.first().map_or(0, |w| (w.bounds.x - min_x).max(0));
+            let levels = ((lead + indent_step / 2) / indent_step).clamp(0, 12) as usize;
+            let text = line
+                .into_iter()
+                .map(|w| w.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            body.push(format!("{}{}", "  ".repeat(levels), text));
+        }
+        format!("```\r\n{}\r\n```", body.join("\r\n"))
+    }
 }
 
-fn sanitize_cell_chars(cell: &str) -> String {
+pub(crate) fn sanitize_cell_chars(cell: &str) -> String {
     let mut clean = String::with_capacity(cell.len());
     for ch in cell.chars() {
         match ch {

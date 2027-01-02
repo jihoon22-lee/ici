@@ -113,7 +113,9 @@ impl Session {
         } else {
             ""
         };
-        let mut label = if !self.hint.is_empty() {
+        let mut label = if let Some(banner) = &self.mcp_banner {
+            banner.clone()
+        } else if !self.hint.is_empty() {
             self.hint.clone()
         } else if self.shots.is_empty() {
             let snap_note = if self.snap_mode != ici::uia::SnapMode::Off
