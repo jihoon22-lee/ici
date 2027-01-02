@@ -123,7 +123,10 @@ pub struct Session {
     pub zoom: super::zoom::Zoom,
     pub match_size: bool,
     pub windows: Vec<Area>,
-    pub window_snap: bool,
+    pub snap_mode: ici::uia::SnapMode,
+    /// Ephemeral Stage-1 UIA snapshot (metadata only). ALWAYS discarded alongside `input = None`.
+    pub uia_snapshot: Option<ici::uia::UiaSnapshot>,
+    pub last_uia_hwnd: isize,
     pub same_rect: Option<Area>,
     pub last_crop: Option<Area>,
     pub inspect: Option<Inspect>,
@@ -156,8 +159,10 @@ pub struct Session {
     pub show_help: bool,
     pub focused_btn: Option<usize>,
     pub select_chips: [(Area, Quick); 4],
+    pub redact_chips: Cell<Option<(Area, Area)>>,
     pub ocr_loading: bool,
     pub ocr_boosted: bool,
+    pub ocr_source_label: &'static str,
     pub entry: Area,
     pub entry_frame: Area,
     pub scale: f64,
@@ -189,7 +194,9 @@ impl Default for Session {
             zoom: Default::default(),
             match_size: false,
             windows: vec![],
-            window_snap: false,
+            snap_mode: ici::uia::SnapMode::Off,
+            uia_snapshot: None,
+            last_uia_hwnd: 0,
             same_rect: None,
             last_crop: None,
             inspect: None,
@@ -227,8 +234,10 @@ impl Default for Session {
                 (Area::default(), Quick::Text),
                 (Area::default(), Quick::Pin),
             ],
+            redact_chips: Cell::new(None),
             ocr_loading: false,
             ocr_boosted: false,
+            ocr_source_label: "",
             entry: Area::default(),
             entry_frame: Area::default(),
             scale: 1.,
@@ -299,7 +308,9 @@ impl Session {
         self.zoom = Default::default();
         self.match_size = false;
         self.windows.clear();
-        self.window_snap = false;
+        self.snap_mode = ici::uia::SnapMode::Off;
+        self.uia_snapshot = None;
+        self.last_uia_hwnd = 0;
         self.same_rect = None;
         self.inspect = None;
         self.cursor = Point::new(screen.w / 2, screen.h / 2);
@@ -323,8 +334,11 @@ impl Session {
         self.cursor.x = (self.cursor.x + dx).clamp(self.view.x, max_x);
         self.cursor.y = (self.cursor.y + dy).clamp(self.view.y, max_y);
     }
-    pub fn hovered_window(&self) -> Option<Area> {
-        if self.page != Page::Select || !self.window_snap || self.down.is_some() || self.match_size
+    pub fn hovered_snap(&self) -> Option<(Area, Option<&'static str>)> {
+        if self.page != Page::Select
+            || self.snap_mode == ici::uia::SnapMode::Off
+            || self.down.is_some()
+            || self.match_size
         {
             return None;
         }
@@ -333,7 +347,23 @@ impl Session {
             return None;
         }
         let pt = self.view.map(self.cursor, img.w, img.h);
-        self.windows.iter().copied().find(|w| w.contains(pt))
+        if self.snap_mode == ici::uia::SnapMode::Element
+            && let Some(el) = self
+                .uia_snapshot
+                .as_ref()
+                .and_then(|u| u.hit_test(pt.x, pt.y))
+            && el.bounds.w < img.w.max(1)
+        {
+            return Some((el.bounds, Some(el.kind.pill_label())));
+        }
+        self.windows
+            .iter()
+            .copied()
+            .find(|w| w.contains(pt))
+            .map(|r| (r, None))
+    }
+    pub fn hovered_window(&self) -> Option<Area> {
+        self.hovered_snap().map(|(area, _)| area)
     }
     pub fn selection(&self) -> Option<Area> {
         let img = self.input.as_ref()?;
@@ -369,7 +399,9 @@ impl Session {
         let Some(shot) = self.input.as_ref().and_then(|img| img.crop(rect)) else {
             return Ok(false);
         };
+        self.last_uia_hwnd = self.uia_snapshot.as_ref().map_or(0, |u| u.source_hwnd);
         self.input = None;
+        self.uia_snapshot = None;
         self.down = None;
         self.last_crop = Some(rect);
         self.shots.push(Shot::new(shot));
@@ -447,7 +479,7 @@ impl Session {
         if self.page == Page::Select {
             let raw_span = self.down.map(|d| Area::span(d, self.cursor));
             let snapped = if !self.match_size
-                && self.window_snap
+                && self.snap_mode != ici::uia::SnapMode::Off
                 && raw_span.is_some_and(|r| r.w < 4 && r.h < 4)
             {
                 let prev_down = self.down.take();
@@ -465,8 +497,10 @@ impl Session {
             let Some(shot) = self.input.as_ref().and_then(|img| img.crop(rect)) else {
                 return Ok(());
             };
-            // The only copy of the full frame is discarded before editing or exporting.
+            // The only copy of the full frame AND full-monitor UIA snapshot are discarded immediately.
+            self.last_uia_hwnd = self.uia_snapshot.as_ref().map_or(0, |u| u.source_hwnd);
             self.input = None;
+            self.uia_snapshot = None;
             self.last_crop = Some(rect);
             self.shots.push(Shot::new(shot));
             self.active_idx = self.shots.len() - 1;
@@ -653,8 +687,10 @@ impl Session {
         }
         self.shade.take();
         self.input = None;
+        self.uia_snapshot = None;
         self.windows.clear();
-        self.window_snap = false;
+        self.snap_mode = ici::uia::SnapMode::Off;
+        self.redact_chips.set(None);
         if matches!(page, Page::Edit | Page::Inspect | Page::Ocr) {
             if let Some(pic) = &preview {
                 self.zoom.reset_if_changed(pic.bounds());
@@ -733,6 +769,19 @@ impl Session {
             .iter()
             .find(|b| b.area.contains(p))
             .map(|b| b.action)
+    }
+    pub fn redact_chip_hit(&self, p: Point) -> Option<bool> {
+        if self.page != Page::Edit || self.show_help {
+            return None;
+        }
+        let (apply, dismiss) = self.redact_chips.get()?;
+        if apply.contains(p) {
+            Some(true)
+        } else if dismiss.contains(p) {
+            Some(false)
+        } else {
+            None
+        }
     }
     pub fn select_chip_hit(&self, p: Point) -> Option<Quick> {
         if self.page != Page::Select

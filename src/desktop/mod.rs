@@ -10,6 +10,7 @@ mod timings;
 mod tray;
 #[cfg(test)]
 mod ui_tests;
+mod uia;
 mod zoom;
 
 use ici::{
@@ -226,6 +227,8 @@ struct App {
     paint_buffer: RefCell<Option<draw::Surface>>,
 
     frame: Option<task::Task<CaptureFrame>>,
+    uia_task: Option<task::Task<ici::uia::UiaSnapshot>>,
+    uia_stage2_task: Option<task::Task<ici::uia::UiaSnapshot>>,
     pending_windows: Vec<Area>,
     pending_quick: Option<Quick>,
     text: Option<task::Task<ici::ocr::Reading>>,
@@ -257,6 +260,8 @@ struct App {
 impl Drop for App {
     fn drop(&mut self) {
         self.frame = None;
+        self.uia_task = None;
+        self.uia_stage2_task = None;
         self.text = None;
         self.decode = None;
         self.destroy_countdown();
@@ -589,6 +594,15 @@ impl App {
                 }
                 if let Some(mode) = self.s.select_chip_hit(p) {
                     self.s.quick = mode;
+                    invalidate(self.hwnd);
+                    return Ok(true);
+                }
+                if let Some(apply) = self.s.redact_chip_hit(p) {
+                    if apply {
+                        self.apply_redact_hints();
+                    } else {
+                        self.dismiss_redact_hints();
+                    }
                     invalidate(self.hwnd);
                     return Ok(true);
                 }
@@ -1023,6 +1037,7 @@ impl App {
                 match self.capture_origin {
                     CaptureOrigin::Monitor(mon) => {
                         self.last_region = Some((mon, rect));
+                        self.start_uia_stage2(rect);
                     }
                     CaptureOrigin::Demo => {
                         self.demo_last_crop = Some(rect);
@@ -1074,12 +1089,18 @@ impl App {
             }
             0x4c => s.lens = !s.lens,
             0x51 => s.toggle_size(),
-            0x57 if !s.windows.is_empty() && s.down.is_none() => {
-                s.window_snap = !s.window_snap;
+            0x57 if (!s.windows.is_empty() || s.uia_snapshot.is_some()) && s.down.is_none() => {
+                let next = s.snap_mode.next();
+                s.snap_mode = next;
+                self.config.snap_mode = Some(next);
+                self.save_config();
             }
             0x47 if s.down.is_none() && s.same_rect.is_some() => {
                 if s.select_same_rect()? {
                     self.paint_buffer.take();
+                    if let Some(rect) = self.s.last_crop {
+                        self.start_uia_stage2(rect);
+                    }
                     if self.s.shots.len() == 1
                         && let Some(action) = self.s.quick.action()
                     {
@@ -1401,6 +1422,10 @@ impl App {
                 && matches!(self.s.page, Page::Edit | Page::Pair | Page::Inspect) =>
             {
                 self.act(Action::ExportIdkClip)?;
+                return Ok(());
+            }
+            0x52 if ctrl && shift && !alt && self.s.page == Page::Edit => {
+                self.apply_redact_hints();
                 return Ok(());
             }
             0x53 if ctrl && !alt && !self.s.is_input() => {
@@ -1973,6 +1998,8 @@ fn create_app() -> Result<App, String> {
             previous: null_mut(),
             paint_buffer: RefCell::new(None),
             frame: None,
+            uia_task: None,
+            uia_stage2_task: None,
             pending_windows: vec![],
             pending_quick: None,
             text: None,

@@ -170,6 +170,7 @@ pub struct Config {
     pub ocr_lang: Option<String>,
     pub pair_vertical: Option<bool>,
     pub window_snap: Option<bool>,
+    pub snap_mode: Option<crate::uia::SnapMode>,
     pub default_quick: Option<DefaultQuick>,
     pub delay_sec: Option<u32>,
     pub color_format: Option<ColorFormat>,
@@ -250,6 +251,11 @@ impl Config {
                     "false" | "0" | "off" => cfg.window_snap = Some(false),
                     _ => {}
                 },
+                "snap_mode" => {
+                    if let Some(m) = crate::uia::SnapMode::parse(val) {
+                        cfg.snap_mode = Some(m);
+                    }
+                }
                 "default_quick" => {
                     if let Some(q) = DefaultQuick::parse(val) {
                         cfg.default_quick = Some(q);
@@ -306,6 +312,9 @@ impl Config {
         }
         if let Some(snap) = self.window_snap {
             out.push_str(&format!("window_snap = {snap}\n"));
+        }
+        if let Some(mode) = self.snap_mode {
+            out.push_str(&format!("snap_mode = {}\n", mode.as_str()));
         }
         if let Some(q) = self.default_quick {
             out.push_str(&format!("default_quick = {}\n", q.as_str()));
@@ -365,6 +374,16 @@ impl Config {
             }
         }
         Err(last_err)
+    }
+
+    pub fn resolved_snap_mode(&self) -> crate::uia::SnapMode {
+        if let Some(mode) = self.snap_mode {
+            return mode;
+        }
+        match self.window_snap {
+            Some(false) => crate::uia::SnapMode::Off,
+            Some(true) | None => crate::uia::SnapMode::Element,
+        }
     }
 
     pub fn load_default() -> Self {
@@ -448,6 +467,7 @@ mod tests {
             ocr_lang: Some("en-US".into()),
             pair_vertical: Some(true),
             window_snap: Some(false),
+            snap_mode: Some(crate::uia::SnapMode::Element),
             default_quick: Some(DefaultQuick::Copy),
             delay_sec: Some(5),
             color_format: Some(ColorFormat::Rgb),
@@ -480,6 +500,19 @@ unknown_key = hello
         assert_eq!(parsed.shortcut, Some(1));
         assert_eq!(parsed.pair_vertical, Some(false));
         assert_eq!(Config::parse("pair_layout = auto\n").pair_vertical, None);
+        assert_eq!(
+            Config::parse("window_snap = false\n").resolved_snap_mode(),
+            crate::uia::SnapMode::Off
+        );
+        assert_eq!(
+            Config::parse("window_snap = true\n").resolved_snap_mode(),
+            crate::uia::SnapMode::Element
+        );
+        assert_eq!(
+            Config::parse("snap_mode = window\nwindow_snap = false\n").resolved_snap_mode(),
+            crate::uia::SnapMode::Window
+        );
+        assert_eq!(Config::parse("snap_mode = invalid\n").snap_mode, None);
     }
 
     #[test]

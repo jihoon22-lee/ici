@@ -15,4 +15,5 @@ pub mod pin_math;
 pub mod save;
 pub mod task;
 pub mod theme;
+pub mod uia;
 pub mod zoom;

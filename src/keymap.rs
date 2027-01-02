@@ -29,7 +29,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         page: PageKind::Select,
         keycap: "W",
-        desc: "창 자동 스냅 켜기/끄기 (클릭 선택)",
+        desc: "창·UIA 요소 스냅 순환 (끔 · 창 · 요소)",
     },
     HelpEntry {
         page: PageKind::Select,

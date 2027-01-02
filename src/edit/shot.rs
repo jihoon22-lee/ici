@@ -39,6 +39,11 @@ pub struct Shot {
     checkpoints: Vec<(usize, Arc<Image>)>,
     selected: Option<usize>,
     pub note: String,
+    /// Ephemeral post-crop UIA snapshot (cleared on finish/teardown).
+    pub uia: Option<crate::uia::UiaSnapshot>,
+    /// Non-destructive privacy redaction suggestions (never auto-applied).
+    pub redact_hints: Vec<crate::uia::RedactSuggestion>,
+    pub redact_dismissed: bool,
 }
 
 impl Shot {
@@ -56,7 +61,31 @@ impl Shot {
             checkpoints: Vec::new(),
             selected: None,
             note: String::new(),
+            uia: None,
+            redact_hints: Vec::new(),
+            redact_dismissed: false,
         }
+    }
+
+    pub fn clear_sensitive_metadata(&mut self) {
+        self.uia = None;
+        self.redact_hints.clear();
+        self.redact_dismissed = false;
+    }
+
+    pub fn unapplied_redact_count(&self) -> usize {
+        if self.redact_dismissed {
+            return 0;
+        }
+        let masks: Vec<Area> = self
+            .editable_marks()
+            .filter(|(m, _)| m.tool == Tool::Mask)
+            .map(|(m, _)| Area::span(m.a, m.b))
+            .collect();
+        self.redact_hints
+            .iter()
+            .filter(|h| masks.iter().all(|m| m.clip(h.bounds).is_none()))
+            .count()
     }
 
     /// Release intermediate undo checkpoints (e.g. when entering Pair/Inspect)

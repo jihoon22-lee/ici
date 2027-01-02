@@ -20,7 +20,12 @@ impl App {
             consider(rem.min(250).saturating_add(16));
         }
         // Background tasks wake immediately via WM_APP_TASK; timer only guards timeouts.
-        if self.frame.is_some() || self.text.is_some() || self.decode.is_some() {
+        if self.frame.is_some()
+            || self.text.is_some()
+            || self.decode.is_some()
+            || self.uia_task.is_some()
+            || self.uia_stage2_task.is_some()
+        {
             consider(250);
         }
         soonest
@@ -91,8 +96,11 @@ impl App {
         }
     }
     pub(super) fn stop_capture(&mut self) {
-        if self.waiting() {
+        if self.waiting() || self.uia_task.is_some() {
             self.frame = None;
+            self.uia_task = None;
+            self.uia_stage2_task = None;
+            self.s.uia_snapshot = None;
             self.delay = None;
             self.pending_quick = None;
             self.destroy_countdown();
@@ -147,12 +155,54 @@ impl App {
         } else {
             vec![]
         };
+        // Launch Stage-1 UIA metadata snapshot in parallel (non-blocking, ≤25ms, no Name/Value read).
+        if auto_crop.is_none() && self.config.resolved_snap_mode() != ici::uia::SnapMode::Off {
+            let skip = self.hwnd as isize;
+            let mon_area = display.area;
+            self.uia_task = task::Task::start_with_notify(
+                task::TaskKind::Uia,
+                2,
+                move || unsafe {
+                    PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+                },
+                move |cancel| Ok(uia::collect_stage1(mon_area, skip, cancel)),
+            )
+            .ok();
+        } else {
+            self.uia_task = None;
+        }
         if let Err(e) = self.sync_timer() {
             self.frame = None;
+            self.uia_task = None;
             self.pending_windows.clear();
             return Err(e);
         }
         Ok(())
+    }
+    pub(super) fn start_uia_stage2(&mut self, crop_local: Area) {
+        let CaptureOrigin::Monitor(_) = self.capture_origin else {
+            return;
+        };
+        let mon = self.s.screen;
+        let crop_screen = Area::new(
+            mon.x + crop_local.x,
+            mon.y + crop_local.y,
+            crop_local.w,
+            crop_local.h,
+        );
+        let hwnd_hint = self.s.last_uia_hwnd;
+        let skip = self.hwnd as isize;
+        let notify_hwnd = self.hwnd as isize;
+        self.uia_stage2_task = task::Task::start_with_notify(
+            task::TaskKind::Uia,
+            2,
+            move || unsafe {
+                PostMessageW(notify_hwnd as HWND, WM_APP_TASK, 0, 0);
+            },
+            move |cancel| Ok(uia::enrich_stage2(crop_screen, hwnd_hint, skip, cancel)),
+        )
+        .ok();
+        let _ = self.sync_timer();
     }
     pub(super) fn switch_select_monitor(&mut self) -> Result<(), String> {
         if self.s.page != Page::Select || self.s.down.is_some() || self.waiting() {
@@ -170,8 +220,10 @@ impl App {
             .position(|m| m.handle == cur_handle)
             .unwrap_or(0);
         let next_mon = monitors[(cur_idx + 1) % monitors.len()];
-        // Immediately discard the current monitor's full-screen frame before switching.
+        // Immediately discard the current monitor's full-screen frame and UIA snapshot before switching.
         self.s.input = None;
+        self.s.uia_snapshot = None;
+        self.uia_task = None;
         self.s.shade.take();
         self.s.windows.clear();
         self.s.page = Page::Hidden;
@@ -323,6 +375,35 @@ impl App {
             self.open(img, m, windows, auto_crop, CaptureOrigin::Monitor(m.handle))?;
             dirty = true;
         }
+        if let Some(task) = &self.uia_task
+            && let Some(result) = task.take()
+        {
+            self.uia_task = None;
+            let _ = self.sync_timer();
+            if self.s.page == Page::Select
+                && let Ok(snap) = result
+            {
+                self.s.uia_snapshot = Some(snap);
+                dirty = true;
+            }
+            // Otherwise drop immediately (never retain full-monitor UIA after Select).
+        }
+        if let Some(task) = &self.uia_stage2_task
+            && let Some(result) = task.take()
+        {
+            self.uia_stage2_task = None;
+            let _ = self.sync_timer();
+            if matches!(self.s.page, Page::Edit | Page::Ocr)
+                && let Ok(snap) = result
+                && let Some(shot) = self.s.active_shot_mut()
+            {
+                let hints = ici::uia::detect_privacy_hints(Some(&snap), None);
+                shot.uia = Some(snap);
+                shot.redact_hints = hints;
+                shot.redact_dismissed = false;
+                dirty = true;
+            }
+        }
         if let Some(task) = &self.text {
             let Some(result) = task.take() else {
                 return Ok(dirty);
@@ -381,6 +462,21 @@ impl App {
                     ];
                     self.s.ocr_originals = drafts.clone();
                     self.s.ocr_drafts = drafts;
+                    self.s.ocr_source_label = "Windows OCR";
+                    if let Some(shot) = self.s.active_shot_mut() {
+                        let ocr_reading = ici::ocr::Reading {
+                            text: self.s.ocr_drafts[0].clone(),
+                            table: None,
+                            markdown_table: None,
+                            words: self.s.ocr_words.clone(),
+                        };
+                        let hints =
+                            ici::uia::detect_privacy_hints(shot.uia.as_ref(), Some(&ocr_reading));
+                        if !hints.is_empty() {
+                            shot.redact_hints = hints;
+                            shot.redact_dismissed = false;
+                        }
+                    }
                     self.s.hint =
                         "원본 단어 클릭(Ctrl+클릭 즉시 복사) · 드래그 추출 · Shift+드래그 부분 재인식"
                             .into();
@@ -664,7 +760,11 @@ impl App {
             }
         }
         self.s.windows = windows;
-        self.s.window_snap = !self.s.windows.is_empty() && self.config.window_snap.unwrap_or(true);
+        self.s.snap_mode = if self.s.windows.is_empty() && self.uia_task.is_none() {
+            ici::uia::SnapMode::Off
+        } else {
+            self.config.resolved_snap_mode()
+        };
         let candidate_same = match origin {
             CaptureOrigin::Demo => self.demo_last_crop,
             CaptureOrigin::Monitor(handle) => self
@@ -755,6 +855,7 @@ impl App {
         self.ocr_sub_offset = None;
         self.s.ocr_loading = false;
         self.s.ocr_boosted = false;
+        self.s.ocr_source_label = "";
         CALLOUT_PLAIN_ENTER.with(|c| c.set(false));
         let _ = self.sync_timer();
         self.s.ocr_drafts = Default::default();
@@ -894,7 +995,50 @@ impl App {
             self.config.ocr_lang = (!tag.is_empty()).then(|| tag.clone());
             self.save_config();
         }
+        // Try Zero-OCR lossless extraction from post-crop Stage-2 UIA first (<1ms).
+        if !boost
+            && self.s.page != Page::Ocr
+            && let Some(uia_snap) = self.s.active_shot().and_then(|s| s.uia.as_ref())
+            && let Some(reading) = uia_snap.extract_reading()
+        {
+            let excluded = uia_snap.password_fields_excluded;
+            self.ocr_sub_offset = None;
+            self.ocr_boosted = false;
+            self.s.ocr_boosted = false;
+            self.s.ocr_loading = false;
+            self.s.ocr_source_label = "UIA 원본";
+            self.entry_page(Page::Ocr, &reading.text)?;
+            self.set_entry(&reading.text);
+            self.s.ocr_format = 0;
+            self.s.ocr_selected_word = None;
+            let one = reading.one_line();
+            self.s.ocr_words = reading.words.clone();
+            let drafts = [
+                reading.text.clone(),
+                one,
+                reading.table.clone().unwrap_or_default(),
+                reading.markdown_table.clone().unwrap_or_default(),
+            ];
+            self.s.ocr_originals = drafts.clone();
+            self.s.ocr_drafts = drafts;
+            if let Some(shot) = self.s.active_shot_mut() {
+                let hints = ici::uia::detect_privacy_hints(shot.uia.as_ref(), Some(&reading));
+                if !hints.is_empty() {
+                    shot.redact_hints = hints;
+                    shot.redact_dismissed = false;
+                }
+            }
+            self.s.hint = if excluded > 0 {
+                format!(
+                    "UIA 원본 추출 (비밀번호 입력칸 {excluded}곳 제외됨) · Ctrl+B로 Windows OCR 2× 전환"
+                )
+            } else {
+                "UIA 원본 추출 (무손실) · Ctrl+B로 Windows OCR 2× 전환".into()
+            };
+            return Ok(());
+        }
         self.ocr_sub_offset = None;
+        self.s.ocr_source_label = "";
         self.entry_page(Page::Ocr, &existing)?;
         self.s.language = tag.clone();
         self.s.layout();
@@ -960,6 +1104,8 @@ impl App {
     pub(super) fn finish(&mut self) {
         self.stop_capture();
         self.decode = None;
+        self.uia_task = None;
+        self.uia_stage2_task = None;
         self.pending_launch = None;
         self.editing_pin = None;
         self.toast_until = None;
@@ -976,8 +1122,11 @@ impl App {
     }
     pub(super) fn resume(&mut self) -> Result<(), String> {
         self.frame = None;
+        self.uia_task = None;
+        self.uia_stage2_task = None;
         let _ = self.sync_timer();
         self.s.input = None;
+        self.s.uia_snapshot = None;
         self.s.shade.take();
         self.s.windows.clear();
         self.swatch = None;
@@ -1462,6 +1611,55 @@ impl App {
         });
     }
 
+    pub(super) fn apply_redact_hints(&mut self) {
+        let match_bg = self.s.mask_match_bg;
+        let ink = self.s.ink;
+        let applied = self
+            .s
+            .mutate_active_shot(|shot| {
+                let masks: Vec<Area> = shot
+                    .editable_marks()
+                    .filter(|(m, _)| m.tool == ici::edit::Tool::Mask)
+                    .map(|(m, _)| Area::span(m.a, m.b))
+                    .collect();
+                let to_apply: Vec<Area> = shot
+                    .redact_hints
+                    .iter()
+                    .filter(|h| masks.iter().all(|m| m.clip(h.bounds).is_none()))
+                    .map(|h| h.bounds)
+                    .collect();
+                let mut count = 0usize;
+                for r in to_apply {
+                    let mut m = ici::edit::Mark::simple(
+                        ici::edit::Tool::Mask,
+                        Point::new(r.x, r.y),
+                        Point::new(r.right(), r.bottom()),
+                    );
+                    m.match_bg = match_bg;
+                    if shot.commit(m, ink) {
+                        count += 1;
+                    }
+                }
+                shot.redact_dismissed = true;
+                count
+            })
+            .unwrap_or(0);
+        self.s.refresh_edit_preview();
+        if applied > 0 {
+            self.show_toast(
+                format!("가림 제안 {applied}곳을 불투명 가림으로 적용했습니다."),
+                false,
+            );
+        }
+    }
+
+    pub(super) fn dismiss_redact_hints(&mut self) {
+        if let Some(shot) = self.s.active_shot_mut() {
+            shot.redact_dismissed = true;
+        }
+        self.s.redact_chips.set(None);
+    }
+
     fn build_idk_clip(&self) -> Result<String, String> {
         let now = output::utc_now_rfc3339();
         if self.s.shots.len() >= 2 {
@@ -1469,6 +1667,28 @@ impl App {
             let shot_b = &self.s.shots[1];
             let img_a = shot_a.visible();
             let img_b = shot_b.visible();
+            let uia_a = shot_a
+                .uia
+                .as_ref()
+                .map(ici::uia::UiaSnapshot::to_context_export);
+            let uia_b = shot_b
+                .uia
+                .as_ref()
+                .map(ici::uia::UiaSnapshot::to_context_export);
+            let hints_a = ici::context::PrivacyHintsSummary {
+                unapplied_redact_hints: shot_a.unapplied_redact_count(),
+                password_fields_excluded: shot_a
+                    .uia
+                    .as_ref()
+                    .map_or(0, |u| u.password_fields_excluded),
+            };
+            let hints_b = ici::context::PrivacyHintsSummary {
+                unapplied_redact_hints: shot_b.unapplied_redact_count(),
+                password_fields_excluded: shot_b
+                    .uia
+                    .as_ref()
+                    .map_or(0, |u| u.password_fields_excluded),
+            };
             let goal = self.s.request();
             let diff_spec = if let Some(insp) = &self.s.inspect {
                 Some(ici::context::DiffSpec::from_inspect(
@@ -1490,8 +1710,8 @@ impl App {
                         image: img_a.as_ref(),
                         include_context_packet: true,
                         ocr: None,
-                        uia: None,
-                        privacy_hints: ici::context::PrivacyHintsSummary::default(),
+                        uia: uia_a.as_ref(),
+                        privacy_hints: hints_a,
                     },
                     ici::context::IdkClipItemInput {
                         id: "B",
@@ -1500,8 +1720,8 @@ impl App {
                         image: img_b.as_ref(),
                         include_context_packet: true,
                         ocr: None,
-                        uia: None,
-                        privacy_hints: ici::context::PrivacyHintsSummary::default(),
+                        uia: uia_b.as_ref(),
+                        privacy_hints: hints_b,
                     },
                 ],
                 &ici::context::IdkClipOptions {
@@ -1516,6 +1736,17 @@ impl App {
         } else {
             let shot = self.s.active_shot().ok_or("내보낼 화면이 없습니다.")?;
             let img = shot.visible();
+            let uia_a = shot
+                .uia
+                .as_ref()
+                .map(ici::uia::UiaSnapshot::to_context_export);
+            let hints_a = ici::context::PrivacyHintsSummary {
+                unapplied_redact_hints: shot.unapplied_redact_count(),
+                password_fields_excluded: shot
+                    .uia
+                    .as_ref()
+                    .map_or(0, |u| u.password_fields_excluded),
+            };
             ici::context::build_idk_clip_json(
                 &[ici::context::IdkClipItemInput {
                     id: "A",
@@ -1524,8 +1755,8 @@ impl App {
                     image: img.as_ref(),
                     include_context_packet: true,
                     ocr: None,
-                    uia: None,
-                    privacy_hints: ici::context::PrivacyHintsSummary::default(),
+                    uia: uia_a.as_ref(),
+                    privacy_hints: hints_a,
                 }],
                 &ici::context::IdkClipOptions {
                     source_version: env!("CARGO_PKG_VERSION"),

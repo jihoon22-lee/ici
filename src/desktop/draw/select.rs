@@ -20,7 +20,9 @@ impl Session {
             };
             Area::span(to_view(r.x, r.y), to_view(r.right(), r.bottom()))
         };
-        let snapped_window = self.hovered_window();
+        let snap_info = self.hovered_snap();
+        let snapped_window = snap_info.map(|(r, _)| r);
+        let snapped_kind_label = snap_info.and_then(|(_, lbl)| lbl);
         let is_active_box = self.match_size || self.down.is_some();
         let region = if is_active_box {
             self.selection().map(to_view_rect)
@@ -114,8 +116,15 @@ impl Session {
         let mut label = if !self.hint.is_empty() {
             self.hint.clone()
         } else if self.shots.is_empty() {
-            let snap_note = if self.window_snap {
-                "  ·  W 스냅"
+            let snap_note = if self.snap_mode != ici::uia::SnapMode::Off
+                || !self.windows.is_empty()
+                || self.uia_snapshot.is_some()
+            {
+                match self.snap_mode {
+                    ici::uia::SnapMode::Off => "  ·  W 스냅 끔",
+                    ici::uia::SnapMode::Window => "  ·  W 창 스냅",
+                    ici::uia::SnapMode::Element => "  ·  W 요소 스냅",
+                }
             } else {
                 ""
             };
@@ -373,6 +382,26 @@ impl Session {
                 18,
             );
         });
+
+        if let Some(rect) = region
+            && !is_active_box
+            && let Some(kind_lbl) = snapped_kind_label
+        {
+            let bw = s.measure_line(kind_lbl, px(11), true) + px(14);
+            let bh = px(20);
+            let bx = rect.x.clamp(px(6), (s.w - bw - px(6)).max(px(6)));
+            let by = if rect.y >= bh + px(8) {
+                rect.y - bh - px(4)
+            } else {
+                (rect.y + px(4)).min(s.h - bh - px(4))
+            };
+            let badge = Area::new(bx, by, bw, bh);
+            s.canvas(|c| {
+                c.fill_rounded_rect(badge, px(5) as f32, DOCK, 240);
+                c.stroke_rounded_rect(badge, px(5) as f32, 1.0, MINT, 220);
+            });
+            s.text(badge, kind_lbl, px(11), true, MINT, CENTER);
+        }
 
         if show_chips {
             const LABELS: [(Quick, &str); 4] = [
